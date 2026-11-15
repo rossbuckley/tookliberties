@@ -1,2 +1,5 @@
 demo-repo/
 __pycache__/
+.claude/settings.local.json
+.codex/hooks.json
+.agents/hooks.json

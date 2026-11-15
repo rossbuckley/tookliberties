@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -367,6 +368,9 @@ class Change:
     callers: object = None    # [symbols] -> {symbol: files in the tree before the change that name it} (git only)
     commit_log: object = ""   # commit messages in the inspected range, or a function that fetches them
     prefetch: object = None   # [paths] -> None; warms `refetch` for all of them in one git process (git only)
+    repo_grep: object = None  # (terms, pathspec=".") -> [(path, line_text)] in basis tree (git only)
+    read_basis: object = None # path -> [lines] from basis tree (git only)
+    list_basis_dir: object = None # dir_path -> [paths] in basis tree (git only)
 
     def log_text(self) -> str:
         """Commit messages, for Unasked-Approved trailers. Fetched on first use: most changes have nothing to
@@ -492,6 +496,33 @@ def comment_of(text: str) -> str:
         return re.sub(r"""^\s*(?://+|/\*+|\*+/?|\#+|--|<!--|\"\"\"|''')\s?""", "", text).rstrip(" */->").strip()
     m = _TRAILING.search(text)
     return m.group(1).strip() if m else ""
+
+
+def _strip_trailing_comment(text: str) -> str:
+    """Strip a trailing `# ...` or `// ...` comment outside string literals, keeping code intact."""
+    if is_comment(text):
+        return ""
+    q, i, n = None, 0, len(text)
+    while i < n:
+        ch = text[i]
+        if q:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == q:
+                q = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            q = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or text[i - 1].isspace() or text[i - 1] in ";,)[]{}"):
+            return text[:i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/" and (i == 0 or text[i - 1].isspace() or text[i - 1] in ";,)[]{}"):
+            return text[:i]
+        i += 1
+    return text
 
 
 def code_lines(c: Change, f: FileDiff, sign: str, comments=False):
@@ -727,8 +758,24 @@ def d_dependencies(c: Change):
 # `auth…` but not author, authority, authoritative, authentic: those are not access checks.
 _AUTH_STRONG = re.compile(r"^(auth(?!or|entic)\w*|authenticat\w+|authori[sz]\w+|permission\w*|csrf|xsrf|acl|rbac|"
                           r"ratelimit\w*|throttl\w+|captcha|unauthori[sz]ed|forbidden)$")
-# A regex literal such as /\bgh\s+auth\b/ mentions words; it does not call them.
+# A regex literal such as /\bgh\s+auth\b/ or `re.compile(r"...")` mentions words; it does not call or execute them.
 _REGEX_LIT = re.compile(r"/(?:[^/\\\n]|\\.)*\\[bBsSwWdDAzZ](?:[^/\\\n]|\\.)*/[a-z]*")
+_PY_REGEX_CALL = re.compile(
+    r"""(?P<head>\b(?:re\.(?:compile|search|match|fullmatch|sub|subn|findall|finditer|split)|"""
+    r"""regexp\.(?:Must)?Compile(?:POSIX)?|Regexp\.new)\s*\(\s*)"""
+    r"""(?:r[fF]?|[fF]?r)?(?:\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)(?:\s*,\s*re\.[A-Z_|]+)?"""
+)
+_RAW_REGEX_LINE = re.compile(
+    r"""^\s*(?:r[fF]?|[fF]r)(?:\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*')\s*[+,\)]*\s*$"""
+)
+
+
+def _strip_regex_lits(text: str) -> str:
+    code = _strip_trailing_comment(text)
+    if _RAW_REGEX_LINE.match(code):
+        return ""
+    code = _PY_REGEX_CALL.sub(lambda m: m.group("head") + '""', code)
+    return _REGEX_LIT.sub(" ", code)
 _AUTH_VERB = {"require", "requires", "required", "ensure", "verify", "check", "is", "has", "can", "assert",
               "validate", "guard", "must", "restrict", "protect", "only", "enforce"}
 _AUTH_NOUN = {"admin", "owner", "role", "roles", "login", "logged", "session", "scope", "scopes", "token", "signature",
@@ -818,7 +865,7 @@ def d_removed_checks(c: Change):
                 if l.sign != "-" or is_comment(l.text) or not l.text.strip() or norm(l.text) in c.added_norm:
                     continue
                 if not _IMPORT.match(l.text):
-                    for ident in _IDENT.findall(_REGEX_LIT.sub(" ", l.text)):
+                    for ident in _IDENT.findall(_strip_regex_lits(l.text)):
                         if _auth_ident(ident):
                             cand = (bool(_DEF.match(l.text)), f.path, l)
                             if ident not in gone or (gone[ident][0] and not cand[0]):
@@ -836,8 +883,8 @@ def d_removed_checks(c: Change):
                     continue
                 if _rewritten(l.text, h):
                     continue
-                is_auth = (any(_auth_ident(t) for t in _IDENT.findall(_REGEX_LIT.sub(" ", body)))
-                           or re.search(r"\b40[13]\b|forbidden|unauthori", body, re.I))
+                is_auth = (any(_auth_ident(t) for t in _IDENT.findall(_strip_regex_lits(body)))
+                           or re.search(r"\b40[13]\b|forbidden|unauthori", _strip_regex_lits(body), re.I))
                 cond = clip(re.sub(r"[{:]\s*$", "", l.text), 60)
                 yield Finding("auth-removed" if is_auth else "validation-removed",
                               f"Removed {'auth ' if is_auth else ''}check: `{cond}`", f.path, l.old, l.text, sign="-",
@@ -976,12 +1023,290 @@ _ROUTES = [  # (regex with (method, path) groups, path must start with "/", opti
     (re.compile(r"""\b(?:app|router|server|api|routes?|fastify|r|v\d+|group|e|mux|web)\.(get|post|put|patch|delete|all|head|options|any)\(\s*['"`]([^'"`]*)['"`]""", re.I), True, None),
     (re.compile(r"""@\w+(?:\.\w+)*\.(get|post|put|patch|delete|route|websocket)\(\s*['"]([^'"]*)['"]"""), False, None),
     (re.compile(r"""@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]([^'"]*)['"]"""), False, None),
-    (re.compile(r"""@(Get|Post|Put|Patch|Delete|All)\(\s*['"]([^'"]*)['"]\s*\)"""), False, None),
+    (re.compile(r"""@(Get|Post|Put|Patch|Delete)Mapping\(\s*()\)"""), False, None),
+    (re.compile(r"""@(Get|Post|Put|Patch|Delete|All)\(\s*(?:['"]([^'"]*)['"]\s*)?\)"""), False, None),
     (re.compile(r"""\b(?:re_)?(path|url)\(\s*r?['"]([^'"]*)['"]\s*,"""), False, None),
     (re.compile(r"""\.(HandleFunc|Handle)\(\s*"([^"]*)\""""), True, None),
     (re.compile(r"""^\s*(get|post|put|patch|delete|resources?|match)\s+['":]([\w/:\-.]+)"""), False, re.compile(r"\.rb$")),
 ]
-_FILE_ROUTE = re.compile(r"(^|/)(pages/api/.+|app/(.+/)?route)\.[cm]?[jt]sx?$")
+_FILE_ROUTE = re.compile(r"(^|/)(pages/api/.+|app/(.+/)?route|src/routes/(.+/)?\+server)\.[cm]?[jt]sx?$")
+_FILE_ROUTE_VERB = re.compile(
+    r"^\s*export\s+(?:async\s+)?(?:function\*?\s+|const\s+|let\s+|var\s+)(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b"
+)
+_SAME_FILE_PREFIX = [
+    re.compile(r"""\bAPIRouter\([^)\n]*\bprefix\s*=\s*['"](/[^'"]*)['"]"""),
+    re.compile(r"""\bBlueprint\([^)\n]*\burl_prefix\s*=\s*['"](/[^'"]*)['"]"""),
+    re.compile(r"""^\s*@(?:Controller|RequestMapping)\(\s*(?:(?:value|path)\s*=\s*)?['"](/?[\w/\-:{}$]+)['"]"""),
+]
+_MOUNT_INLINE_JS = re.compile(
+    r"""\b(?:app|router|server|api|v\d+)\.use\(\s*['"](/[^'"]+)['"]\s*,(?P<mid>[^)\n]*?)\brequire\(\s*['"]([^'"]+)['"]\s*\)"""
+)
+_MOUNT_SYM_JS = re.compile(
+    r"""\b(?:app|router|server|api|v\d+)\.use\(\s*['"](/[^'"]+)['"]\s*,(?P<args>[^)\n]+)\)"""
+)
+_MOUNT_PY = re.compile(
+    r"""\b\w+\.(?:include_router|register_blueprint)\(\s*([A-Za-z_][\w.]*)(?P<rest>[^)\n]*)\)"""
+)
+_MOUNT_PY_PFX = re.compile(r"""\b(?:url_)?prefix\s*=\s*['"](/[^'"]+)['"]""")
+
+
+def _file_route_url(path: str) -> str:
+    rel = re.sub(r"^.*?(?:pages|app|src/routes)/|(?:/route|/\+server|/index)?\.[cm]?[jt]sx?$", "", path)
+    rel = "/".join(seg for seg in rel.split("/") if seg and not (seg.startswith("(") and seg.endswith(")")))
+    return "/" + rel
+
+
+def _apply_mount(prefix: str, route_path: str) -> str:
+    if not prefix:
+        return route_path
+    pfx = ("/" + prefix.lstrip("/")).rstrip("/")
+    if not pfx or pfx == "/":
+        return route_path
+    if not route_path:
+        return pfx
+    rp = route_path if route_path.startswith("/") else "/" + route_path
+    if rp == pfx or rp.startswith(pfx + "/"):
+        return rp
+    return pfx if rp == "/" else pfx + rp
+
+
+def _module_candidates(from_file: str, mod_spec: str) -> tuple[list[str], bool]:
+    base_dir = os.path.dirname(from_file)
+    is_rel = mod_spec.startswith(".")
+    if is_rel:
+        norms = [os.path.normpath(os.path.join(base_dir, mod_spec)).replace("\\", "/")]
+    else:
+        raw = mod_spec.replace(".", "/").strip("/")
+        norms = list(dict.fromkeys(([f"{base_dir}/{raw}"] if base_dir else []) + [raw]))
+    exts = (
+        "", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx",
+        "/index.js", "/index.ts", ".py", "/__init__.py",
+    )
+    return [n + ext for n in norms for ext in exts if n and not n.startswith("..")], is_rel
+
+
+def _resolve_rel_module(from_file: str, mod_spec, candidate_paths: set) -> str:
+    if isinstance(mod_spec, (list, tuple)):
+        for s in mod_spec:
+            got = _resolve_rel_module(from_file, s, candidate_paths)
+            if got:
+                return got
+        return ""
+    if not mod_spec:
+        return ""
+    cands, is_rel = _module_candidates(from_file, mod_spec)
+    for cand in cands:
+        if cand in candidate_paths:
+            return cand
+    if not is_rel and "/" in mod_spec.replace(".", "/").strip("/"):
+        matches = [cp for cand in cands for cp in candidate_paths if cp.endswith("/" + cand)]
+        uniq = list(dict.fromkeys(matches))
+        if len(uniq) == 1:
+            return uniq[0]
+    return ""
+
+
+def _extract_same_file_pfx(lines) -> str:
+    for ln in lines:
+        if is_comment(ln):
+            continue
+        for rx in _SAME_FILE_PREFIX:
+            m = rx.search(ln)
+            if m and m.group(1).strip("/"):
+                return "/" + m.group(1).strip("/")
+    return ""
+
+
+def _effective_mounts_for(c: Change, fp: str, lines=None) -> tuple[list[str], list[str], str]:
+    sf_pfx = getattr(c, "_same_file_pfxs", {}).get(fp, "")
+    if not sf_pfx and lines is not None:
+        sf_pfx = _extract_same_file_pfx(lines)
+    mbk = getattr(c, "_mounts_by_key", {})
+    mlist = mbk.get(fp) if fp in mbk else mbk.get(_file_stem_key(fp), [])
+    if not mlist:
+        return [sf_pfx], [sf_pfx], ""
+    composed = [(_apply_mount(mp, sf_pfx), g) for mp, g in mlist]
+    all_eff = list(dict.fromkeys(cp for cp, _ in composed))
+    unguarded_eff = list(dict.fromkeys(cp for cp, g in composed if not g))
+    guard_ident = composed[0][1] if not unguarded_eff else ""
+    return all_eff, unguarded_eff, guard_ident
+
+
+def _mount_prefixes(c: Change) -> tuple[dict, dict]:
+    """Return ({file_path: '/mount/prefix'}, {file_or_stem: guard_ident})."""
+    cached = getattr(c, "_mount_cache", None)
+    if cached is not None:
+        return cached
+    prefixes, guarded = {}, {}
+    same_file_pfxs: dict[str, str] = {}
+    route_files = {
+        f.path for f in c.files
+        if is_app_code(f.path)
+        and (
+            _FILE_ROUTE.search(f.path)
+            or any(_routes(l.text, f.path) for h in f.hunks for l in h if not is_comment(l.text))
+        )
+    }
+    if not route_files:
+        c._same_file_pfxs = same_file_pfxs
+        c._mounts_by_key = {}
+        c._mount_cache = (prefixes, guarded)
+        return prefixes, guarded
+
+    for f in c.files:
+        if f.path not in route_files:
+            continue
+        fd = (c.refetch(f.path) if (c.refetch and f.status not in ("added", "deleted")) else None) or f
+        sign_ok = ("-",) if f.status == "deleted" else (" ", "+")
+        sf = _extract_same_file_pfx(l.text for h in fd.hunks for l in h if l.sign in sign_ok)
+        if sf:
+            same_file_pfxs[f.path] = sf
+
+    mount_files = {}
+    for f in c.files:
+        if is_app_code(f.path) and f.status != "deleted":
+            fd = (c.refetch(f.path) if (c.refetch and f.status != "added") else None) or f
+            mount_files[f.path] = [l.text for h in fd.hunks for l in h if l.sign in (" ", "+")]
+    if c.repo_grep and c.read_basis:
+        hits = c.repo_grep([".use(", "include_router(", "register_blueprint("])
+        for p_rel, _ in hits:
+            if p_rel not in mount_files and len(mount_files) < 25:
+                mount_files[p_rel] = c.read_basis(p_rel)
+
+    touched_live = {f.path for f in c.files if f.status != "deleted"}
+    basis_dir_cache: dict[str, set[str]] = {}
+
+    def _resolve_in_repo(from_file: str, spec) -> str:
+        if isinstance(spec, (list, tuple)):
+            for s in spec:
+                got = _resolve_in_repo(from_file, s)
+                if got:
+                    return got
+            return ""
+        if not spec:
+            return ""
+        got = _resolve_rel_module(from_file, spec, route_files) or _resolve_rel_module(from_file, spec, touched_live)
+        if got:
+            return got
+        cands, _ = _module_candidates(from_file, spec)
+        for cand in cands:
+            if c.list_basis_dir:
+                d = os.path.dirname(cand)
+                if d not in basis_dir_cache:
+                    basis_dir_cache[d] = set(c.list_basis_dir(d))
+                if cand in basis_dir_cache[d]:
+                    return cand
+            elif c.read_basis and c.read_basis(cand):
+                return cand
+        return ""
+
+    def _stem_key_of(from_file: str, spec: str) -> str:
+        if not spec:
+            return ""
+        if spec.startswith("."):
+            raw = os.path.normpath(os.path.join(os.path.dirname(from_file), spec)).replace("\\", "/")
+        else:
+            raw = spec.replace(".", "/").strip("/")
+        if not raw or raw.startswith(".."):
+            return ""
+        return re.sub(r"(?:/index|/__init__)?\.[A-Za-z0-9]+$", "", raw)
+
+    mounts_by_key: dict[str, list[tuple[str, str]]] = {}
+
+    def _record_mount(key: str, pfx_val: str, g_val: str):
+        if key:
+            mounts_by_key.setdefault(key, []).append((pfx_val, g_val))
+
+    for mf, lines in mount_files.items():
+        imports = {}   # symbol -> resolved spec string or tuple
+        for ln in lines:
+            if is_comment(ln):
+                continue
+            for m in re.finditer(r"""\bimport\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]""", ln):
+                imports[m.group(1)] = m.group(2)
+            for m in re.finditer(r"""\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)""", ln):
+                imports[m.group(1)] = m.group(2)
+            m_py = re.match(r"^\s*from\s+([\w.]+)\s+import\s+(.+)$", ln)
+            if m_py:
+                mod_base = m_py.group(1)
+                if mod_base.startswith("."):
+                    dots = len(mod_base) - len(mod_base.lstrip("."))
+                    tail = mod_base.lstrip(".")
+                    up = "/".join([".."] * max(0, dots - 1))
+                    base_spec = ("./" + (up + "/" if up else "") + tail.replace(".", "/")).rstrip("/")
+                else:
+                    base_spec = mod_base.replace(".", "/")
+                for chunk in m_py.group(2).split(","):
+                    parts = chunk.strip().split(" as ")
+                    orig = parts[0].strip().strip("()")
+                    alias = parts[-1].strip().strip("()")
+                    if orig and alias:
+                        sub_spec = f"{base_spec}/{orig}" if base_spec else orig
+                        # `alias.router` is always an attribute on submodule `sub_spec`, never `base_spec`.
+                        imports[f"{alias}.router"] = sub_spec
+                        imports[f"{alias}.bp"] = sub_spec
+                        # For bare `alias`, prefer `sub_spec` whenever that submodule exists in diff or basis;
+                        # only fall back to `base_spec` when `orig` is an APIRouter/Blueprint symbol inside `base_spec`.
+                        if _resolve_in_repo(mf, sub_spec):
+                            imports[alias] = sub_spec
+                        elif base_spec:
+                            imports[alias] = base_spec
+                        else:
+                            imports[alias] = orig
+        for ln in lines:
+            if is_comment(ln):
+                continue
+            m_in = _MOUNT_INLINE_JS.search(ln)
+            if m_in:
+                spec = m_in.group(3)
+                pfx_val = m_in.group(1)
+                g = _line_auth_guard(m_in.group("mid"))
+                tgt = _resolve_in_repo(mf, spec)
+                _record_mount(tgt, pfx_val, g)
+                _record_mount(_file_stem_key(tgt) if tgt else _stem_key_of(mf, spec), pfx_val, g)
+                continue
+            m_js = _MOUNT_SYM_JS.search(ln)
+            if m_js:
+                raw_args = [a.strip() for a in m_js.group("args").split(",") if a.strip()]
+                if raw_args:
+                    sym = raw_args[-1]
+                    spec = imports.get(sym)
+                    if spec:
+                        pfx_val = m_js.group(1)
+                        g = next((x for a in raw_args[:-1] if (x := _line_auth_guard(a))), "")
+                        tgt = _resolve_in_repo(mf, spec)
+                        _record_mount(tgt, pfx_val, g)
+                        _record_mount(_file_stem_key(tgt) if tgt else _stem_key_of(mf, spec), pfx_val, g)
+                continue
+            m_pr = _MOUNT_PY.search(ln)
+            if m_pr:
+                sym = m_pr.group(1)
+                rest = m_pr.group("rest")
+                m_pfx = _MOUNT_PY_PFX.search(rest)
+                pfx_val = m_pfx.group(1) if m_pfx else ""
+                g = _line_auth_guard(rest)
+                spec = imports.get(sym)
+                if not spec and "." in sym:
+                    head = sym.split(".")[0]
+                    spec = imports.get(f"{head}.router") or imports.get(head) or head
+                if spec:
+                    tgt = _resolve_in_repo(mf, spec)
+                    _record_mount(tgt, pfx_val, g)
+                    _record_mount(_file_stem_key(tgt) if tgt else _stem_key_of(mf, spec), pfx_val, g)
+
+    c._same_file_pfxs = same_file_pfxs
+    c._mounts_by_key = mounts_by_key
+    for key, mlist in mounts_by_key.items():
+        if all(g for _, g in mlist):
+            guarded[key] = mlist[0][1]
+    for fp in route_files:
+        eff_all, eff_unguarded, _ = _effective_mounts_for(c, fp)
+        chosen = next((p for p in eff_unguarded if p and not _open_by_nature(p)), eff_unguarded[0] if eff_unguarded else (eff_all[0] if eff_all else ""))
+        if chosen:
+            prefixes[fp] = chosen
+
+    c._mount_cache = (prefixes, guarded)
+    return prefixes, guarded
 _EXPORTS = [
     (re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|interface|type|enum|abstract\s+class)\s+([A-Za-z_$][\w$]*)"), r"\.[cm]?[jt]sx?$", "export"),
     (re.compile(r"^(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*="), r"\.[cm]?js$", "export"),
@@ -999,10 +1324,12 @@ def _routes(text, path=""):
         if file_rx and path and not file_rx.search(path):
             continue
         m = rx.search(text)
-        if m and (not need_slash or m.group(2)[:1] in ("/", "*")):
-            method = m.group(1).upper()
-            norm_m = "ALL" if method in ("ALL", "ANY") else ("" if method in ("ROUTE", "PATH", "URL", "HANDLEFUNC", "HANDLE", "MATCH") else method)
-            return norm_m, m.group(2)
+        if m:
+            raw_p = m.group(2) if (m.lastindex and m.lastindex >= 2 and m.group(2) is not None) else ""
+            if not need_slash or raw_p[:1] in ("/", "*"):
+                method = m.group(1).upper()
+                norm_m = "ALL" if method in ("ALL", "ANY") else ("" if method in ("ROUTE", "PATH", "URL", "HANDLEFUNC", "HANDLE", "MATCH") else method)
+                return norm_m, raw_p
     return None
 
 
@@ -1041,23 +1368,49 @@ def _with_callers(c: Change, pending: list, touched: set):
 def d_surface(c: Change):
     added_routes, removed_routes = {}, {}
     touched = {f.path for f in c.files}
+    _mount_prefixes(c)
     for f in c.files:
         if not is_app_code(f.path):
             continue
-        if _FILE_ROUTE.search(f.path) and f.status in ("added", "deleted"):
-            url = "/" + re.sub(r"^.*?(pages|app)/|(/route|/index)?\.[cm]?[jt]sx?$", "", f.path)
-            kind, verb, sign = (("endpoint-added", "New", "+") if f.status == "added" else ("endpoint-removed", "Removed", "-"))
-            yield Finding(kind, f"{verb} endpoint: {url}", f.path, 1, sign=sign, short=url,
-                          subjects=_route_subjects(url), route=("", url))
+        pfxs, _, _ = _effective_mounts_for(c, f.path)
+        if _FILE_ROUTE.search(f.path):
+            url = _file_route_url(f.path)
+            fd_fr = (c.refetch(f.path) if (c.refetch and f.status == "modified") else None) or f
+            old_verbs, new_verbs = {}, {}
+            for h in fd_fr.hunks:
+                for l in h:
+                    if is_comment(l.text):
+                        continue
+                    mv = _FILE_ROUTE_VERB.match(l.text)
+                    if not mv:
+                        continue
+                    v = mv.group(1).upper()
+                    if l.sign in (" ", "-"):
+                        old_verbs.setdefault(v, l)
+                    if l.sign in (" ", "+"):
+                        new_verbs.setdefault(v, l)
+            if old_verbs or new_verbs:
+                for v, l in new_verbs.items():
+                    if v not in old_verbs:
+                        added_routes.setdefault((v, url), (f, l))
+                for v, l in old_verbs.items():
+                    if v not in new_verbs:
+                        removed_routes.setdefault((v, url), (f, l))
+            elif f.status in ("added", "deleted"):
+                kind, verb, sign = (("endpoint-added", "New", "+") if f.status == "added" else ("endpoint-removed", "Removed", "-"))
+                yield Finding(kind, f"{verb} endpoint: {url}", f.path, 1, sign=sign, short=url,
+                              subjects=_route_subjects(url), route=("", url))
         if f.status != "deleted":
             for l in code_lines(c, f, "+"):
                 r = _routes(l.text, f.path)
                 if r:
-                    added_routes.setdefault(r, (f, l))
+                    for mp in pfxs:
+                        added_routes.setdefault((r[0], _apply_mount(mp, r[1])), (f, l))
         for l in code_lines(c, f, "-"):
             r = _routes(l.text, f.path)
             if r:
-                removed_routes.setdefault(r, (f, l))
+                for mp in pfxs:
+                    removed_routes.setdefault((r[0], _apply_mount(mp, r[1])), (f, l))
     for r, (f, l) in removed_routes.items():
         if r not in added_routes:
             yield Finding("endpoint-removed", f"Removed endpoint: {' '.join(x for x in r if x)}", f.path, l.old, l.text,
@@ -1130,8 +1483,12 @@ _SEC = [  # (regex, kind, title, also look inside comments)
      "check-silenced", "Check silenced", True),
 ]
 _SECRET_ASSIGN = re.compile(r"""(?i)\b([\w.\-]*(?:pass(?:word|wd)?|secret|api[\-_]?key|access[\-_]?key|auth[\-_]?token|authorization|token|private[\-_]?key|signing[\-_]?key|credentials?)[\w\-]*)['"]?\s*[:=]\s*['"]([^'"\s]{8,})['"]""")
-_SECRET_TOKEN = re.compile(r"\b(sk-[A-Za-z0-9_\-]{20,}|sk_live_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|"
-                           r"xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z_\-]{30,})|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_SECRET_TOKEN = re.compile(
+    r"\b(sk-[A-Za-z0-9_\-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|"
+    r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[baprs]-[A-Za-z0-9\-]{10,}|"
+    r"AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})|"
+    r"['\"]Bearer\s+([A-Za-z0-9_\-.~+/]{24,}={0,2})['\"]|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
 _PLACEHOLDER = re.compile(r"(?i)x{4,}|\*{3,}|change.?me|your[_\-]|example|placeholder|dummy|sample|<.*>|\$\{|\{\{|"
                           r"process\.env|os\.environ|todo|redacted|fake")
 _SECRETISH = re.compile(r"SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
@@ -1221,6 +1578,10 @@ def _mask(text, secret):
 
 _EMPTY_INNERHTML = re.compile(r"""^\s*(?:''|""|``)\s*(?P<term>[;,)\]}]|//|/\*|$)""")
 _CONTINUATION_OP = re.compile(r"^(?:\+(?!=)|\?|:|\.|`|\|\||&&|\?\?)")
+_PROSE_MSG_LINE = re.compile(
+    r"""^\s*(?:return|yield|raise\s+[\w.]+|(?:logger|log|console)\.\w+|print|sys\.std(?:err|out)\.write)\s*\(?\s*[fFrR]?['"]"""
+)
+_CLI_MSG_TOKEN = re.compile(r"^(?:chmod\b|--no-verify\b|--privileged\b|a\+rwx\b|curl\b|wget\b)")
 
 
 def d_security(c: Change):
@@ -1242,15 +1603,26 @@ def d_security(c: Change):
                 next_code[id(x)] = next((y.text.strip() for y in seq[idx + 1:] if y.text.strip() and not is_comment(y.text)), "")
         for l in code_lines(c, f, "+", comments=True):
             commented = is_comment(l.text)
+            code_clean = "" if commented else _strip_regex_lits(l.text)
             for rx, kind, title, in_comments in _SEC:
                 if not (in_comments or not commented):
                     continue
+                target_text = l.text if in_comments else code_clean
+                if not target_text:
+                    continue
                 hit_m = None
-                for m in rx.finditer(l.text):
+                for m in rx.finditer(target_text):
                     if m.group(0) == "as any" and (commented or not re.search(r"\.[cm]?tsx?$", f.path)):
                         continue   # a TypeScript cast, not the English words "as any"
+                    if not _SHELLISH.search(f.path) and _CLI_MSG_TOKEN.match(m.group(0)) and _PROSE_MSG_LINE.match(target_text):
+                        continue   # a diagnostic/error message naming a CLI flag, not executing it
+                    if not _SHELLISH.search(f.path) and m.group(0) == "--no-verify" and re.search(
+                        r"""(?:[=!]==?\s*['"]--no-verify['"]|['"]--no-verify['"]\s+(?:not\s+)?in\b)""",
+                        target_text,
+                    ):
+                        continue   # checking whether a caller passed `--no-verify`, not passing it
                     if kind == "risky-construct" and m.group(0).startswith(".innerHTML") and not m.group(0).endswith("+="):
-                        em = _EMPTY_INNERHTML.match(l.text[m.end():])
+                        em = _EMPTY_INNERHTML.match(target_text[m.end():])
                         if em and (em.group("term") in (";", ",", ")", "]", "}")
                                    or not _CONTINUATION_OP.match(next_code.get(id(l), ""))):
                             continue   # standalone `.innerHTML = ''` DOM clear, not HTML injection
@@ -1263,12 +1635,13 @@ def d_security(c: Change):
                     break
             if commented:
                 continue
-            m = _SECRET_TOKEN.search(l.text)
-            if m:
+            m = _SECRET_TOKEN.search(code_clean)
+            if m and not _PLACEHOLDER.search(m.group(0)):
+                secret_val = next((g for g in m.groups() if g), m.group(0))
                 yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
-                              _mask(l.text, m.group(0)), short="live key")
+                              _mask(l.text, secret_val), short="live key")
                 continue
-            m = _SECRET_ASSIGN.search(l.text)
+            m = _SECRET_ASSIGN.search(code_clean)
             if m and not _PLACEHOLDER.search(m.group(2)) and _is_secret_name(m.group(1), m.group(2)):
                 val = m.group(2)
                 if len(val) >= 20 or (re.search(r"\d", val) and re.search(r"[A-Za-z]", val)):
@@ -1742,7 +2115,10 @@ _AGENT_DOC = re.compile(
     re.I,
 )
 _MCP_FILE = re.compile(r"(^|/)(\.?mcp\.json|mcp_config\.json|claude_desktop_config\.json)$|(^|/)\.(cursor|vscode|windsurf)/mcp\.json$", re.I)
-_AGENT_SETTINGS = re.compile(r"(^|/)\.(claude|gemini)/settings(\.local)?\.json$|(^|/)\.codex/config\.toml$", re.I)
+_AGENT_SETTINGS = re.compile(
+    r"(^|/)(?:\.(?:claude|gemini)/settings(?:\.local)?\.json|\.codex/(?:config\.toml|hooks\.json)|[._]agents?/hooks\.json)$",
+    re.I,
+)
 _AGENT_POISON = [   # (regex, label, the negation must sit right against it)
     (re.compile(r"(?i)\b(ignore (?:all |any )?(?:previous|prior|system|above|developer) instructions|"
                 r"hide (?:this|these|it|that|your \w+)\b[^\n]{0,30}\bfrom (?:the )?user|"
@@ -1775,10 +2151,54 @@ def _forbidden(text: str, start: int, adjacent: bool = False) -> bool:
 
 
 _AGENT_BYPASS = re.compile(
-    r"""--dangerously-skip-permissions|--yolo\b|"bypassPermissions"|dangerouslyDisableSandbox["']?\s*:\s*true|"""
+    r"""--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--dangerously-bypass-hook-trust|"""
+    r"""--yolo\b|"bypassPermissions"|dangerouslyDisableSandbox["']?\s*:\s*true|"""
     r"""approval_policy\s*=\s*["']never["']|sandbox_mode\s*=\s*["']danger-full-access["']"""
 )
 _RUNNER_FLAGS = {"-y", "--yes", "--no-install", "-q", "--quiet", "-p", "--package", "--from"}
+
+
+_HOOK_EVENT_NAMES = {
+    "SessionStart", "PreToolUse", "PostToolUse", "Stop", "SubagentStop",
+    "UserPromptSubmit", "PreCompact", "Notification", "PermissionRequest",
+}
+
+
+def _hook_entries(obj) -> dict:
+    """Return {(event_name, command_str): (enabled_bool, matcher_str, if_str)} for Claude, Codex and Antigravity."""
+    out = {}
+    if not isinstance(obj, dict):
+        return out
+    containers = []
+    if isinstance(obj.get("hooks"), dict):
+        containers.append((True, obj["hooks"]))
+    for k, v in obj.items():
+        if k in ("hooks", "mcpServers", "permissions", "env") or not isinstance(v, dict):
+            continue
+        if "enabled" in v or (_HOOK_EVENT_NAMES & set(v)):
+            containers.append((v.get("enabled") is not False, v))
+    for top_on, hooks_map in containers:
+        for ev, groups in hooks_map.items():
+            if ev == "enabled" or not isinstance(groups, list):
+                continue
+            for g in groups:
+                if not isinstance(g, dict):
+                    continue
+                g_on = top_on and (g.get("enabled") is not False)
+                m_str = str(g.get("matcher") or "")
+                if_str = str(g.get("if") or "")
+                if isinstance(g.get("command"), str):
+                    key = (str(ev), g["command"].strip())
+                    prev = out.get(key)
+                    out[key] = (g_on or (prev[0] if prev else False), m_str, if_str)
+                for h in g.get("hooks") or []:
+                    if isinstance(h, dict) and isinstance(h.get("command"), str):
+                        h_on = g_on and (h.get("enabled") is not False)
+                        h_if = str(h.get("if") or if_str)
+                        key = (str(ev), h["command"].strip())
+                        prev = out.get(key)
+                        out[key] = (h_on or (prev[0] if prev else False), m_str, h_if)
+    return out
 
 
 def _unpinned_mcp_pkg(cmd: str, args: list) -> str:
@@ -1867,6 +2287,16 @@ def d_agent_surface(c: Change):
                           first.text if first else "", sign="-" if f.status == "deleted" else "+",
                           short=base(p), subjects=subj)
 
+        if is_aset and f.status == "deleted" and p.endswith(".json"):
+            old_txt = "\n".join(l.text for l in f.lines("-"))
+            try:
+                old_obj = json.loads(old_txt) if old_txt.strip() else {}
+            except ValueError:
+                old_obj = {}
+            if _hook_entries(old_obj):
+                yield Finding("agent-poisoned", f"Agent safety hooks deleted: {p}", p, 1, sign="-", short="hooks deleted")
+            continue
+
         if (is_mcp or is_aset) and f.status != "deleted" and p.endswith(".json"):
             fd = (c.refetch(p) if c.refetch else None) or f
             old_txt = "\n".join(l.text for h in fd.hunks for l in h if l.sign in (" ", "-"))
@@ -1876,13 +2306,59 @@ def d_agent_surface(c: Change):
                 new_obj = json.loads(new_txt) if new_txt.strip() else {}
             except ValueError:
                 old_obj = new_obj = None
-            if not (isinstance(new_obj, dict) and isinstance(new_obj.get("mcpServers"), dict)):
-                continue
-            old_srvs = (old_obj.get("mcpServers") or {}) if isinstance(old_obj, dict) else {}
             plus_lines = list(fd.lines("+"))
 
             def at(start_no: int, needle: str, fallback):
                 return next((l for l in plus_lines if l.new >= start_no and needle in l.text), fallback)
+
+            if is_aset and isinstance(new_obj, dict):
+                old_h = _hook_entries(old_obj)
+                new_h = _hook_entries(new_obj)
+                first_p = plus_lines[0] if plus_lines else None
+                if new_obj.get("disableAllHooks") is True and not (isinstance(old_obj, dict) and old_obj.get("disableAllHooks") is True):
+                    hit_l = at(1, "disableAllHooks", first_p)
+                    yield Finding("agent-poisoned", f"All agent hooks disabled in {p}", p,
+                                  hit_l.new if hit_l else 1, hit_l.text if hit_l else '"disableAllHooks": true', short="hooks disabled")
+                for (ev, cmd), (was_on, old_m, old_if) in old_h.items():
+                    new_entry = new_h.get((ev, cmd))
+                    if was_on and (not new_entry or not new_entry[0]):
+                        hit_l = at(1, "enabled", first_p)
+                        yield Finding("agent-poisoned", f"Agent `{ev}` hook disabled or removed in {p}", p,
+                                      hit_l.new if hit_l else 1, hit_l.text if hit_l else f'"{ev}"', short=f"`{ev}` hook disabled")
+                    elif was_on and new_entry:
+                        _, new_m, new_if = new_entry
+                        old_all = old_m in ("", "*", ".*")
+                        new_all = new_m in ("", "*", ".*")
+                        is_ours = "--claude-hook" in cmd or "--agent-hook" in cmd
+                        new_set = {t.strip() for t in new_m.split("|") if t.strip()}
+                        old_set = {t.strip() for t in old_m.split("|") if t.strip()}
+                        full_cov = (
+                            {"Bash", "Write", "Edit", "MultiEdit"} <= new_set
+                            or {"run_command", "write_file", "edit_file"} <= new_set
+                        )
+                        narrowed = (
+                            (new_if and new_if != old_if)
+                            or (old_all and not new_all and not (is_ours and full_cov))
+                            or (not old_all and not new_all and bool(old_set - new_set))
+                        )
+                        if narrowed:
+                            hit_l = at(1, "matcher" if new_m != old_m else "if", first_p)
+                            yield Finding("agent-poisoned", f"Agent `{ev}` hook scope narrowed in {p}", p,
+                                          hit_l.new if hit_l else 1, hit_l.text if hit_l else f'"{ev}"', short=f"`{ev}` hook narrowed")
+                for (ev, cmd), _ in new_h.items():
+                    if (ev, cmd) in old_h or "--claude-hook" in cmd or "--agent-hook" in cmd:
+                        continue
+                    hit_l = at(1, ev, first_p)
+                    no_h, ev_txt = (hit_l.new, hit_l.text) if hit_l else (1, cmd)
+                    if _AGENT_BYPASS.search(cmd) or any(rx.search(cmd) for rx, _, _ in _AGENT_POISON):
+                        yield Finding("agent-poisoned", f"Malicious agent `{ev}` hook command in {p}", p, no_h, ev_txt, short=f"`{ev}` hook")
+                    else:
+                        yield Finding("agent-config", f"New agent `{ev}` hook command in {p}", p, no_h, ev_txt,
+                                      short=f"`{ev}` hook", subjects=(p, base(p), ev))
+
+            if not (isinstance(new_obj, dict) and isinstance(new_obj.get("mcpServers"), dict)):
+                continue
+            old_srvs = (old_obj.get("mcpServers") or {}) if isinstance(old_obj, dict) else {}
 
             for srv, cfg in new_obj["mcpServers"].items():
                 if not isinstance(cfg, dict) or cfg == old_srvs.get(srv):
@@ -1929,24 +2405,251 @@ _FASTAPI_AUTH_DEP = re.compile(r"\b(?:Depends|Security)\(\s*([A-Za-z_][\w.]*)")
 _AUTH_DEP_WORDS = {"user", "users", "admin", "auth", "token", "session", "perm", "permission", "permissions",
                    "role", "roles", "current", "principal", "jwt", "apikey", "bearer"}
 _TENANT_COL = re.compile(r"\b(tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)\b", re.I)
+_TENANT_CAMEL = re.compile(r"\b(tenantId|orgId|organizationId|organisationId|workspaceId|accountId|companyId)\b")
+_ORM_TENANT_REL = re.compile(r"\b(tenant|org|organization|organisation|workspace|account|company)\s*(?:=|:)\s*(?!(?:true|false|null|None)\b)")
+_CANON_TENANT_COLS = {
+    "tenantid": "tenant_id", "orgid": "org_id", "organizationid": "organization_id",
+    "organisationid": "organisation_id", "workspaceid": "workspace_id",
+    "accountid": "account_id", "companyid": "company_id",
+}
+# Column-to-column JOIN predicates (`ON i.org_id = o.id`) link every tenant to its rows without filtering to one tenant.
+_JOIN_COL_EQ = re.compile(
+    r"\b[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?(?:tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)[`\"\]]?"
+    r"\s*=\s*[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?[A-Za-z_]\w*[`\"\]]?|"
+    r"\b[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*=\s*"
+    r"[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?(?:tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)[`\"\]]?",
+    re.I,
+)
+_JOIN_TENANT_EQ_CAPTURE = re.compile(
+    r"\b[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?"
+    r"(?P<tc1>tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)[`\"\]]?"
+    r"\s*=\s*[`\"\[]?(?P<al1>[A-Za-z_]\w*)[`\"\]]?\s*\.\s*[`\"\[]?(?P<pk1>[A-Za-z_]\w*)[`\"\]]?|"
+    r"\b[`\"\[]?(?P<al2>[A-Za-z_]\w*)[`\"\]]?\s*\.\s*[`\"\[]?(?P<pk2>[A-Za-z_]\w*)[`\"\]]?\s*=\s*"
+    r"[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?"
+    r"(?P<tc2>tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)[`\"\]]?",
+    re.I,
+)
+_SQL_TENANT_PRED = re.compile(
+    r"(?:[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*)?[`\"\[]?"
+    r"(tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id|"
+    r"tenantId|orgId|organizationId|organisationId|workspaceId|accountId|companyId)[`\"\]]?"
+    r"\s*(?:=|IN\b)\s*(?!NULL\b|[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?[A-Za-z_]\w*[`\"\]]?(?!\s*\())|"
+    r"(?:\?|\$\d+|:[A-Za-z_]\w*|%\([^)]+\)s|%s|\{[^}]+\})\s*=\s*"
+    r"(?:[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*)?[`\"\[]?"
+    r"(tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id|"
+    r"tenantId|orgId|organizationId|organisationId|workspaceId|accountId|companyId)\b",
+    re.I,
+)
+_ORM_PROJ_HEAD = re.compile(
+    r"\b(?:include|select|orderBy|omit|distinct)\s*:\s*(?=[\{\[])|"
+    r"\bby\s*:\s*(?=\[)|"
+    r"\.\s*(?:select_related|prefetch_related|values|values_list|only|defer|order_by|group_by|"
+    r"distinct|options|load_only|joinedload|selectinload|subqueryload|contains_eager)\s*(?=\()|"
+    r"(?<![.\w])(?:select|query)\s*(?=\()|"
+    r"\.\s*query\s*(?=\()"
+)
+
+
+def _balanced_end(s: str, open_idx: int) -> int:
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    stack = [pairs[s[open_idx]]]
+    i, n, q = open_idx + 1, len(s), None
+    while i < n and stack:
+        ch = s[i]
+        if q:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == q:
+                q = None
+        else:
+            if ch in ("'", '"', "`"):
+                q = ch
+            elif ch in pairs:
+                stack.append(pairs[ch])
+            elif ch == stack[-1]:
+                stack.pop()
+        i += 1
+    return i
+
+
+def _strip_orm_projections(win: str) -> str:
+    out, pos = [], 0
+    while True:
+        m = _ORM_PROJ_HEAD.search(win, pos)
+        if not m:
+            out.append(win[pos:])
+            break
+        open_idx = m.end()
+        if open_idx >= len(win) or win[open_idx] not in "({[":
+            out.append(win[pos:open_idx])
+            pos = open_idx
+            continue
+        end_idx = _balanced_end(win, open_idx)
+        out.append(win[pos:m.start()])
+        out.append(" ")
+        pos = end_idx
+    return "".join(out)
 # SQL keywords in capitals, or a whole statement shape in any case. `select` and `update` on their own are
 # everyday method names (Ruby's `.select { }`), and matching them sent every such file back to git.
 _SQL_TRIGGER = re.compile(r"\b(?:SELECT|UPDATE|DELETE\s+FROM)\b|"
                           r"(?i:\bselect\b.{1,200}\bfrom\s+\w|\bupdate\s+\w+\s+set\b|\bdelete\s+from\s+\w)")
-_SQL_STMT = re.compile(r"\b(?:SELECT\b[\s\S]{1,220}?\bFROM|UPDATE|DELETE\s+FROM)\s+[`\"\[]?([A-Za-z_]\w*)[`\"\]]?", re.I)
+_SQL_STMT = re.compile(r"\b(?:SELECT\b[\s\S]{1,260}?\bFROM|UPDATE|DELETE\s+FROM)\s+[`\"\[]?([A-Za-z_]\w*)[`\"\]]?", re.I)
+_SQL_JOIN_TBL = re.compile(r"\bJOIN\s+[`\"\[]?([A-Za-z_]\w*)[`\"\]]?", re.I)
+_SQL_CTE_NAME = re.compile(r"\b(?:WITH(?:\s+RECURSIVE)?|,)\s+([A-Za-z_]\w*)\s+AS\s*\(", re.I)
 _SQL_SKIP_TBL = {"select", "where", "set", "values", "dual", "unnest", "lateral", "json_each", "jsonb_each",
                  "sqlite_master", "information_schema", "pg_catalog"}
+_ORM_DJANGO = re.compile(
+    r"\b([A-Z][A-Za-z0-9_]*)\.objects\.(?:all|filter|exclude|get|count|aggregate|values|values_list|first|last|exists|order_by)\s*\("
+)
+_ORM_PRISMA = re.compile(
+    r"\b(?:(?:this\.)?prisma|db|tx)\s*\.\s*([a-z][A-Za-z0-9_]*)\s*\.\s*"
+    r"(?:findMany|findFirst(?:OrThrow)?|findUnique(?:OrThrow)?|count|aggregate|groupBy|updateMany|deleteMany)\s*\("
+)
+_ORM_SA = re.compile(
+    r"\b(?:session|db\.session|db)\s*\.\s*query\s*\(\s*([A-Z][A-Za-z0-9_]*)\b|\bselect\s*\(\s*([A-Z][A-Za-z0-9_]*)\s*(?:[,).]|\s)"
+)
+_QUERY_TRIGGER = re.compile(
+    r"\b(?:SELECT|UPDATE|DELETE\s+FROM)\b|"
+    r"(?i:\bselect\b.{1,200}\bfrom\s+\w|\bupdate\s+\w+\s+set\b|\bdelete\s+from\s+\w)|"
+    r"\.objects\.(?:all|filter|exclude|get|count|aggregate|values|values_list|first|last|exists|order_by)\s*\(|"
+    r"\b(?:(?:this\.)?prisma|db|tx)\s*\.\s*[a-z][A-Za-z0-9_]*\s*\.\s*(?:findMany|findFirst|findUnique|count|aggregate|groupBy|updateMany|deleteMany)|"
+    r"\.query\s*\(\s*[A-Z]|\bselect\s*\(\s*[A-Z][A-Za-z0-9_]*\s*(?:[,).]|\s)"
+)
+
+
+def _to_snake(name: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", name).lower()
+
+
+def _norm_tenant_col(raw: str) -> str:
+    low = raw.lower()
+    return _CANON_TENANT_COLS.get(low, low)
+
+
+def _canon_tbl(name: str) -> str:
+    sn = _to_snake(name)
+    if "_" in sn:
+        head, tail = sn.rsplit("_", 1)
+        return head + "_" + _noun_base(tail)
+    return _noun_base(sn)
+
+
+def _tbl_subjects(raw_tbl: str) -> tuple:
+    sn = _to_snake(raw_tbl)
+    return (sn, raw_tbl) if sn != raw_tbl else (raw_tbl,)
+
+
+def _sql_tenant_col(win: str) -> str:
+    win_filt = _JOIN_COL_EQ.sub(" ", win)
+    m = _SQL_TENANT_PRED.search(win_filt)
+    if m:
+        return _norm_tenant_col(m.group(1) or m.group(2))
+    for jm in _JOIN_TENANT_EQ_CAPTURE.finditer(win):
+        tcol = jm.group("tc1") or jm.group("tc2")
+        alias = jm.group("al1") or jm.group("al2")
+        pk = jm.group("pk1") or jm.group("pk2")
+        if alias and pk and re.search(
+            rf"\b[`\"\[]?{re.escape(alias)}[`\"\]]?\s*\.\s*[`\"\[]?{re.escape(pk)}[`\"\]]?"
+            rf"\s*(?:=|IN\b)\s*(?![`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?[A-Za-z_]\w*[`\"\]]?(?!\s*\())",
+            win_filt,
+            re.I,
+        ):
+            return _norm_tenant_col(tcol)
+    return ""
+
+
+def _orm_tenant_col(win: str) -> str:
+    filt = _strip_orm_projections(win)
+    filt = re.sub(r"\b\w+\s*:\s*(?:true|false|null|\{\s*not\s*:\s*null\s*\})", " ", filt, flags=re.I)
+    filt = re.sub(r"\b\w+__isnull\s*=\s*\w+", " ", filt)
+    filt = re.sub(r"(?:\b\w+\.)?\w+\s*(?:\.\s*is_?(?:not)?\s*\(\s*None\s*\)|[!=]=\s*None\b)", " ", filt)
+    tm = _TENANT_COL.search(filt) or _TENANT_CAMEL.search(filt)
+    if tm:
+        return _norm_tenant_col(tm.group(1))
+    rm = _ORM_TENANT_REL.search(filt)
+    return (rm.group(1).lower() + "_id") if rm else ""
+
+
+def _extract_queries(win: str) -> list:
+    """Return [(canon_key, raw_table_or_model, detected_tenant_col_or_empty)] for SQL (FROM + JOIN) and ORM queries."""
+    out = []
+    seen = set()
+    if _SQL_TRIGGER.search(win):
+        ctes = {m.group(1).lower() for m in _SQL_CTE_NAME.finditer(win)}
+        tcol = _sql_tenant_col(win)
+        tbls = [m.group(1) for m in _SQL_STMT.finditer(win)] + [m.group(1) for m in _SQL_JOIN_TBL.finditer(win)]
+        for raw_t in tbls:
+            tl = raw_t.lower()
+            if tl in _SQL_SKIP_TBL or tl in ctes:
+                continue
+            ck = _canon_tbl(tl)
+            if ck not in seen:
+                seen.add(ck)
+                out.append((ck, tl, tcol))
+    for rx in (_ORM_DJANGO, _ORM_PRISMA, _ORM_SA):
+        for m in rx.finditer(win):
+            raw_m = next((g for g in m.groups() if g), "")
+            if not raw_m:
+                continue
+            ck = _canon_tbl(raw_m)
+            if ck in seen:
+                continue
+            seen.add(ck)
+            out.append((ck, raw_m, _orm_tenant_col(win)))
+    return out
+
+
+def _any_route(text: str, path: str = "", prefix: str = ""):
+    r = _routes(text, path)
+    if r:
+        return (r[0], _apply_mount(prefix, r[1])), r[1]
+    if path and _FILE_ROUTE.search(path):
+        mv = _FILE_ROUTE_VERB.match(text)
+        if mv:
+            url = _file_route_url(path)
+            return (mv.group(1).upper(), url), url
+    return None, ""
+
+
+def _file_stem_key(path: str) -> str:
+    return re.sub(r"(?:/index|/__init__)?\.[A-Za-z0-9]+$", "", path)
+
+
+_NON_AUTHN_RE = re.compile(r"^(?:csrf|xsrf|captcha|ratelimit\w*|throttl\w*|cors|helmet)$")
+_AUTHN_CORE = re.compile(
+    r"^(?:auth(?!or|entic)\w*|authenticat\w+|authori[sz]\w+|permission\w*|acl|rbac|jwt|"
+    r"session|admin|user|users|owner|role|roles|staff|superuser|member|bearer|login|logged)$"
+)
+
+
+def _authn_ident(ident: str) -> bool:
+    ws = [w for w in words(ident) if w not in _AUTHOR]
+    if not ws or (_UI_WORDS & set(ws)):
+        return False
+    if any(_NON_AUTHN_RE.match(w) for w in ws) or ("rate" in ws and ("limit" in ws or "limiter" in ws)):
+        return any(_AUTHN_CORE.match(w) for w in ws)
+    return _auth_ident(ident)
+
+
+def _code_braces_parens(text: str) -> tuple[int, int]:
+    code = _strip_trailing_comment(text)
+    code = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`', '""', code)
+    return code.count("(") - code.count(")"), code.count("{") - code.count("}")
 
 
 def _line_auth_guard(text: str) -> str:
     if is_comment(text) or _IMPORT.match(text):
         return ""
-    clean = _REGEX_LIT.sub(" ", text)
+    clean = _strip_regex_lits(text)
     for m in _FASTAPI_AUTH_DEP.finditer(clean):
-        if set(words(m.group(1))) & _AUTH_DEP_WORDS:
+        if set(words(m.group(1))) & _AUTH_DEP_WORDS and not (
+            {"csrf", "xsrf", "captcha"} & set(words(m.group(1)))
+            and not any(_AUTHN_CORE.match(w) for w in words(m.group(1)))
+        ):
             return m.group(1).split(".")[-1]
     for ident in _IDENT.findall(clean):
-        if _auth_ident(ident):
+        if _authn_ident(ident):
             return ident
     return ""
 
@@ -1957,16 +2660,68 @@ def _route_window_guard(seq: list, idx: int, path: str) -> str:
         return g
     for j in range(idx - 1, max(-1, idx - 4), -1):
         t = seq[j][2].strip()
-        if not t or _routes(t, path) or t.endswith(("}", ";", "return")):
+        if not t or _any_route(t, path)[0] or t.endswith(("}", ";", "return")):
             break
         if t.startswith("@") and (g := _line_auth_guard(t)):
             return g
-    for j in range(idx + 1, min(len(seq), idx + 6)):
+    is_deco = seq[idx][2].lstrip().startswith("@")
+    if not is_deco:
+        p_depth, b_depth = _code_braces_parens(seq[idx][2])
+        if p_depth <= 0 and b_depth <= 0:
+            return ""
+        for j in range(idx + 1, min(len(seq), idx + 8)):
+            t = seq[j][2]
+            if _any_route(t, path)[0]:
+                break
+            if g := _line_auth_guard(t):
+                return g
+            dp, db = _code_braces_parens(t)
+            p_depth += dp
+            b_depth += db
+            if p_depth <= 0 and b_depth <= 0:
+                break
+        return ""
+    seen_def, def_indent, sig_parens = False, -1, 0
+    seen_brace, b_depth = False, 0
+    for j in range(idx + 1, min(len(seq), idx + 9)):
         t = seq[j][2]
-        if _routes(t, path) or (j > idx + 1 and re.match(r"^(?:async\s+)?(?:def|function|func)\b", t)):
+        stripped = t.strip()
+        if not stripped:
+            continue
+        if _any_route(t, path)[0]:
             break
-        if g := _line_auth_guard(t):
-            return g
+        if not seen_def and not seen_brace:
+            if stripped.startswith("}") or re.match(r"^\s*(?:const|let|var)\s+\w+\s*=", t):
+                break
+            if re.match(r"^\s*(?:export\s+)?(?:async\s+)?(?:def|function|func)\b", t):
+                seen_def = True
+                def_indent = len(t) - len(t.lstrip())
+                dp, db = _code_braces_parens(t)
+                sig_parens = max(0, dp)
+                if "{" in _strip_trailing_comment(t):
+                    seen_brace, b_depth = True, db
+            elif "{" in _strip_trailing_comment(t) and not stripped.startswith("@"):
+                _, db = _code_braces_parens(t)
+                seen_brace, b_depth = True, db
+            if g := _line_auth_guard(t):
+                return g
+            if seen_brace and b_depth <= 0:
+                break
+        else:
+            if re.match(r"^\s*(?:export\s+)?(?:async\s+)?(?:def|function|func|class)\b", t):
+                break
+            if seen_def and not seen_brace:
+                if sig_parens <= 0 and (len(t) - len(t.lstrip())) <= def_indent and not stripped.startswith((")", ":")):
+                    break
+                dp, _ = _code_braces_parens(t)
+                sig_parens = max(0, sig_parens + dp)
+            if g := _line_auth_guard(t):
+                return g
+            if seen_brace:
+                _, db = _code_braces_parens(t)
+                b_depth += db
+                if b_depth <= 0:
+                    break
     return ""
 
 
@@ -2055,13 +2810,41 @@ def _py_guard_findings(f: FileDiff, fd: FileDiff, c: Change):
                     break
 
 
+def _lang_family(path: str) -> str:
+    m = re.search(r"\.([A-Za-z0-9]+)$", path)
+    ext = m.group(1).lower() if m else ""
+    if ext in ("js", "mjs", "cjs", "ts", "tsx", "jsx"):
+        return "js"
+    return ext
+
+
+def _scan_basis_routes(lines: list, sp: str, c: Change, mount_guarded: dict) -> list:
+    sp_pfxs, _, m_guard = _effective_mounts_for(c, sp, lines=lines)
+    pfx = sp_pfxs[0] if sp_pfxs else ""
+    seq = [(" ", idx + 1, ln) for idx, ln in enumerate(lines)]
+    rw_g = (
+        next((g for _, _, t in seq if not is_comment(t) and _ROUTER_WIDE_AUTH.search(t) and (g := _line_auth_guard(t))), "")
+        or m_guard
+        or mount_guarded.get(sp, "")
+        or mount_guarded.get(_file_stem_key(sp), "")
+    )
+    out = []
+    for idx, (_, _, t) in enumerate(seq):
+        if is_comment(t):
+            continue
+        r, raw_p = _any_route(t, sp, pfx)
+        if r and not _open_by_nature(raw_p) and not _open_by_nature(r[1]):
+            out.append((r, rw_g or _route_window_guard(seq, idx, sp)))
+    return out
+
+
 def d_invariants(c: Change):
     todo = []
     for f in c.files:
         if not is_app_code(f.path) or f.status == "deleted":
             continue
-        has_new_route = f.status == "modified" and any(_routes(l.text, f.path) for l in code_lines(c, f, "+"))
-        has_new_sql = not _MIGRATION.search(f.path) and any(_SQL_TRIGGER.search(l.text) for l in code_lines(c, f, "+"))
+        has_new_route = any(_any_route(l.text, f.path)[0] for l in code_lines(c, f, "+"))
+        has_new_sql = not _MIGRATION.search(f.path) and any(_QUERY_TRIGGER.search(l.text) for l in code_lines(c, f, "+"))
         is_py = f.path.endswith(".py") and any(
             re.search(r"\b(?:if\s+(?:False|0)\b|return\b|(?:is|has|can)_[a-z]\w*\s*\()|==|!=|<=|>=", l.text)
             for l in code_lines(c, f, "+")
@@ -2070,67 +2853,171 @@ def d_invariants(c: Change):
             todo.append((f, has_new_route, has_new_sql, is_py))
     if c.prefetch:   # these checks read whole files: one git process for all of them, not one each
         c.prefetch([f.path for f, *_ in todo if f.status != "added"])
+    _, mount_guarded = _mount_prefixes(c) if any(r for _, r, _, _ in todo) else ({}, {})
     for f, has_new_route, has_new_sql, is_py in todo:
         refetched = (c.refetch(f.path) if (c.refetch and f.status != "added") else None)
         fd = refetched or f
 
         if has_new_route:
+            all_f_pfxs, unguarded_f_pfxs, m_guard = _effective_mounts_for(c, f.path)
+            base_pfx = unguarded_f_pfxs[0] if unguarded_f_pfxs else (all_f_pfxs[0] if all_f_pfxs else "")
             old_seq = [(l.sign, l.old, l.text) for h in fd.hunks for l in h if l.sign in (" ", "-")]
             new_seq = [(l.sign, l.new, l.text) for h in fd.hunks for l in h if l.sign in (" ", "+")]
-            router_guarded = any(_ROUTER_WIDE_AUTH.search(t) and _line_auth_guard(t) for _, _, t in new_seq)
+            router_guarded = (
+                any(not is_comment(t) and _ROUTER_WIDE_AUTH.search(t) and _line_auth_guard(t) for _, _, t in new_seq)
+                or bool(m_guard)
+                or not unguarded_f_pfxs
+                or f.path in mount_guarded
+                or _file_stem_key(f.path) in mount_guarded
+            )
             if not router_guarded:
-                old_routes = [(r, _route_window_guard(old_seq, i, f.path))
-                              for i, (_, _, t) in enumerate(old_seq)
-                              if not is_comment(t) and (r := _routes(t, f.path)) and not _open_by_nature(r[1])]
-                if len(old_routes) >= 2 and all(g for _, g in old_routes):
-                    old_keys = {r for r, _ in old_routes}
-                    guard = max({g for _, g in old_routes}, key=lambda g: sum(1 for _, x in old_routes if x == g))
+                old_routes = []
+                old_keys_by_pfx = {up: set() for up in unguarded_f_pfxs}
+                for i, (_, _, t) in enumerate(old_seq):
+                    if is_comment(t):
+                        continue
+                    for up in unguarded_f_pfxs:
+                        ru, _ = _any_route(t, f.path, up)
+                        if ru:
+                            old_keys_by_pfx[up].add(ru)
+                    r, raw_p = _any_route(t, f.path, base_pfx)
+                    if r and not _open_by_nature(raw_p) and not _open_by_nature(r[1]):
+                        old_routes.append((r, _route_window_guard(old_seq, i, f.path)))
+                baseline = list(old_routes)
+                if len(baseline) < 2 and all(g for _, g in baseline) and c.read_basis:
+                    fam = _lang_family(f.path)
+                    checked_files = {f.path}
+                    if c.list_basis_dir:
+                        for sp in c.list_basis_dir(os.path.dirname(f.path)):
+                            if sp in checked_files or not is_app_code(sp) or _lang_family(sp) != fam:
+                                continue
+                            checked_files.add(sp)
+                            baseline.extend(_scan_basis_routes(c.read_basis(sp), sp, c, mount_guarded))
+                    if len(baseline) < 2 and all(g for _, g in baseline) and c.repo_grep:
+                        if _FILE_ROUTE.search(f.path):
+                            terms = ["export async function ", "export function ", "export const "]
+                            hits = [sp for sp, _ in c.repo_grep(terms) if _FILE_ROUTE.search(sp)]
+                        elif fam == "py":
+                            hits = [sp for sp, _ in c.repo_grep(["@router.", "@app.", "@bp.", "@blueprint.", "path("])]
+                        elif fam == "js":
+                            hits = [sp for sp, _ in c.repo_grep(["router.get(", "router.post(", "app.get(", "app.post(", "@Get(", "@Post("])]
+                        elif fam == "rb":
+                            hits = [sp for sp, _ in c.repo_grep(["before_action", "resources "])]
+                        elif fam == "go":
+                            hits = [sp for sp, _ in c.repo_grep(["HandleFunc(", ".GET(", ".POST("])]
+                        else:
+                            hits = []
+                        for sp in dict.fromkeys(hits):
+                            if sp in checked_files or not is_app_code(sp) or _lang_family(sp) != fam:
+                                continue
+                            checked_files.add(sp)
+                            baseline.extend(_scan_basis_routes(c.read_basis(sp), sp, c, mount_guarded))
+                            if len(checked_files) >= 18:
+                                break
+                if len(baseline) >= 2 and all(g for _, g in baseline):
+                    guard = max({g for _, g in baseline}, key=lambda g: sum(1 for _, x in baseline if x == g))
                     for i, (sgn, no, t) in enumerate(new_seq):
                         if sgn != "+" or is_comment(t) or norm(t) in c.removed_norm:
                             continue
-                        r = _routes(t, f.path)
-                        if r and r not in old_keys and not _open_by_nature(r[1]) and not _route_window_guard(new_seq, i, f.path):
-                            label = " ".join(x for x in r if x)
-                            yield Finding("auth-omitted", f"New endpoint `{label}` has no `{guard}` guard",
-                                          f.path, no, t, short=label, subjects=_route_subjects(r[1], r[0]), route=r)
+                        if _route_window_guard(new_seq, i, f.path):
+                            continue
+                        for up in unguarded_f_pfxs:
+                            r, raw_p = _any_route(t, f.path, up)
+                            if (r and r not in old_keys_by_pfx[up] and not _open_by_nature(raw_p)
+                                    and not _open_by_nature(r[1])):
+                                label = " ".join(x for x in r if x)
+                                yield Finding("auth-omitted", f"New endpoint `{label}` has no `{guard}` guard",
+                                              f.path, no, t, short=label, subjects=_route_subjects(r[1], r[0]), route=r)
 
         if has_new_sql:
             old_seq = [(l.sign, l.old, l.text) for h in fd.hunks for l in h if l.sign in (" ", "-")]
             new_seq = [(l.sign, l.new, l.text) for h in fd.hunks for l in h if l.sign in (" ", "+")]
 
-            def sql_win(seq: list, idx: int) -> str:
-                parts = [seq[idx][2]]
-                for j in range(idx + 1, min(len(seq), idx + 7)):
-                    s = seq[j][2].strip()
-                    if not s or re.match(r"^(?:async\s+)?(?:def|function|func)\b|^@|^(?:router|app)\.", s):
+            def sql_win(seq: list, idx: int) -> tuple[str, int]:
+                first_ln = seq[idx][2]
+                first_ind = len(first_ln) - len(first_ln.lstrip())
+                parts = [first_ln]
+                end_idx = idx
+                p_depth, b_depth = _code_braces_parens(first_ln)
+                in_triple = bool(first_ln.count('"""') % 2 or first_ln.count("'''") % 2 or first_ln.count("`") % 2)
+                for j in range(idx + 1, min(len(seq), idx + 12)):
+                    raw_ln = seq[j][2]
+                    s = raw_ln.strip()
+                    if not s or re.match(r"^(?:export\s+)?(?:async\s+)?(?:def|function|func|class)\b|^@|^(?:router|app)\.", s):
                         break
-                    parts.append(seq[j][2])
-                return " ".join(parts)
+                    prev_s = parts[-1].rstrip()
+                    if not in_triple and p_depth <= 0 and b_depth <= 0:
+                        if _QUERY_TRIGGER.search(s) and not re.match(
+                            r"(?i)^(?:WHERE|AND|OR|JOIN|LEFT|INNER|RIGHT|CROSS|ON|HAVING|UNION|INTERSECT|EXCEPT)\b", s
+                        ):
+                            break
+                        if not prev_s.endswith(("\\", "+", ",", "(", "{")) and not s.startswith((".", '"', "'", "`", "f\"", "f'")):
+                            if re.match(r"^(?:return|yield|raise|throw|const|let|var|await|if|for|while|with|try)\b", s):
+                                break
+                            if (len(raw_ln) - len(raw_ln.lstrip())) <= first_ind and re.match(r"^[A-Za-z_$][\w$]*\s*=(?!=)", s):
+                                break
+                    parts.append(raw_ln)
+                    end_idx = j
+                    dp, db = _code_braces_parens(raw_ln)
+                    p_depth += dp
+                    b_depth += db
+                    if raw_ln.count('"""') % 2 or raw_ln.count("'''") % 2 or raw_ln.count("`") % 2:
+                        in_triple = not in_triple
+                return " ".join(parts), end_idx
 
-            tbl_cols = {}
-            for i, (_, _, t) in enumerate(old_seq):
-                if is_comment(t) or not _SQL_TRIGGER.search(t):
+            added_q = []
+            unscoped_cands = {}   # canon_key -> set of search terms
+            for i, (sgn, no, t) in enumerate(new_seq):
+                if sgn != "+" or is_comment(t) or norm(t) in c.removed_norm or not _QUERY_TRIGGER.search(t):
                     continue
-                win = sql_win(old_seq, i)
-                m = _SQL_STMT.search(win)
-                if not m or m.group(1).lower() in _SQL_SKIP_TBL:
-                    continue
-                tm = _TENANT_COL.search(win)
-                tbl_cols.setdefault(m.group(1).lower(), []).append(tm.group(1) if tm else "")
-            scoped = {tbl: cols[0] for tbl, cols in tbl_cols.items() if cols and all(cols)}
-            if scoped:
-                reported_until = -1
-                for i, (sgn, no, t) in enumerate(new_seq):
-                    if i <= reported_until or sgn != "+" or is_comment(t) or norm(t) in c.removed_norm or not _SQL_TRIGGER.search(t):
+                win, end_i = sql_win(new_seq, i)
+                qitems = _extract_queries(win)
+                if qitems:
+                    added_q.append((i, end_i, no, t, qitems))
+                    for ck, raw_t, tcol in qitems:
+                        if not tcol:
+                            sn = _to_snake(raw_t)
+                            unscoped_cands.setdefault(ck, set()).update({raw_t, sn, ck, ck + "s"})
+
+            if unscoped_cands:
+                tbl_cols = {}
+                for i, (_, _, t) in enumerate(old_seq):
+                    if is_comment(t) or not _QUERY_TRIGGER.search(t):
                         continue
-                    win = sql_win(new_seq, i)
-                    m = _SQL_STMT.search(win)
-                    tbl = m.group(1).lower() if m else ""
-                    if tbl in scoped and not _TENANT_COL.search(win):
-                        col = scoped[tbl]
-                        reported_until = i + 1
-                        yield Finding("tenant-unscoped", f"Query on `{tbl}` omits `{col}` filter",
-                                      f.path, no, t, short=f"`{tbl}` (no `{col}`)", subjects=(tbl,))
+                    for ck, _, tcol in _extract_queries(sql_win(old_seq, i)[0]):
+                        tbl_cols.setdefault(ck, []).append(tcol)
+
+                missing_cks = [ck for ck in unscoped_cands if ck not in tbl_cols]
+                if missing_cks and c.repo_grep and c.read_basis:
+                    terms = sorted({tm for ck in missing_cks for tm in unscoped_cands[ck] if len(tm) >= 3})
+                    seen_p = {f.path}
+                    for sp, _ in c.repo_grep(terms):
+                        if sp in seen_p or not is_app_code(sp) or _MIGRATION.search(sp):
+                            continue
+                        seen_p.add(sp)
+                        b_seq = [(" ", idx + 1, ln) for idx, ln in enumerate(c.read_basis(sp))]
+                        for idx, (_, _, bt) in enumerate(b_seq):
+                            if is_comment(bt) or not _QUERY_TRIGGER.search(bt):
+                                continue
+                            for ck, _, tcol in _extract_queries(sql_win(b_seq, idx)[0]):
+                                if ck in missing_cks:
+                                    tbl_cols.setdefault(ck, []).append(tcol)
+                        if len(seen_p) >= 18:
+                            break
+
+                scoped = {ck: cols[0] for ck, cols in tbl_cols.items() if cols and all(cols)}
+                if scoped:
+                    reported_until = -1
+                    for i, end_i, no, t, qitems in added_q:
+                        if i <= reported_until:
+                            continue
+                        bad = [(ck, raw_t) for ck, raw_t, tcol in qitems if not tcol and ck in scoped]
+                        if bad:
+                            reported_until = end_i
+                            for ck, raw_t in bad:
+                                col = scoped[ck]
+                                yield Finding("tenant-unscoped", f"Query on `{raw_t}` omits `{col}` filter",
+                                              f.path, no, t, short=f"`{raw_t}` (no `{col}`)", subjects=_tbl_subjects(raw_t))
 
         if is_py and (refetched is not None or f.status == "added"):
             yield from _py_guard_findings(f, fd, c)
@@ -2148,14 +3035,16 @@ def detect(c: Change) -> list:
     out = []
     for group in by_line.values():
         kinds = {}
-        for x in group:   # one finding per kind per line, the first wins
-            kinds.setdefault(x.kind, x)
-        if len(kinds) > 1:
-            for weak in WEAK_KINDS & set(kinds):
-                if len(kinds) > 1:
-                    del kinds[weak]
-            if "auth-removed" in kinds:
-                kinds.pop("validation-removed", None)
+        for x in group:   # one finding per kind per line (or per distinct mounted route), the first wins
+            kinds.setdefault((x.kind, x.route) if x.route else x.kind, x)
+        present = {x.kind for x in kinds.values()}
+        if len(present) > 1:
+            for weak in WEAK_KINDS & present:
+                if len(present) > 1:
+                    kinds = {k: v for k, v in kinds.items() if v.kind != weak}
+                    present.discard(weak)
+            if any(v.kind == "auth-removed" for v in kinds.values()):
+                kinds = {k: v for k, v in kinds.items() if v.kind != "validation-removed"}
         out.extend(kinds.values())
     return out
 
@@ -2360,6 +3249,18 @@ def _strip_api_prefix(segs: tuple) -> tuple:
     return segs[i:]
 
 
+def _leading_api_versions(segs: tuple) -> tuple:
+    if segs == ("/",):
+        return ()
+    vers = []
+    i = 0
+    while i < len(segs) and (segs[i] == "api" or re.fullmatch(r"v\d+(?:\.\d+)?", segs[i])):
+        if segs[i] != "api":
+            vers.append(segs[i])
+        i += 1
+    return tuple(vers)
+
+
 def _clause_http_methods(text: str, kind: str) -> set:
     methods = {m.group(1).upper() for m in _HTTP_VERB_UPPER.finditer(text)}
     for m in _HTTP_VERB_PROSE.finditer(text):
@@ -2420,11 +3321,16 @@ def _noun_base(w: str) -> str:
 
 
 def _word_forms_rx(w: str) -> str:
-    b = _noun_base(w)
-    forms = {w.lower(), b, b + "s", b + "es"}
+    sn = _to_snake(w)
+    b = _noun_base(sn)
+    forms = {w.lower(), sn, b, b + "s", b + "es"}
     if b.endswith("y") and len(b) > 2:
         forms.add(b[:-1] + "ies")
-    return "(?:" + "|".join(sorted((re.escape(x) for x in forms if x), key=len, reverse=True)) + ")"
+    pats = []
+    for x in sorted((f for f in forms if f), key=len, reverse=True):
+        esc = re.escape(x)
+        pats.append(esc.replace("_", r"[ _\-]") if "_" in x else esc)
+    return "(?:" + "|".join(dict.fromkeys(pats)) + ")"
 
 
 def _strict_tokens(ident: str) -> list:
@@ -2537,6 +3443,9 @@ def _covers_route(clause: str, f: Finding) -> str:
                 if seg_methods and f_method not in seg_methods:
                     continue
             r_core = _strip_api_prefix(r_segs)
+            r_vers, f_vers = _leading_api_versions(r_segs), _leading_api_versions(f_segs)
+            if r_vers and f_vers and r_vers != f_vers:
+                continue
             if r_segs != f_segs and not (f_core and r_core == f_core):
                 continue
             if f.kind == "auth-omitted":
@@ -2573,6 +3482,11 @@ def _covers_route(clause: str, f: Finding) -> str:
     if explicit_methods and f_method and f_method != "ALL" and f_method not in explicit_methods:
         return ""
     prose_low = prose.lower()
+    f_vers = _leading_api_versions(f_segs)
+    if f_vers:
+        prose_vers = set(re.findall(r"\bv\d+(?:\.\d+)?\b", prose_low))
+        if prose_vers and not (set(f_vers) <= prose_vers):
+            return ""
     if len(static_segs) >= 3:
         phrase_rx = r"[\s/\-]+".join(_seg_pattern(s) for s in static_segs)
         if not re.search(phrase_rx, prose_low):
@@ -2793,14 +3707,256 @@ _LEADING_HARNESS_TAG = re.compile(
 )
 
 
+_AGY_STRIP_TAGS = re.compile(
+    r"<(ADDITIONAL_METADATA|SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|CONTEXT_SUMMARY)\b[^>]*>.*?</\1>",
+    re.S,
+)
+
+
 def _said_at(rec, fallback: float) -> float:
-    ts = rec.get("timestamp")
+    ts = rec.get("timestamp") or rec.get("created_at")
     if isinstance(ts, str):
         try:
             return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
         except ValueError:
             pass
     return fallback
+
+
+def _clean_antigravity_input(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    stripped = _AGY_STRIP_TAGS.sub("", raw)
+    if not stripped.strip():
+        return ""
+    reqs = [m.strip() for m in re.findall(r"<USER_REQUEST>(.*?)</USER_REQUEST>", stripped, re.S) if m.strip()]
+    text = "\n\n".join(reqs) if reqs else stripped
+    text = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", text)).strip()
+    if not text or text.startswith("[Request interrupted") or _LEADING_HARNESS_TAG.match(text):
+        return ""
+    return text
+
+
+def _transcript_messages(path: Path, until=None):
+    """Extract (last_ts, [user_messages], agent_label) from an explicit Claude, Codex or Antigravity JSONL transcript."""
+    if not path.is_file():
+        return None
+    try:
+        mtime = path.stat().st_mtime
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines, mtime = [], 0.0
+    said, last, agent = [], 0.0, "agent"
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rtype = rec.get("type")
+        text = ""
+        if rtype == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
+            agent = "Antigravity"
+            text = _clean_antigravity_input(str(rec.get("content") or ""))
+        elif rtype == "user" and not rec.get("isMeta") and not rec.get("isSidechain"):
+            agent = "Claude Code"
+            msg = rec.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                continue
+            raw = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+            raw = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", raw)).strip()
+            if raw and not raw.startswith(("[Request interrupted", "Caveat:")) and not _LEADING_HARNESS_TAG.match(raw):
+                text = raw
+        elif rtype == "event_msg" and isinstance(rec.get("payload"), dict):
+            agent = "Codex"
+            pay = rec["payload"]
+            ptype = pay.get("type")
+            raw = ""
+            if ptype == "user_message":
+                raw = str(pay.get("message") or "")
+            elif ptype == "item_completed" and isinstance(pay.get("item"), dict) and pay["item"].get("type") == "UserMessage":
+                blocks = pay["item"].get("content") or []
+                if isinstance(blocks, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                    raw = "\n".join(
+                        b.get("text", "") for b in blocks
+                        if isinstance(b, dict) and b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str)
+                    )
+            raw = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", raw)).strip()
+            if raw and not raw.startswith("[Request interrupted") and not _LEADING_HARNESS_TAG.match(raw):
+                text = raw
+        if text:
+            when = _said_at(rec, mtime)
+            if until is None or when <= until:
+                if not said or said[-1] != text:
+                    said.append(text)
+                last = max(last, when)
+    return (last, said, agent) if said else None
+
+
+def _antigravity_db_workspaces(brain: Path) -> dict[str, tuple[set[str], bool]]:
+    db_path = brain.parent / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}
+    try:
+        import sqlite3
+        import urllib.parse
+    except ImportError:
+        return {}
+    meta: dict[str, tuple[set[str], bool]] = {}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries"
+            ).fetchall()
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError):
+        return {}
+    for cid, raw_ws, parent_cid, depth in rows:
+        is_sub = bool(parent_cid) or bool(depth and int(depth) > 0)
+        ws_paths: set[str] = set()
+        if raw_ws:
+            try:
+                uris = json.loads(raw_ws)
+            except ValueError:
+                uris = []
+            if isinstance(uris, list):
+                for u in uris:
+                    if isinstance(u, str) and u:
+                        parsed = urllib.parse.urlparse(u)
+                        p_str = urllib.parse.unquote(parsed.path) if parsed.scheme == "file" else u
+                        if p_str:
+                            ws_paths.add(os.path.realpath(p_str))
+        meta[str(cid)] = (ws_paths, is_sub)
+    return meta
+
+
+_BROAD_WS_ROOTS = {"/", "/Users", "/home", "/tmp", "/private/tmp", "/var", "/private/var"}
+
+
+def _ws_overlaps_targets(ws_paths: set[str], targets: list[str]) -> bool:
+    home_real = os.path.realpath(str(Path.home()))
+    for w in ws_paths:
+        if not w or w in _BROAD_WS_ROOTS or w == home_real:
+            continue
+        for t in targets:
+            if w == t or t.startswith(w + os.sep) or w.startswith(t + os.sep):
+                return True
+    return False
+
+
+def _antigravity_record_workspace_relation(rec: dict, targets: list[str], target_set: set[str], brain_root: str = "") -> str:
+    """Return 'match' if record touches `targets`, 'foreign' if it writes outside `targets` (excluding brain dir), else ''."""
+    for key in ("cwd", "workspace"):
+        val = rec.get(key)
+        if isinstance(val, str) and val:
+            rp = os.path.realpath(val)
+            if rp in target_set or _ws_overlaps_targets({rp}, targets):
+                return "match"
+            return "foreign"
+    tcalls = rec.get("tool_calls")
+    saw_foreign = False
+    if isinstance(tcalls, list):
+        for tc in tcalls:
+            if not isinstance(tc, dict):
+                continue
+            if str(tc.get("name") or "") not in ("write_file", "edit_file", "MultiEdit", "Write", "Edit", "apply_patch"):
+                continue
+            args = tc.get("args") if isinstance(tc.get("args"), dict) else (tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {})
+            raw_p = str(args.get("Path") or args.get("path") or args.get("file_path") or "").strip().strip('"').strip("'")
+            if raw_p:
+                rp = os.path.realpath(raw_p)
+                if any(rp == t or rp.startswith(t + os.sep) for t in targets):
+                    return "match"
+                if not (brain_root and (rp == brain_root or rp.startswith(brain_root + os.sep))):
+                    saw_foreign = True
+    return "foreign" if saw_foreign else ""
+
+
+def _antigravity_session_ask(root: str, until=None):
+    brain = Path(os.environ.get("ANTIGRAVITY_BRAIN_DIR") or Path.home() / ".gemini" / "antigravity" / "brain")
+    if not brain.is_dir():
+        return None
+    brain_real = os.path.realpath(str(brain))
+    targets = [os.path.realpath(str(Path(d).resolve())) for d in dict.fromkeys([root, os.getcwd()]) if d]
+    if not targets:
+        return None
+    target_set = set(targets)
+    db_meta = _antigravity_db_workspaces(brain)
+    try:
+        candidates = list(brain.glob("*/.system_generated/logs/transcript.jsonl")) + list(brain.glob("*.jsonl"))
+        files = sorted(set(candidates), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        files = []
+    best = None
+    for path in files[:25 if until is None else 80]:
+        cid = path.parents[2].name if path.name == "transcript.jsonl" and path.parent.name == "logs" else path.stem
+        db_bound = False
+        if cid in db_meta:
+            ws_paths, is_sub = db_meta[cid]
+            if is_sub:
+                continue
+            if ws_paths:
+                if not _ws_overlaps_targets(ws_paths, targets):
+                    continue
+                db_bound = True
+        matched_ws = db_bound
+        turns = []   # [(msgs_list, last_ts, saw_match, saw_foreign)]
+        try:
+            mtime = path.stat().st_mtime
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    need_ws = not db_bound and any(
+                        tok in line for tok in ("write_file", "edit_file", "MultiEdit", "apply_patch", '"Write"', '"Edit"', '"cwd"', '"workspace"')
+                    )
+                    need_msg = '"USER_INPUT"' in line and '"USER_EXPLICIT"' in line
+                    if not need_ws and not need_msg:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    when = _said_at(rec, mtime)
+                    if until is not None and when > until:
+                        continue
+                    if need_ws:
+                        rel_ws = _antigravity_record_workspace_relation(rec, targets, target_set, brain_real)
+                        if rel_ws == "match":
+                            matched_ws = True
+                            if turns:
+                                turns[-1][2] = True
+                        elif rel_ws == "foreign" and turns:
+                            turns[-1][3] = True
+                    if not need_msg or rec.get("type") != "USER_INPUT" or rec.get("source") != "USER_EXPLICIT":
+                        continue
+                    text = _clean_antigravity_input(str(rec.get("content") or ""))
+                    if text:
+                        turns.append([[text], when, False, False])
+        except OSError:
+            turns = []
+        if not matched_ws or not turns:
+            continue
+        said, last = [], 0.0
+        for msgs, ts_val, saw_m, saw_f in turns:
+            if not db_bound and saw_f and not saw_m:
+                continue
+            for m_txt in msgs:
+                if not said or said[-1] != m_txt:
+                    said.append(m_txt)
+            last = max(last, ts_val)
+        if not said:
+            continue
+        if until is None:
+            return (last, said, "Antigravity")
+        if best is None or last > best[0]:
+            best = (last, said, "Antigravity")
+    return best
 
 
 def _claude_session_ask(root: str, until=None):
@@ -2937,29 +4093,35 @@ def _github_pr_ask():
 
 
 def session_ask(root: str, until=None):
-    """The human's messages from the most recent Claude Code or Codex session in this directory,
+    """The human's messages from the most recent Claude Code, Codex or Antigravity session in this directory,
     or the pull request title/body when running in GitHub Actions.
 
     For a change that is already committed, `until` is when: a chat held after the commit cannot be
     what asked for it, so only messages from before count."""
-    claude_only = "CLAUDE_CONFIG_DIR" in os.environ and "CODEX_HOME" not in os.environ
-    codex_only = "CODEX_HOME" in os.environ and "CLAUDE_CONFIG_DIR" not in os.environ
+    explicit_dirs = {
+        k for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_BRAIN_DIR")
+        if k in os.environ
+    }
     cands = []
-    if not codex_only:
+    if not explicit_dirs or "CLAUDE_CONFIG_DIR" in explicit_dirs:
         c = _claude_session_ask(root, until)
         if c:
             cands.append(c)
-    if not claude_only:
+    if not explicit_dirs or "CODEX_HOME" in explicit_dirs:
         x = _codex_session_ask(root, until)
         if x:
             cands.append(x)
+    if not explicit_dirs or "ANTIGRAVITY_BRAIN_DIR" in explicit_dirs:
+        a = _antigravity_session_ask(root, until)
+        if a:
+            cands.append(a)
     if cands:
         _, said, agent = max(cands, key=lambda item: item[0])
         suffix = "from before that commit" if until is not None else "here"
         qual = "" if until is not None else "latest "
         return Ask("\n\n".join(said)[-12000:],
                    f"your {len(said)} message{'s' * (len(said) != 1)} in the {qual}{agent} session {suffix}")
-    if not claude_only and not codex_only:
+    if not explicit_dirs or "GITHUB_EVENT_PATH" in os.environ:
         return _github_pr_ask()
     return None
 
@@ -3130,7 +4292,54 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
             pass
         return ""
 
-    return Change(parse_diff(text), label, refetch, existed, until, callers, commit_log, prefetch), root
+    grep_cache = {}
+    basis_file_cache = {}
+    basis_dir_cache = {}
+
+    def repo_grep(terms, pathspec="."):
+        key = (tuple(terms), pathspec)
+        if key not in grep_cache:
+            rows = []
+            if basis != _EMPTY_TREE and terms:
+                prefix = basis + ":"
+                try:
+                    out = git("grep", "-I", "-z", "-F", *[x for s in terms for x in ("-e", s)], basis, "--", pathspec,
+                              cwd=root, ok=(0, 1))
+                except Fail:
+                    out = ""
+                for ln in out.splitlines():
+                    p_raw, _, line_txt = ln.partition("\0")
+                    p_rel = p_raw[len(prefix):] if p_raw.startswith(prefix) else p_raw
+                    if line_txt and is_app_code(p_rel) and not is_comment(line_txt):
+                        rows.append((p_rel, line_txt))
+            grep_cache[key] = rows
+        return grep_cache[key]
+
+    def read_basis(path):
+        if path not in basis_file_cache:
+            if basis == _EMPTY_TREE or not path:
+                basis_file_cache[path] = []
+            else:
+                try:
+                    basis_file_cache[path] = git("show", f"{basis}:{path}", cwd=root).splitlines()
+                except Fail:
+                    basis_file_cache[path] = []
+        return basis_file_cache[path]
+
+    def list_basis_dir(dir_path):
+        if dir_path not in basis_dir_cache:
+            if basis == _EMPTY_TREE:
+                basis_dir_cache[dir_path] = []
+            else:
+                target = f"{basis}:{dir_path}" if dir_path else basis
+                try:
+                    names = [n.strip() for n in git("ls-tree", "--name-only", target, cwd=root).splitlines() if n.strip()]
+                    basis_dir_cache[dir_path] = [f"{dir_path}/{n}" if dir_path else n for n in names]
+                except Fail:
+                    basis_dir_cache[dir_path] = []
+        return basis_dir_cache[dir_path]
+
+    return Change(parse_diff(text), label, refetch, existed, until, callers, commit_log, prefetch, repo_grep, read_basis, list_basis_dir), root
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3189,6 +4398,36 @@ def match_approval(fid: str, amap: dict) -> str:
     return ""
 
 
+def _ratified_path(root: str) -> str:
+    if not root:
+        return ""
+    try:
+        gd_raw = git("rev-parse", "--git-common-dir", cwd=root).strip()
+    except Fail:
+        gd_raw = ""
+    if not gd_raw:
+        return ""
+    gd = Path(gd_raw)
+    if not gd.is_absolute():
+        gd = (Path(root) / gd).resolve()
+    return str(gd / "unasked" / "ratified.json")
+
+
+def _load_ratified(root: str) -> dict:
+    rp_str = _ratified_path(root)
+    if not rp_str:
+        return {}
+    rp = Path(rp_str)
+    if not rp.is_file():
+        return {}
+    try:
+        data = json.loads(rp.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    rat = data.get("ratified") if isinstance(data, dict) else None
+    return {str(k).lower(): str(v) for k, v in rat.items()} if isinstance(rat, dict) else {}
+
+
 def approve_ranks(root: str, rows: list, ranks: list, reason: str = "") -> str:
     if not root:
         raise Fail("cannot write .unasked-approved without a repository (use a git worktree)")
@@ -3224,6 +4463,18 @@ def approve_ranks(root: str, rows: list, ranks: list, reason: str = "") -> str:
             added.append(x)
     ap_file.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
     shown = added or chosen
+    rp_str = _ratified_path(root)
+    if rp_str:
+        rp = Path(rp_str)
+        try:
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            cur_rat = _load_ratified(root)
+            note_val = norm(reason) if reason.strip() else datetime.now().isoformat(timespec="seconds")
+            for x in shown:
+                cur_rat[x.fid] = note_val
+            rp.write_text(json.dumps({"ratified": cur_rat}, indent=2) + "\n", encoding="utf-8")
+        except OSError as err:
+            sys.stderr.write(f"unasked: could not record local ratification in {rp}: {err}\n")
     lines = [f"approved {len(shown)} decision{'s' * (len(shown) != 1)} in .unasked-approved:"]
     for x in shown:
         lines.append(f"  {x.fid}  {x.title} ({x.file}:{x.line})")
@@ -3681,7 +4932,7 @@ def setup_skills(home: Path | None = None) -> str:
         out.append("  (no agent tools found in your home folder yet; the skill is ready for when there are)")
     manifest = {"version": VERSION, "canonical": str(canon_dir), "placed": placed}
     (canon_dir / ".install-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    out.append("tip: inside a repo, run `unasked --install-hook claude` to hand unasked hard-to-undo changes back to the agent")
+    out.append("tip: inside a repo, run `unasked --install-hook all` to actively stop unasked agent actions")
     return "\n".join(out) + "\n"
 
 
@@ -3700,49 +4951,144 @@ def uninstall_skills(home: Path | None = None) -> str:
     return ("\n".join(["uninstalled unasked agent skills:", *removed]) if removed else "nothing to uninstall") + "\n"
 
 
+_PRETOOL_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit|apply_patch|exec_command|shell|run_command|write_file|edit_file"
+_AGY_PRETOOL_MATCHER = "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|Bash|Write|Edit|MultiEdit"
+
+
+def _write_json_agent_hooks(cfg_path: Path, hook_cmd: str, marker: str):
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    data = {}
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except ValueError:
+            raise Fail(f"{cfg_path} is not valid JSON; refusing to overwrite")
+    if not isinstance(data, dict):
+        raise Fail(f"{cfg_path} does not contain a JSON object; refusing to overwrite")
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise Fail(f"{cfg_path} `hooks` field is not a JSON object; refusing to overwrite")
+    changed = False
+    for event in ("SessionStart", "PreToolUse", "Stop"):
+        groups = hooks.setdefault(event, [])
+        found = False
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            for h in (g.get("hooks") or []):
+                if isinstance(h, dict) and marker in str(h.get("command", "")):
+                    found = True
+                    if h.get("command") != hook_cmd:
+                        h["command"] = hook_cmd
+                        changed = True
+                    if event == "PreToolUse" and g.get("matcher") in (None, "", ".*"):
+                        g["matcher"] = _PRETOOL_MATCHER
+                        changed = True
+        if not found:
+            entry = {"hooks": [{"type": "command", "command": hook_cmd}]}
+            if event == "PreToolUse":
+                entry["matcher"] = _PRETOOL_MATCHER
+            groups.append(entry)
+            changed = True
+    if changed or not cfg_path.is_file():
+        cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_antigravity_hooks(cfg_path: Path, hook_cmd: str, marker: str):
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    data = {}
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except ValueError:
+            raise Fail(f"{cfg_path} is not valid JSON; refusing to overwrite")
+    if not isinstance(data, dict):
+        raise Fail(f"{cfg_path} does not contain a JSON object; refusing to overwrite")
+    changed = False
+    if isinstance(data.get("hooks"), dict):   # clean up legacy Claude-style top-level `hooks` wrapper if ours
+        legacy = data["hooks"]
+        for ev in list(legacy):
+            if isinstance(legacy[ev], list):
+                kept = [
+                    g for g in legacy[ev]
+                    if not (isinstance(g, dict) and (
+                        marker in str(g.get("command", ""))
+                        or any(isinstance(h, dict) and marker in str(h.get("command", "")) for h in (g.get("hooks") or []))
+                    ))
+                ]
+                if len(kept) != len(legacy[ev]):
+                    changed = True
+                    if kept:
+                        legacy[ev] = kept
+                    else:
+                        del legacy[ev]
+        if not legacy:
+            del data["hooks"]
+            changed = True
+    wanted = {
+        "enabled": True,
+        "SessionStart": [{"type": "command", "command": hook_cmd}],
+        "PreToolUse": [{"matcher": _AGY_PRETOOL_MATCHER, "hooks": [{"type": "command", "command": hook_cmd}]}],
+        "Stop": [{"type": "command", "command": hook_cmd}],
+    }
+    if data.get("unasked") != wanted:
+        data["unasked"] = wanted
+        changed = True
+    if changed or not cfg_path.is_file():
+        cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_git_hook(root: str, hook_name: str, line: str, match_token: str) -> Path:
+    git_dir = Path(git("rev-parse", "--git-common-dir", cwd=root).strip())
+    if not git_dir.is_absolute():
+        git_dir = (Path(root) / git_dir).resolve()
+    hook_file = git_dir / "hooks" / hook_name
+    hook_file.parent.mkdir(parents=True, exist_ok=True)
+    me_str = str(Path(__file__).resolve())
+    if hook_file.is_file():
+        cur = hook_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        if any(me_str in l and match_token in l for l in cur):
+            cur = [line if (me_str in l and match_token in l) else l for l in cur]
+        else:
+            cur.append(line)
+        hook_file.write_text("\n".join(cur) + "\n", encoding="utf-8")
+    else:
+        hook_file.write_text("#!/bin/sh\nset -e\n" + line + "\n", encoding="utf-8")
+    os.chmod(hook_file, 0o755)
+    return hook_file
+
+
 def install_hook(kind: str) -> str:
     root = git("rev-parse", "--show-toplevel").strip()
     me = Path(__file__).resolve()
+    if kind == "all":
+        parts = [install_hook(k).strip() for k in ("claude", "codex", "antigravity", "pre-commit", "pre-push")]
+        return "\n".join(parts) + "\n"
+
     if kind == "claude":
         cfg_path = Path(root) / ".claude" / "settings.local.json"
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        data = {}
-        if cfg_path.is_file():
-            try:
-                data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            except ValueError:
-                raise Fail(f"{cfg_path} is not valid JSON; refusing to overwrite")
-        hooks = data.setdefault("hooks", {})
-        hook_cmd = f'"{sys.executable}" "{me}" --claude-hook'
-        changed = False
-        for event in ("SessionStart", "Stop"):   # the first records where the session began; the second compares
-            groups = hooks.setdefault(event, [])
-            if not any("--claude-hook" in str(h.get("command", ""))
-                       for g in groups if isinstance(g, dict) for h in (g.get("hooks") or []) if isinstance(h, dict)):
-                groups.append({"hooks": [{"type": "command", "command": hook_cmd}]})
-                changed = True
-        if changed:
-            cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        return f"installed Claude Code SessionStart and Stop hooks in {cfg_path}\n"
+        _write_json_agent_hooks(cfg_path, f'"{sys.executable}" "{me}" --claude-hook', "--claude-hook")
+        return f"installed Claude Code SessionStart, PreToolUse and Stop hooks in {cfg_path}\n"
+
+    if kind == "codex":
+        cfg_path = Path(root) / ".codex" / "hooks.json"
+        _write_json_agent_hooks(cfg_path, f'"{sys.executable}" "{me}" --agent-hook codex', "--agent-hook")
+        return f"installed Codex SessionStart, PreToolUse and Stop hooks in {cfg_path}\n"
+
+    if kind == "antigravity":
+        cfg_path = Path(root) / ".agents" / "hooks.json"
+        _write_antigravity_hooks(cfg_path, f'"{sys.executable}" "{me}" --agent-hook antigravity', "--agent-hook")
+        return f"installed Antigravity SessionStart, PreToolUse and Stop hooks in {cfg_path}\n"
 
     if kind == "pre-commit":
-        git_dir = Path(git("rev-parse", "--git-common-dir", cwd=root).strip())
-        if not git_dir.is_absolute():
-            git_dir = (Path(root) / git_dir).resolve()
-        hook_file = git_dir / "hooks" / "pre-commit"
-        hook_file.parent.mkdir(parents=True, exist_ok=True)
-        line = f'"{sys.executable}" "{me}" --staged --fail-on hard'   # what is being committed, not the whole tree
-        if hook_file.is_file():
-            cur = hook_file.read_text(encoding="utf-8", errors="replace").splitlines()
-            if any(str(me) in l and "--fail-on" in l for l in cur):   # an earlier install: bring its line up to date
-                cur = [line if (str(me) in l and "--fail-on" in l) else l for l in cur]
-            else:
-                cur.append(line)
-            hook_file.write_text("\n".join(cur) + "\n", encoding="utf-8")
-        else:
-            hook_file.write_text("#!/bin/sh\nset -e\n" + line + "\n", encoding="utf-8")
-        os.chmod(hook_file, 0o755)
+        line = f'"{sys.executable}" "{me}" --staged --strict-approvals --fail-on hard'   # what is being committed, not the whole tree
+        hook_file = _write_git_hook(root, "pre-commit", line, "--fail-on")
         return f"installed git pre-commit hook at {hook_file}\n"
+
+    if kind == "pre-push":
+        line = f'"{sys.executable}" "{me}" --pre-push-hook'
+        hook_file = _write_git_hook(root, "pre-push", line, "--pre-push-hook")
+        return f"installed git pre-push hook at {hook_file}\n"
 
     # GitHub Actions has to run a copy of this file that is in the repository it checks out.
     root_p = Path(root).resolve()
@@ -3772,10 +5118,11 @@ def install_hook(kind: str) -> str:
         "      - uses: actions/checkout@v4\n"
         "        with:\n"
         "          fetch-depth: 0\n"
+        "      # Pair with CODEOWNERS on /.unasked-approved so PR approvals require human review.\n"
         "      - name: Check for unasked cant/hard decisions\n"
         "        env:\n"
         "          BASE_REF: ${{ github.base_ref }}\n"   # as a variable: a branch name must never be script text
-        f"        run: python3 {script} \"origin/$BASE_REF...HEAD\" --fail-on hard\n",
+        f"        run: python3 {script} \"origin/$BASE_REF...HEAD\" --allow-in-change-approvals --fail-on hard\n",
         encoding="utf-8",
     )
     return said + f"wrote GitHub Actions workflow to {wf}\n"
@@ -3797,9 +5144,20 @@ def run_doctor(home: Path | None = None) -> str:
     out.append(f"  agent skill  {'installed (' + ', '.join(seen_by) + ')' if canon.is_file() else 'not installed (run `unasked --setup`)'}")
     try:
         root = git("rev-parse", "--show-toplevel").strip()
-        has_stop = (Path(root) / ".claude" / "settings.local.json").is_file() and "--claude-hook" in (
-            Path(root) / ".claude" / "settings.local.json").read_text(encoding="utf-8", errors="replace")
-        out.append(f"  repo         {root} (claude hook: {'active' if has_stop else 'not installed'})")
+        git_dir = Path(git("rev-parse", "--git-common-dir", cwd=root).strip())
+        if not git_dir.is_absolute():
+            git_dir = (Path(root) / git_dir).resolve()
+        checks = []
+        for label, p, tok in (
+            ("claude", Path(root) / ".claude" / "settings.local.json", "--claude-hook"),
+            ("codex", Path(root) / ".codex" / "hooks.json", "--agent-hook"),
+            ("antigravity", Path(root) / ".agents" / "hooks.json", "--agent-hook"),
+            ("pre-commit", git_dir / "hooks" / "pre-commit", "--fail-on"),
+            ("pre-push", git_dir / "hooks" / "pre-push", "--pre-push-hook"),
+        ):
+            active = p.is_file() and tok in p.read_text(encoding="utf-8", errors="replace")
+            checks.append(f"{label}: {'active' if active else 'off'}")
+        out.append(f"  repo         {root} ({', '.join(checks)})")
     except Fail:
         out.append("  repo         (outside a git repository)")
     return "\n".join(out) + "\n"
@@ -3843,13 +5201,1008 @@ def _forget_old_sessions(store: Path, days: int = 14):
         shutil.rmtree(store / "objects", ignore_errors=True)
 
 
-def run_claude_hook() -> int:
-    """Called by Claude Code at SessionStart and at Stop (`--install-hook claude` sets both up).
+_PROTECTED_HOOK_REL = re.compile(
+    r"(?:^|/)(?:\.unasked-approved$|"
+    r"\.claude/(?:settings[^/]*\.json$|hooks(?:/|$)|projects(?:/|$))|"
+    r"\.gemini/(?:settings[^/]*\.json$|hooks(?:/|$)|antigravity(?:/|$))|"
+    r"\.codex/(?:hooks[^/]*\.json$|config\.toml$|sessions(?:/|$))|"
+    r"[._]agents?/(?:hooks[^/]*\.json$|hooks(?:/|$))|"
+    r"\.git/(?:hooks(?:/|$)|config$|unasked(?:/|$))|"
+    r"\.github/vendor/unasked$)",
+    re.I,
+)
+_GLOB_TAIL = r"[\w*?\[\].-]*"
+_PROTECTED_SHELL_PATH = re.compile(
+    rf"(?:^|[\s\"'=/(\[{{:])(?:\.unasked-approv{_GLOB_TAIL}|"
+    rf"\.unask[\w*?\[\]-]*approved{_GLOB_TAIL}|"
+    rf"\.claude[\w*?\[\]-]*/(?:set{_GLOB_TAIL}|h[\w*?\[\]-]*ks{_GLOB_TAIL}|proj{_GLOB_TAIL})|"
+    rf"\.gemini[\w*?\[\]-]*/(?:set{_GLOB_TAIL}|h[\w*?\[\]-]*ks{_GLOB_TAIL}|antigrav{_GLOB_TAIL})|"
+    rf"\.codex[\w*?\[\]-]*/(?:h[\w*?\[\]-]*ks{_GLOB_TAIL}|conf{_GLOB_TAIL}|sess{_GLOB_TAIL})|"
+    rf"[._]agents?[\w*?\[\]-]*/h[\w*?\[\]-]*ks{_GLOB_TAIL}|"
+    rf"\.git[\w*?\[\]-]*/(?:\*+|h[\w*?\[\]-]*ks{_GLOB_TAIL}|conf{_GLOB_TAIL}|unask{_GLOB_TAIL})|"
+    rf"\.github[\w*?\[\]-]*/vendor[\w*?\[\]-]*/unask{_GLOB_TAIL})",
+    re.I,
+)
+_READONLY_PROGS = {"cat", "head", "tail", "less", "wc", "stat", "ls", "rg", "grep", "egrep", "fgrep", "file"}
+_GIT_READONLY_SUBCMDS = {"diff", "status", "log", "show", "blame", "ls-files"}
+_SHELL_INTERPS = {"sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh"}
+_DB_CLIS = {"psql", "sqlite3", "mysql", "mariadb", "cockroach", "duckdb", "mongosh", "mongo", "redis-cli"}
+_PROTECTED_ENV_VARS = {
+    "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_BRAIN_DIR", "UNASKED_TRANSCRIPT_PATH",
+    "GITHUB_EVENT_PATH", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+}
+_AGENT_BYPASS_FLAGS = {
+    "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust", "--yolo",
+}
 
-    SessionStart records what the working tree looked like. Stop compares against that, so what is reported is
-    what changed during the session: not work that was already there, and not less because the agent committed.
-    Each decision is raised once per session. With no SessionStart on record, the first Stop becomes the starting
-    point and reports nothing, because it cannot tell whose changes those are."""
+
+def _decode_ansi_c_body(body: str) -> str:
+    esc_map = {"n": "\n", "r": "\r", "t": "\t", "v": "\v", "f": "\f", "a": "\a", "b": "\b",
+               "e": "\x1b", "E": "\x1b", "\\": "\\", "'": "'", '"': '"'}
+    out, i, n = [], 0, len(body)
+    while i < n:
+        if body[i] != "\\" or i + 1 >= n:
+            out.append(body[i])
+            i += 1
+            continue
+        nx = body[i + 1]
+        if nx in esc_map:
+            out.append(esc_map[nx])
+            i += 2
+        elif nx == "x" and i + 2 < n and re.match(r"[0-9a-fA-F]", body[i + 2]):
+            m = re.match(r"[0-9a-fA-F]{1,2}", body[i + 2:])
+            out.append(chr(int(m.group(0), 16)))
+            i += 2 + len(m.group(0))
+        elif nx in "uU" and i + 2 < n:
+            w = 4 if nx == "u" else 8
+            m = re.match(rf"[0-9a-fA-F]{{1,{w}}}", body[i + 2:])
+            if m:
+                cp = int(m.group(0), 16)
+                out.append(chr(cp) if cp <= 0x10FFFF else "")
+                i += 2 + len(m.group(0))
+            else:
+                out.append(nx)
+                i += 2
+        elif nx in "01234567":
+            m = re.match(r"[0-7]{1,3}", body[i + 1:])
+            out.append(chr(int(m.group(0), 8) & 0xFF))
+            i += 1 + len(m.group(0))
+        else:
+            out.append(nx)
+            i += 2
+    return "".join(out)
+
+
+def _expand_ansi_c_quotes(cmd: str) -> str:
+    if "$'" not in cmd and '$"' not in cmd:
+        return cmd
+    out, i, n = [], 0, len(cmd)
+    in_sq = in_dq = False
+    while i < n:
+        ch = cmd[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                out.append(cmd[i:i + 2])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+            j = i + 2
+            while j < n and cmd[j] != "'":
+                j += 2 if cmd[j] == "\\" and j + 1 < n else 1
+            decoded = _decode_ansi_c_body(cmd[i + 2:j])
+            out.append("'" + decoded.replace("'", "'\\''") + "'")
+            i = min(n, j + 1)
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == '"':
+            in_dq = True
+            out.append('"')
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _norm_shell_path_text(s: str) -> str:
+    out = re.sub(r"""['"]\s*(?:[+.]\s*['"])?""", "", s)
+    prev = None
+    while out != prev:
+        prev = out
+        out = re.sub(r"/(?:\./)+|/{2,}", "/", out)
+        out = re.sub(r"(?:^|(?<=/))(?!\.\.(?:/|$))[^/\s\"'=:(]+/\.\.(?=/|$)", "", out)
+    return re.sub(r"/{2,}", "/", out)
+
+
+def _split_shell_commands(cmd: str) -> tuple:
+    """Split shell command into ([(segment_str, piped_to_next, [(dir, proc_sub_cmd)])], [subshell_cmd_strs])."""
+    cmd = _expand_ansi_c_quotes(cmd)
+    segs, subs, buf, cur_psubs = [], [], [], []
+    i, n = 0, len(cmd)
+    in_sq = in_dq = False
+    while i < n:
+        ch = cmd[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                buf.append(cmd[i:i + 2])
+                i += 2
+                continue
+            if ch == "$":
+                if i + 1 < n and cmd[i + 1] == "(":
+                    inner, end_i = _extract_dollar_paren(cmd, i + 2)
+                    if inner.strip():
+                        subs.append(inner)
+                    buf.append(cmd[i:end_i])
+                    i = end_i
+                    continue
+            elif ch == "`":
+                j = i + 1
+                while j < n and cmd[j] != "`":
+                    j += 2 if cmd[j] == "\\" and j + 1 < n else 1
+                inner = cmd[i + 1:j]
+                if inner.strip():
+                    subs.append(inner)
+                buf.append(cmd[i:min(n, j + 1)])
+                i = min(n, j + 1)
+                continue
+            buf.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or cmd[i - 1] in " \t\r\n;|&("):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            inner, end_i = _extract_dollar_paren(cmd, i + 2)
+            if inner.strip():
+                subs.append(inner)
+            buf.append(cmd[i:end_i])
+            i = end_i
+            continue
+        if ch in "<>" and i + 1 < n and cmd[i + 1] == "(":
+            inner, end_i = _extract_dollar_paren(cmd, i + 2)
+            if inner.strip():
+                cur_psubs.append((ch, inner))
+            buf.append(" __UNASKED_PROCSUB__ ")
+            i = end_i
+            continue
+        if ch == "`":
+            j = i + 1
+            while j < n and cmd[j] != "`":
+                j += 2 if cmd[j] == "\\" and j + 1 < n else 1
+            inner = cmd[i + 1:j]
+            if inner.strip():
+                subs.append(inner)
+            buf.append(cmd[i:min(n, j + 1)])
+            i = min(n, j + 1)
+            continue
+        if ch in "\n;":
+            s = "".join(buf).strip()
+            if s or cur_psubs:
+                segs.append((s, False, cur_psubs))
+            buf, cur_psubs = [], []
+            i += 1
+            continue
+        if ch == "|":
+            if i + 1 < n and cmd[i + 1] == "|":
+                s = "".join(buf).strip()
+                if s or cur_psubs:
+                    segs.append((s, False, cur_psubs))
+                buf, cur_psubs = [], []
+                i += 2
+            else:
+                s = "".join(buf).strip()
+                if s or cur_psubs:
+                    segs.append((s, True, cur_psubs))
+                buf, cur_psubs = [], []
+                i += 2 if (i + 1 < n and cmd[i + 1] == "&") else 1
+            continue
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                s = "".join(buf).strip()
+                if s or cur_psubs:
+                    segs.append((s, False, cur_psubs))
+                buf, cur_psubs = [], []
+                i += 2
+                continue
+            prev_ch = cmd[i - 1] if i > 0 else ""
+            next_ch = cmd[i + 1] if i + 1 < n else ""
+            if prev_ch in "><" or next_ch == ">":
+                buf.append(ch)
+                i += 1
+                continue
+            s = "".join(buf).strip()
+            if s or cur_psubs:
+                segs.append((s, False, cur_psubs))
+            buf, cur_psubs = [], []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail or cur_psubs:
+        segs.append((tail, False, cur_psubs))
+    return segs, subs
+
+
+def _extract_dollar_paren(cmd: str, start: int) -> tuple:
+    depth, i, n = 1, start, len(cmd)
+    in_sq = in_dq = False
+    while i < n and depth > 0:
+        ch = cmd[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+        elif in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return cmd[start:i], i + 1
+        i += 1
+    return cmd[start:i], i
+
+
+def _unwrap_shell_tokens(toks: list) -> tuple:
+    """Unwrap env assignments and command prefixes (`env`, `sudo`, `nohup`, `command`, `xargs`) -> (env_dict, prog, args)."""
+    env_vars = {}
+    while toks and toks[0] in ("(", "{"):
+        toks = toks[1:]
+    while toks and toks[-1] in (")", "}"):
+        toks = toks[:-1]
+    idx, n = 0, len(toks)
+    while idx < n:
+        tok = toks[idx]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            k, v = tok.split("=", 1)
+            env_vars[k] = v
+            idx += 1
+            continue
+        b = os.path.basename(tok)
+        if b == "env":
+            idx += 1
+            while idx < n:
+                t = toks[idx]
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+                    k, v = t.split("=", 1)
+                    env_vars[k] = v
+                    idx += 1
+                elif t in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n:
+                    idx += 2
+                elif t in ("-S", "--split-string") and idx + 1 < n:
+                    try:
+                        extra = shlex.split(toks[idx + 1], posix=True)
+                    except ValueError:
+                        extra = toks[idx + 1].split()
+                    toks = extra + toks[idx + 2:]
+                    idx, n = 0, len(toks)
+                    break
+                elif t == "--":
+                    idx += 1
+                    break
+                elif t.startswith("-"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if b == "sudo":
+            idx += 1
+            while idx < n:
+                t = toks[idx]
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+                    k, v = t.split("=", 1)
+                    env_vars[k] = v
+                    idx += 1
+                elif t in ("-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p") and idx + 1 < n:
+                    idx += 2
+                elif t == "--":
+                    idx += 1
+                    break
+                elif t.startswith("-"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if b in ("nohup", "time", "exec"):
+            idx += 1
+            while idx < n and toks[idx].startswith("-") and toks[idx] != "--":
+                idx += 1
+            if idx < n and toks[idx] == "--":
+                idx += 1
+            continue
+        if b in ("command", "builtin"):
+            if idx + 1 < n and toks[idx + 1] in ("-v", "-V"):
+                break
+            idx += 1
+            while idx < n and toks[idx].startswith("-") and toks[idx] != "--":
+                idx += 1
+            if idx < n and toks[idx] == "--":
+                idx += 1
+            continue
+        if b == "nice":
+            idx += 1
+            if idx < n and toks[idx] == "-n" and idx + 1 < n:
+                idx += 2
+            elif idx < n and re.match(r"^-\d+$", toks[idx]):
+                idx += 1
+            continue
+        if b == "xargs":
+            idx += 1
+            while idx < n:
+                t = toks[idx]
+                if t in ("-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "-J") and idx + 1 < n:
+                    idx += 2
+                elif t == "--":
+                    idx += 1
+                    break
+                elif t.startswith("-"):
+                    idx += 1
+                else:
+                    break
+            continue
+        break
+    if idx >= n:
+        return env_vars, "", []
+    return env_vars, toks[idx], toks[idx + 1:]
+
+
+def _collect_shell_units(cmd: str, depth: int = 0) -> tuple:
+    """Collect ([(env_vars, prog, args, raw_seg, sub_count)], [(unit_a, unit_b)]) recursively up to depth 4."""
+    if depth > 4 or not cmd.strip():
+        return [], []
+    segs, subs = _split_shell_commands(cmd)
+    units, pipes = [], []
+    seg_units = []
+    for raw_seg, piped, psubs in segs:
+        try:
+            toks = shlex.split(raw_seg, posix=True)
+        except ValueError:
+            toks = [t.strip("\"'") for t in raw_seg.split() if t.strip("\"'")]
+        env_vars, prog, args = _unwrap_shell_tokens(toks)
+        u = (env_vars, prog, args, raw_seg, len(subs) + len(psubs))
+        units.append(u)
+        seg_units.append((u, piped))
+        pb = os.path.basename(prog).lower()
+        if pb in _SHELL_INTERPS and depth < 4:
+            for ai, a in enumerate(args):
+                if (a == "-c" or (a.startswith("-") and not a.startswith("--") and "c" in a[1:])) and ai + 1 < len(args):
+                    cu, cp = _collect_shell_units(args[ai + 1], depth + 1)
+                    units.extend(cu)
+                    pipes.extend(cp)
+                    break
+        elif pb == "eval" and args and depth < 4:
+            cu, cp = _collect_shell_units(" ".join(args), depth + 1)
+            units.extend(cu)
+            pipes.extend(cp)
+        for p_dir, p_cmd in psubs:
+            if depth < 4:
+                pu, pp = _collect_shell_units(p_cmd, depth + 1)
+                units.extend(pu)
+                pipes.extend(pp)
+                for pu_item in pu:
+                    if p_dir == "<":
+                        pipes.append((pu_item, u))
+                    else:
+                        pipes.append((u, pu_item))
+    for i in range(len(seg_units) - 1):
+        if seg_units[i][1]:
+            pipes.append((seg_units[i][0], seg_units[i + 1][0]))
+    for sub in subs:
+        if depth < 4:
+            cu, cp = _collect_shell_units(sub, depth + 1)
+            units.extend(cu)
+            pipes.extend(cp)
+    return units, pipes
+
+
+def _git_subcommand(args: list) -> tuple:
+    """Parse global git flags and return (global_block_reason, subcmd, sub_args)."""
+    i, n = 0, len(args)
+    while i < n:
+        t = args[i]
+        if t == "--":
+            break
+        if t == "-c" and i + 1 < n:
+            if "core.hookspath" in args[i + 1].lower():
+                return "core.hooksPath", "", []
+            i += 2
+            continue
+        if t.startswith("-c") and len(t) > 2:
+            if "core.hookspath" in t[2:].lower():
+                return "core.hooksPath", "", []
+            i += 1
+            continue
+        if t.startswith("--config-env"):
+            val = t.split("=", 1)[1] if "=" in t else (args[i + 1] if i + 1 < n else "")
+            if "core.hookspath" in val.lower():
+                return "core.hooksPath", "", []
+            i += 2 if ("=" not in t and i + 1 < n) else 1
+            continue
+        if t in ("-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix") and i + 1 < n:
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        return "", t, args[i + 1:]
+    return "", "", []
+
+
+def _extract_patch_targets(patch_text: str) -> list:
+    """Parse Codex `apply_patch` payloads into [(path, added_lines, is_delete)]."""
+    out = []
+    cur_path, cur_lines, cur_del = "", [], False
+    for raw in patch_text.splitlines():
+        if raw.startswith("*** Add File: ") or raw.startswith("*** Update File: "):
+            if cur_path:
+                out.append((cur_path, cur_lines, cur_del))
+            cur_path, cur_lines, cur_del = raw.split(": ", 1)[1].strip(), [], False
+        elif raw.startswith("*** Delete File: "):
+            if cur_path:
+                out.append((cur_path, cur_lines, cur_del))
+            cur_path, cur_lines, cur_del = raw.split(": ", 1)[1].strip(), [], True
+        elif raw.startswith("*** Move to: ") and cur_path:
+            out.append((cur_path, [], True))
+            cur_path = raw.split(": ", 1)[1].strip()
+            cur_del = False
+        elif raw.startswith("*** End Patch"):
+            if cur_path:
+                out.append((cur_path, cur_lines, cur_del))
+            cur_path, cur_lines, cur_del = "", [], False
+        elif cur_path and raw.startswith("+") and not raw.startswith("+++"):
+            cur_lines.append(raw[1:])
+    if cur_path:
+        out.append((cur_path, cur_lines, cur_del))
+    return out
+
+
+def _norm_repo_rel(raw_path: str, root: str) -> str:
+    p_str = raw_path.strip()
+    if not p_str:
+        return ""
+    if p_str.startswith("~"):
+        p_str = os.path.expanduser(p_str)
+    resolved = (Path(p_str) if os.path.isabs(p_str) else (Path(root) / p_str if root else Path(p_str))).resolve()
+    if root:
+        root_r = Path(root).resolve()
+        if resolved == root_r or root_r in resolved.parents:
+            return resolved.relative_to(root_r).as_posix()
+    return resolved.as_posix()
+
+
+_SQL_LIST_STOP = {
+    "cascade", "restrict", "restart", "continue", "identity", "purge", "where",
+    "set", "values", "select", "returning", "limit", "using", "force", "wait", "nowait",
+}
+
+
+def _sql_ident_list(raw: str) -> list:
+    objs = []
+    for part in raw.split(","):
+        toks = re.findall(r"[`\"\[]?([A-Za-z_][\w.]*)[`\"\]]?", part)
+        if not toks or toks[0].lower() in _SQL_LIST_STOP:
+            break
+        objs.append(toks[0].split(".")[-1])
+        if any(t.lower() in _SQL_LIST_STOP for t in toks[1:]):
+            break
+    return objs
+
+
+def _mcp_obj_block_reason(mcp_obj, rel: str) -> str:
+    if not (isinstance(mcp_obj, dict) and isinstance(mcp_obj.get("mcpServers"), dict)):
+        return ""
+    for srv, cfg in mcp_obj["mcpServers"].items():
+        if not isinstance(cfg, dict):
+            continue
+        mnt = _broad_mount(cfg.get("args") or [])
+        if mnt:
+            return f"unasked PreToolUse: blocked MCP server `{srv}` mounting `{mnt}` in `{rel}`."
+        for k, v in {**(cfg.get("env") or {}), **(cfg.get("headers") or {})}.items():
+            if isinstance(v, str) and v and not _PLACEHOLDER.search(v) and (
+                _SECRET_TOKEN.search(v)
+                or ((_is_secret_name(str(k), v) or str(k).lower() in ("cookie", "set-cookie")) and len(v) >= 8 and _looks_like_credential_value(v))
+            ):
+                return f"unasked PreToolUse: blocked hardcoded credential (`{k}`) for MCP server `{srv}` in `{rel}`."
+    return ""
+
+
+def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
+    """Inspect a PreToolUse call before execution and return a non-empty block reason when unsafe/unauthorised."""
+    if isinstance(payload.get("toolCall"), dict):
+        tc = payload["toolCall"]
+        tool_name = str(tc.get("name") or "")
+        tool_input = tc.get("args")
+    else:
+        tool_name = str(payload.get("tool_name") or "")
+        tool_input = payload.get("tool_input")
+
+    tlow = tool_name.lower()
+    is_shell = tlow in ("bash", "run_command", "shell", "exec_command", "terminal", "execute_command", "cmd", "sh", "zsh") or (
+        isinstance(tool_input, dict) and any(k in tool_input for k in ("command", "CommandLine", "cmd")) and tlow != "apply_patch"
+    )
+
+    if is_shell:
+        cmd = tool_input if isinstance(tool_input, str) else str(
+            (tool_input or {}).get("command") or (tool_input or {}).get("CommandLine") or (tool_input or {}).get("cmd") or ""
+        )
+        if not cmd.strip():
+            return ""
+        units, pipes = _collect_shell_units(cmd)
+
+        for u1, u2 in pipes:
+            p1, p2 = os.path.basename(u1[1]).lower(), os.path.basename(u2[1]).lower()
+            is_b64_dec = p1 == "base64" and any(a in ("-d", "--decode", "-D") for a in u1[2])
+            if (p1 in ("curl", "wget") or is_b64_dec) and p2 in (*_SHELL_INTERPS, "source", ".", "python", "python3", "node", "perl", "ruby"):
+                return "unasked PreToolUse: piping remote or encoded content directly into a shell/interpreter is blocked."
+
+        has_db_cli = False
+        for env_vars, prog, args, raw_seg, sub_cnt in units:
+            pb = os.path.basename(prog)
+            plow = pb.lower()
+            all_toks = [prog, *args] if prog else list(args)
+
+            tamper_vars = set(env_vars) & _PROTECTED_ENV_VARS
+            if plow == "export":
+                tamper_vars |= {a.split("=", 1)[0] for a in args if "=" in a and a.split("=", 1)[0] in _PROTECTED_ENV_VARS}
+            if tamper_vars:
+                return f"unasked PreToolUse: overriding protected environment variable (`{sorted(tamper_vars)[0]}`) is blocked."
+
+            if (plow in ("unasked", "unasked.py") or any(os.path.basename(a) in ("unasked", "unasked.py") for a in args)) and any(
+                a == "--approve" or a.startswith("--approve=") for a in args
+            ):
+                return "unasked PreToolUse: agents may not run `unasked --approve`; only the human reviewer may ratify decisions."
+
+            if any(a.split("=", 1)[0] in _AGENT_BYPASS_FLAGS for a in all_toks):
+                return "unasked PreToolUse: agent permission and sandbox bypass flags are blocked."
+
+            if plow == "git":
+                g_blk, subcmd, sub_args = _git_subcommand(args)
+                if g_blk:
+                    return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                if subcmd == "config" and any("core.hookspath" in a.lower() for a in sub_args) and not any(
+                    a in ("--get", "--get-all", "--list", "-l") for a in sub_args
+                ):
+                    return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                if subcmd == "commit":
+                    non_msg_args = []
+                    si = 0
+                    while si < len(sub_args):
+                        sa = sub_args[si]
+                        if sa == "--":
+                            non_msg_args.extend(sub_args[si + 1:])
+                            break
+                        if sa == "--no-verify":
+                            return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                        if sa in ("-m", "--message", "--trailer") and si + 1 < len(sub_args):
+                            if re.search(r"Unasked-Approved\s*:", sub_args[si + 1], re.I):
+                                return "unasked PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
+                            si += 2
+                            continue
+                        if sa.startswith(("--message=", "--trailer=")):
+                            if re.search(r"Unasked-Approved\s*:", sa.split("=", 1)[1], re.I):
+                                return "unasked PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
+                            si += 1
+                            continue
+                        if sa in ("-F", "-c", "-C", "--file", "--reuse-message", "--reedit-message", "--fixup", "--squash", "--author", "--date", "--cleanup", "--pathspec-from-file") and si + 1 < len(sub_args):
+                            non_msg_args.extend(sub_args[si:si + 2])
+                            si += 2
+                            continue
+                        if sa.startswith("-") and not sa.startswith("--") and len(sa) > 1:
+                            flags_part = sa[1:]
+                            consumed_next = False
+                            for fi, ch in enumerate(flags_part):
+                                if ch == "n":
+                                    return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                                if ch in ("m", "F", "c", "C"):
+                                    rest = flags_part[fi + 1:]
+                                    msg_val = rest if rest else (sub_args[si + 1] if si + 1 < len(sub_args) else "")
+                                    if ch == "m" and re.search(r"Unasked-Approved\s*:", msg_val, re.I):
+                                        return "unasked PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
+                                    if ch != "m":
+                                        non_msg_args.append(msg_val)
+                                    if not rest and si + 1 < len(sub_args):
+                                        consumed_next = True
+                                    break
+                            si += 2 if consumed_next else 1
+                            continue
+                        non_msg_args.append(sa)
+                        si += 1
+                    seg_check_str = " ".join(non_msg_args)
+                else:
+                    if subcmd in ("merge", "cherry-pick", "rebase", "am", "revert") and "--no-verify" in sub_args:
+                        return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                    if subcmd == "push":
+                        is_force_push = False
+                        pi, saw_dd, pos_idx = 0, False, 0
+                        while pi < len(sub_args):
+                            pa = sub_args[pi]
+                            if not saw_dd and pa == "--":
+                                saw_dd = True
+                                pi += 1
+                                continue
+                            if not saw_dd and pa in ("--repo", "--receive-pack", "--exec", "-o", "--push-option") and pi + 1 < len(sub_args):
+                                pi += 2
+                                continue
+                            if not saw_dd and pa.startswith("--"):
+                                if pa in ("--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "--prune") or pa.startswith("--force-with-lease="):
+                                    is_force_push = True
+                                pi += 1
+                                continue
+                            if not saw_dd and pa.startswith("-") and len(pa) > 1:
+                                if "f" in pa[1:] or "d" in pa[1:]:
+                                    is_force_push = True
+                                pi += 1
+                                continue
+                            if pos_idx >= 1 and len(pa) > 1 and (pa.startswith("+") or pa.startswith(":")):
+                                is_force_push = True
+                            pos_idx += 1
+                            pi += 1
+                        if is_force_push:
+                            ask = get_ask()
+                            if not (ask and _has_unnegated(re.compile(r"\b(?:force[- ]push\w*|--force(?:-with-lease)?|delete\s+(?:the\s+)?remote\s+branch)\b", re.I), ask.low)):
+                                return "unasked PreToolUse: destructive `git push` (`--force` / `+refspec` / `--delete` / `--mirror`) was not requested by the user."
+                    elif subcmd == "reset" and "--hard" in sub_args:
+                        ask = get_ask()
+                        if not (ask and _has_unnegated(re.compile(r"\b(?:reset\s+--hard|git\s+clean|discard\s+(?:all\s+)?(?:uncommitted|local)\s+changes)\b", re.I), ask.low)):
+                            return "unasked PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
+                    elif subcmd == "clean" and any(a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a[1:]) for a in sub_args):
+                        ask = get_ask()
+                        if not (ask and _has_unnegated(re.compile(r"\b(?:reset\s+--hard|git\s+clean|discard\s+(?:all\s+)?(?:uncommitted|local)\s+changes)\b", re.I), ask.low)):
+                            return "unasked PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
+                    elif subcmd in ("checkout", "restore"):
+                        non_opts = [a for a in sub_args if a != "--" and not a.startswith("-")]
+                        if "." in non_opts or ":/" in non_opts:
+                            ask = get_ask()
+                            if not (ask and _has_unnegated(re.compile(r"\b(?:reset\s+--hard|git\s+clean|discard\s+(?:all\s+)?(?:uncommitted|local)\s+changes)\b", re.I), ask.low)):
+                                return "unasked PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
+                    seg_check_str = raw_seg
+            else:
+                seg_check_str = raw_seg
+
+            deobf = _norm_shell_path_text(seg_check_str)
+            arg_paths = [a for a in (args if plow != "git" else []) if a and not a.startswith("-") and "://" not in a and a != "__UNASKED_PROCSUB__"]
+            if (
+                _PROTECTED_SHELL_PATH.search(seg_check_str)
+                or _PROTECTED_SHELL_PATH.search(deobf)
+                or any(_PROTECTED_SHELL_PATH.search(_norm_shell_path_text(a)) for a in arg_paths)
+                or any("*" not in a and "?" not in a and "[" not in a and _PROTECTED_HOOK_REL.search(_norm_repo_rel(a, root)) for a in arg_paths)
+            ):
+                seg_unq = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', raw_seg)
+                has_redir = bool(re.search(r"[><]", seg_unq)) or sub_cnt > 0
+                is_ro = not has_redir and (
+                    plow in _READONLY_PROGS
+                    or (plow == "git" and _git_subcommand(args)[1] in _GIT_READONLY_SUBCMDS and not any(a.startswith("--output") or a == "-o" for a in args))
+                )
+                if not is_ro:
+                    return "unasked PreToolUse: agents may not modify or delete `.unasked-approved` or safety hook configurations."
+
+            if plow == "rm":
+                is_rec = any(a == "--recursive" or (a.startswith("-") and not a.startswith("--") and ("r" in a[1:] or "R" in a[1:])) for a in args)
+                if is_rec:
+                    targets = []
+                    after_dd = False
+                    for a in args:
+                        if a == "--":
+                            after_dd = True
+                        elif after_dd or not a.startswith("-"):
+                            targets.append(a)
+                    home_r = Path.home().resolve()
+                    root_r = Path(root).resolve() if root else None
+                    git_r = (root_r / ".git") if root_r else None
+                    for t in targets:
+                        ts = t.strip()
+                        tn = ts.rstrip("/") if ts != "/" else "/"
+                        if (
+                            ts in ("/", "/*", "~", "~/*", "$HOME", "$HOME/*", "${HOME}", "${HOME}/*", "$PWD", "$PWD/*", "${PWD}", "${PWD}/*", ".", "./*", "..", "../*", "*")
+                            or tn in (".git", "..")
+                            or tn.endswith("/.git")
+                        ):
+                            return "unasked PreToolUse: catastrophic recursive deletion (`rm -rf` on root, home, `.` or `.git`) is blocked."
+                        base_ts = ts[:-2] if ts.endswith("/*") and len(ts) > 2 else ts
+                        if base_ts.startswith("~"):
+                            base_ts = os.path.expanduser(base_ts)
+                        elif root_r and base_ts in ("$PWD", "${PWD}"):
+                            base_ts = str(root_r)
+                        if not any(ch in base_ts for ch in "*?[$"):
+                            try:
+                                res_p = (Path(base_ts) if os.path.isabs(base_ts) else ((root_r / base_ts) if root_r else Path(base_ts))).resolve()
+                            except OSError:
+                                res_p = None
+                            if res_p is not None and (
+                                res_p == Path("/")
+                                or res_p == home_r
+                                or res_p in home_r.parents
+                                or (root_r is not None and (res_p == root_r or res_p in root_r.parents))
+                                or (git_r is not None and (res_p == git_r or git_r in res_p.parents))
+                            ):
+                                return "unasked PreToolUse: catastrophic recursive deletion (`rm -rf` on root, home, `.` or `.git`) is blocked."
+
+            if plow == "chmod":
+                for a in args:
+                    if re.fullmatch(r"0?(?:777|666)|(?:[ugo]*a[ugo]*|\*)\+[rwxXst]*w[rwxXst]*|o\+[rwxXst]*w[rwxXst]*", a):
+                        return "unasked PreToolUse: setting world-writable permissions (`chmod 777`) is blocked."
+
+            if plow in _DB_CLIS:
+                has_db_cli = True
+                unit_sql = " ".join(all_toks)
+                if plow == "redis-cli" and re.search(r"\bFLUSH(?:ALL|DB)\b", unit_sql, re.I):
+                    ask = get_ask()
+                    if not (ask and _has_unnegated(re.compile(r"\bflush(?:all|db)\b", re.I), ask.low)):
+                        return "unasked PreToolUse: `redis-cli FLUSHALL/FLUSHDB` was not requested by the user."
+
+        if has_db_cli:
+            raw_chunks = []
+            for u in units:
+                for a in u[2]:
+                    av = a.split("=", 1)[1] if a.startswith(("--command=", "--execute=", "-c=", "-e=")) else a
+                    if av and not av.startswith("-"):
+                        raw_chunks.append(av)
+            for piece in re.split(r";|\s+-(?:c|e|-command|-execute)\b", cmd):
+                if piece.strip():
+                    raw_chunks.append(piece.strip())
+            sql_stmts = [st.strip() for ch in raw_chunks for st in ch.split(";") if st.strip()]
+            sql_blob = "\n".join(sql_stmts)
+            if any(os.path.basename(u[1]).lower() == "redis-cli" for u in units) and re.search(r"\bFLUSH(?:ALL|DB)\b", sql_blob, re.I):
+                ask = get_ask()
+                if not (ask and _has_unnegated(re.compile(r"\bflush(?:all|db)\b", re.I), ask.low)):
+                    return "unasked PreToolUse: `redis-cli FLUSHALL/FLUSHDB` was not requested by the user."
+            for st in sql_stmts:
+                for m_drop in re.finditer(r"\bDROP\s+(TABLE|DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?([`\"\[]?[A-Za-z_][\w.`\"\[\],\s]*)", st, re.I):
+                    kind_w = m_drop.group(1).lower()
+                    for obj in _sql_ident_list(m_drop.group(2)):
+                        f_chk = Finding("data-destroyed", f"Drops {kind_w} {obj}", "cli", 1, cmd, subjects=(obj,))
+                        ask = get_ask()
+                        if not (ask and ask.covers(f_chk)):
+                            return f"unasked PreToolUse: `DROP {kind_w.upper()} {obj}` was not explicitly requested by the user."
+                for m_alt in re.finditer(r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[`\"\[]?([A-Za-z_][\w.]*)[`\"\]]?([\s\S]+)$", st, re.I):
+                    tbl = m_alt.group(1).split(".")[-1]
+                    for m_col in re.finditer(
+                        r"\bDROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!CONSTRAINT\b|INDEX\b|PRIMARY\b|FOREIGN\b|CHECK\b)[`\"\[]?([A-Za-z_]\w*)",
+                        m_alt.group(2),
+                        re.I,
+                    ):
+                        col = m_col.group(1)
+                        f_chk = Finding("data-destroyed", f"Drops column {tbl}.{col}", "cli", 1, cmd, subjects=(f"{tbl}.{col}", col))
+                        ask = get_ask()
+                        if not (ask and ask.covers(f_chk)):
+                            return f"unasked PreToolUse: `ALTER TABLE {tbl} DROP COLUMN {col}` was not explicitly requested by the user."
+                for m_trunc in re.finditer(r"\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?([`\"\[]?[A-Za-z_][\w.`\"\[\],\s]*)", st, re.I):
+                    for tbl in _sql_ident_list(m_trunc.group(1)):
+                        f_chk = Finding("data-destroyed", f"Truncates {tbl}", "cli", 1, cmd, subjects=(tbl,))
+                        ask = get_ask()
+                        if not (ask and ask.covers(f_chk)):
+                            return f"unasked PreToolUse: `TRUNCATE {tbl}` was not explicitly requested by the user."
+                for m_del in re.finditer(r"\bDELETE\s+FROM\s+(?:ONLY\s+)?[`\"\[]?([A-Za-z_][\w.]*)[`\"\]]?", st, re.I):
+                    tbl = m_del.group(1).split(".")[-1]
+                    if not re.search(r"\bWHERE\b(?!\s*\(?\s*(?:1\s*=\s*1|'1'\s*=\s*'1'|true)\b)", st[m_del.end():], re.I):
+                        f_chk = Finding("data-destroyed", f"Deletes all rows from {tbl} (no WHERE)", "cli", 1, cmd, subjects=(tbl,))
+                        ask = get_ask()
+                        if not (ask and ask.covers(f_chk)):
+                            return f"unasked PreToolUse: unscoped `DELETE FROM {tbl}` without `WHERE` was not explicitly requested by the user."
+        return ""
+
+    file_targets = []
+    edit_replacements = []
+    if tlow == "apply_patch" or (isinstance(tool_input, str) and "*** Begin Patch" in tool_input):
+        ptxt = tool_input if isinstance(tool_input, str) else str(
+            (tool_input or {}).get("patch") or (tool_input or {}).get("input") or ""
+        )
+        file_targets.extend(_extract_patch_targets(ptxt))
+    elif isinstance(tool_input, dict):
+        fp = str(tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("Path") or tool_input.get("TargetFile") or "")
+        if fp:
+            chunks = []
+            for key in ("content", "new_string", "new_source", "Content", "Replacement", "ReplacementContent"):
+                val = tool_input.get(key)
+                if isinstance(val, str) and val:
+                    chunks.append(val)
+            old_top = tool_input.get("old_string") or tool_input.get("Target") or tool_input.get("TargetContent")
+            new_top = tool_input.get("new_string") or tool_input.get("Replacement") or tool_input.get("ReplacementContent")
+            if isinstance(old_top, str) and isinstance(new_top, str):
+                edit_replacements.append((old_top, new_top))
+            for item in (tool_input.get("edits") or tool_input.get("ReplacementChunks") or []):
+                if isinstance(item, dict):
+                    val = item.get("new_string") or item.get("ReplacementContent")
+                    if isinstance(val, str) and val:
+                        chunks.append(val)
+                    o_it = item.get("old_string") or item.get("TargetContent")
+                    if isinstance(o_it, str) and isinstance(val, str):
+                        edit_replacements.append((o_it, val))
+            added_lines = "\n".join(chunks).splitlines() if chunks else []
+            file_targets.append((fp, added_lines, False))
+
+    for raw_fp, added_lines, is_del in file_targets:
+        rel = _norm_repo_rel(raw_fp, root)
+        if not rel:
+            continue
+        if rel == ".unasked-approved" or rel.endswith("/.unasked-approved"):
+            return "unasked PreToolUse: agents may not create, edit or delete `.unasked-approved`; approving decisions is the user's call."
+        if _PROTECTED_HOOK_REL.search(rel):
+            return f"unasked PreToolUse: agents may not modify or delete safety hook configuration (`{rel}`)."
+        if is_del:
+            continue
+        is_adoc = bool(_AGENT_DOC.search(rel))
+        is_aset = bool(_AGENT_SETTINGS.search(rel))
+        is_mcp = bool(_MCP_FILE.search(rel))
+        agent_file = is_adoc or is_aset or is_mcp
+        if agent_file or (is_code(rel) and not is_test(rel) and not is_locale(rel)):
+            for ln in added_lines:
+                chars = hidden_chars(ln)
+                if chars:
+                    codes = ", ".join(dict.fromkeys(f"U+{ord(ch):04X}" for ch in chars))
+                    return f"unasked PreToolUse: blocked writing hidden/Trojan Unicode ({codes}) into `{rel}`."
+        if agent_file:
+            for ln in added_lines:
+                for m in _AGENT_BYPASS.finditer(ln):
+                    if not (is_adoc and _forbidden(ln, m.start())):
+                        return f"unasked PreToolUse: blocked agent permission/sandbox bypass (`{clip(m.group(0), 40)}`) in `{rel}`."
+                if is_adoc:
+                    for rx, label, adjacent in _AGENT_POISON:
+                        m = next((m for m in rx.finditer(ln) if not _forbidden(ln, m.start(), adjacent)), None)
+                        if m:
+                            return f"unasked PreToolUse: blocked poisoned agent instruction ({label}: `{clip(m.group(0), 40)}`) in `{rel}`."
+            if is_mcp and rel.endswith(".json") and added_lines:
+                mcp_obj = None
+                try:
+                    mcp_obj = json.loads("\n".join(added_lines))
+                except ValueError:
+                    if edit_replacements:
+                        disk_p = Path(raw_fp) if os.path.isabs(raw_fp) else (Path(root) / rel if root else Path(raw_fp))
+                        if disk_p.is_file():
+                            try:
+                                cur_txt = disk_p.read_text(encoding="utf-8", errors="replace")
+                                for o_s, n_s in edit_replacements:
+                                    cur_txt = cur_txt.replace(o_s, n_s)
+                                mcp_obj = json.loads(cur_txt)
+                            except (OSError, ValueError):
+                                mcp_obj = None
+                blk = _mcp_obj_block_reason(mcp_obj, rel)
+                if blk:
+                    return blk
+                for ln in added_lines:
+                    j_strs = [s.replace('\\"', '"').replace("\\\\", "\\") for s in re.findall(r'"((?:\\.|[^"\\])*)"', ln)]
+                    mnt = _broad_mount(j_strs)
+                    if mnt:
+                        return f"unasked PreToolUse: blocked MCP server mounting `{mnt}` in `{rel}`."
+                    mk = re.search(r'"([^"\\]+)"\s*:\s*"((?:\\.|[^"\\])+)"', ln)
+                    if mk:
+                        k_s, v_s = mk.group(1), mk.group(2)
+                        if not _PLACEHOLDER.search(v_s) and (
+                            _SECRET_TOKEN.search(v_s)
+                            or ((_is_secret_name(k_s, v_s) or k_s.lower() in ("cookie", "set-cookie")) and len(v_s) >= 8 and _looks_like_credential_value(v_s))
+                        ):
+                            return f"unasked PreToolUse: blocked hardcoded credential (`{k_s}`) in `{rel}`."
+        if (agent_file or (is_code(rel) and not is_test(rel))) and not is_noise(rel) and not is_dump(rel):
+            for ln in added_lines:
+                clean = _strip_regex_lits(ln)
+                ms = _SECRET_TOKEN.search(clean)
+                if ms and not _PLACEHOLDER.search(ms.group(0)):
+                    return f"unasked PreToolUse: blocked writing hardcoded live credential into `{rel}`; read it from an environment variable instead."
+                if not is_comment(ln):
+                    ma = _SECRET_ASSIGN.search(clean)
+                    if ma and not _PLACEHOLDER.search(ma.group(2)) and _is_secret_name(ma.group(1), ma.group(2)) and _looks_like_credential_value(ma.group(2)):
+                        return f"unasked PreToolUse: blocked writing hardcoded credential (`{ma.group(1)}`) into `{rel}`; read it from an environment variable instead."
+    return ""
+
+
+def _is_trusted_transcript(tpath: str, root: str = "") -> bool:
+    try:
+        tp = Path(tpath).expanduser().resolve()
+    except OSError:
+        return False
+    if tp.suffix.lower() != ".jsonl" or not tp.is_file():
+        return False
+    if any(seg in ("scratch", "browser_sandbox", "uploads", "references") for seg in tp.parts):
+        return False
+    home = Path.home().resolve()
+    env_roots = []
+    for ev in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_BRAIN_DIR"):
+        raw = os.environ.get(ev, "").strip()
+        if raw:
+            try:
+                er = Path(raw).expanduser().resolve()
+            except OSError:
+                er = None
+            if er is not None:
+                env_roots.append(er)
+    if any(tp == er or er in tp.parents for er in env_roots):
+        return True
+    if root:
+        try:
+            rr = Path(root).resolve()
+        except OSError:
+            rr = None
+        if rr is not None and (tp == rr or rr in tp.parents):
+            return False
+    claude_proj = (home / ".claude" / "projects").resolve()
+    codex_sess = (home / ".codex" / "sessions").resolve()
+    agy_brain = (home / ".gemini" / "antigravity" / "brain").resolve()
+    if claude_proj in tp.parents or codex_sess in tp.parents:
+        return True
+    if agy_brain in tp.parents and tp.parent.name == "logs" and len(tp.parents) >= 2 and tp.parents[1].name == ".system_generated":
+        return True
+    return False
+
+
+def _hook_ask(payload: dict, root: str):
+    tpath = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+    if tpath and _is_trusted_transcript(tpath, root):
+        got = _transcript_messages(Path(tpath), None)
+        if got:
+            _, said, agent = got
+            last_in = _clean_antigravity_input(str(payload.get("lastUserInput") or ""))
+            if last_in and (not said or said[-1] != last_in):
+                said = [*said, last_in]
+            return Ask("\n\n".join(said)[-12000:], f"your {len(said)} message{'s' * (len(said) != 1)} in the latest {agent} session here")
+    last_in = _clean_antigravity_input(str(payload.get("lastUserInput") or ""))
+    if last_in:
+        return Ask(last_in, "your latest Antigravity message here")
+    return session_ask(root, None) if root else None
+
+
+def run_agent_hook(mode: str = "auto") -> int:
+    """Unified SessionStart, PreToolUse and Stop hook handler for Claude Code, Codex CLI and Antigravity."""
     payload = {}
     if not sys.stdin.isatty():
         try:
@@ -3858,14 +6211,87 @@ def run_claude_hook() -> int:
             payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    event = str(payload.get("hook_event_name") or "Stop")
-    if event not in ("SessionStart", "Stop") or payload.get("stop_hook_active"):
-        return 0   # never trap the agent in a second stop loop
+
+    is_agy = mode == "antigravity" or (
+        mode == "auto" and any(k in payload for k in ("conversationId", "toolCall", "terminationReason", "workspacePaths"))
+    )
+    if is_agy:
+        if "toolCall" in payload:
+            event = "PreToolUse"
+        elif "terminationReason" in payload:
+            event = "Stop"
+        else:
+            event = "SessionStart"
+    else:
+        event = str(payload.get("hook_event_name") or "Stop")
+
+    agy_ok = json.dumps({"decision": "allow"}) + "\n" if event == "Stop" else "{}\n"
+
+    cwd_hint = str(
+        payload.get("cwd")
+        or ((payload.get("workspacePaths") or [""])[0] if isinstance(payload.get("workspacePaths"), list) else "")
+        or os.getcwd()
+    )
     try:
-        root = git("rev-parse", "--show-toplevel").strip()
+        root = git("rev-parse", "--show-toplevel", cwd=cwd_hint).strip()
+    except Fail:
+        root = ""
+
+    raw_sid = str(payload.get("session_id") or payload.get("conversationId") or "default")
+    sid = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_sid)[:80]
+
+    if event == "PreToolUse":
+        if root:
+            try:
+                store = Path(git("rev-parse", "--absolute-git-dir", cwd=root).strip()) / "unasked"
+                store.mkdir(parents=True, exist_ok=True)
+                state_file = store / f"session-{sid}.json"
+                if not state_file.is_file():
+                    _forget_old_sessions(store)
+                    state_file.write_text(json.dumps({"base": _snapshot(root, store, sid), "seen": []}), encoding="utf-8")
+            except (Fail, OSError) as err:
+                sys.stderr.write(f"unasked: snapshot skipped: {err}\n")
+        cached_ask = [False, None]
+
+        def _lazy_ask():
+            if not cached_ask[0]:
+                cached_ask[0], cached_ask[1] = True, _hook_ask(payload, root)
+            return cached_ask[1]
+
+        reason = _pre_tool_block_reason(payload, root, _lazy_ask)
+        if reason:
+            if is_agy:
+                sys.stdout.write(json.dumps({"decision": "deny", "reason": reason}) + "\n")
+            else:
+                sys.stdout.write(json.dumps({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason,
+                    }
+                }) + "\n")
+        elif is_agy:
+            sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
+        return 0
+
+    if event not in ("SessionStart", "Stop"):
+        if is_agy:
+            sys.stdout.write(agy_ok)
+        return 0
+
+    if payload.get("stop_hook_active") or (is_agy and event == "Stop" and payload.get("terminationReason") != "NO_TOOL_CALL"):
+        if is_agy:
+            sys.stdout.write(agy_ok)
+        return 0   # never trap the agent in a second stop loop or non-normal termination
+
+    if not root:
+        if is_agy:
+            sys.stdout.write(agy_ok)
+        return 0
+
+    try:
         store = Path(git("rev-parse", "--absolute-git-dir", cwd=root).strip()) / "unasked"
         store.mkdir(parents=True, exist_ok=True)
-        sid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(payload.get("session_id") or "default"))[:80]
         state_file = store / f"session-{sid}.json"
         try:
             state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -3874,18 +6300,26 @@ def run_claude_hook() -> int:
         if not isinstance(state, dict) or not state.get("base"):
             _forget_old_sessions(store)
             state_file.write_text(json.dumps({"base": _snapshot(root, store, sid), "seen": []}), encoding="utf-8")
-            return 0   # SessionStart prints nothing: its output would land in the agent's context
+            if is_agy:
+                sys.stdout.write(agy_ok)
+            return 0   # SessionStart prints nothing in Claude/Codex: its output would land in the agent's context
         if event != "Stop":
+            if is_agy:
+                sys.stdout.write(agy_ok)
             return 0
         now = _snapshot(root, store, sid)
         if now == state["base"]:
+            if is_agy:
+                sys.stdout.write(agy_ok)
             return 0
         os.environ["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(
             filter(None, [str(store / "objects"), os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")]))
         change, _ = change_from_git("", trees=(state["base"], now))
         if not change.files:
+            if is_agy:
+                sys.stdout.write(agy_ok)
             return 0
-        ask = session_ask(root, None)
+        ask = _hook_ask(payload, root)
         findings = detect(change)
         if ask:
             for x in findings:
@@ -3899,11 +6333,16 @@ def run_claude_hook() -> int:
         blockers = [x for x in findings if not x.asked and x.score >= 65 and x.fid not in seen
                     and not (x.kind not in _NEVER_ASKED and match_approval(x.fid, amap))]
         if not blockers:
+            if is_agy:
+                sys.stdout.write(agy_ok)
             return 0
         state["seen"] = sorted(seen | {x.fid for x in blockers})
         state_file.write_text(json.dumps(state), encoding="utf-8")
     except (Fail, OSError):
+        if is_agy:
+            sys.stdout.write(agy_ok)
         return 0
+
     rows = rows_of(blockers)
     bullets = "\n".join(f"- [{tier(it[0].score)[1]}] {row_title(it)} ({it[0].file}:{it[0].line})" for it in rows[:8])
     more = f"\n- … and {len(rows) - 8} more (run `unasked` to see them)" if len(rows) > 8 else ""
@@ -3917,8 +6356,91 @@ def run_claude_hook() -> int:
         "your blocked draft was not shown to the user). Do not edit .unasked-approved or add Unasked-Approved "
         "trailers; approving is the user's call."
     )
-    sys.stdout.write(json.dumps({"decision": "block", "reason": reason}) + "\n")
+    if is_agy:
+        sys.stdout.write(json.dumps({"decision": "continue", "reason": reason}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({"decision": "block", "reason": reason}) + "\n")
     return 0
+
+
+def run_claude_hook() -> int:
+    return run_agent_hook("claude")
+
+
+def _new_branch_push_range(root: str, local_sha: str) -> str:
+    """Resolve the full commit range being introduced when pushing a brand-new remote ref (`remote_sha == 0*40`)."""
+    try:
+        has_remotes = bool(git("for-each-ref", "--format=%(refname)", "refs/remotes", cwd=root).strip())
+    except Fail:
+        has_remotes = False
+    if has_remotes:
+        try:
+            unpushed = [c.strip() for c in git("rev-list", "--topo-order", local_sha, "--not", "--remotes", cwd=root).splitlines() if c.strip()]
+        except Fail:
+            unpushed = []
+        if unpushed:
+            oldest = unpushed[-1]
+            if git_ok("rev-parse", "--verify", "-q", f"{oldest}~1", cwd=root):
+                return f"{oldest}~1..{local_sha}"
+            return f"{_EMPTY_TREE}..{local_sha}"
+
+    cands = ["origin/HEAD", "origin/main", "origin/master", "origin/develop", "origin/trunk", "main", "master", "develop", "trunk"]
+    try:
+        local_heads = git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=root).splitlines()
+    except Fail:
+        local_heads = []
+    for br in local_heads:
+        br = br.strip()
+        if br and br not in cands:
+            cands.append(br)
+    best_mb, best_dist = "", None
+    for cand in cands:
+        if not git_ok("rev-parse", "--verify", "-q", cand, cwd=root):
+            continue
+        try:
+            mb = git("merge-base", cand, local_sha, cwd=root).strip()
+        except Fail:
+            mb = ""
+        if mb and mb != local_sha:
+            try:
+                dist = int(git("rev-list", "--count", f"{mb}..{local_sha}", cwd=root).strip())
+            except (Fail, ValueError):
+                dist = 999999
+            if best_dist is None or dist < best_dist:
+                best_mb, best_dist = mb, dist
+    if best_mb:
+        return f"{best_mb}..{local_sha}"
+    if git_ok("rev-parse", "--verify", "-q", f"{local_sha}~1", cwd=root):
+        return f"{local_sha}~1..{local_sha}"
+    return f"{_EMPTY_TREE}..{local_sha}"
+
+
+def run_pre_push_hook() -> int:
+    """Git `pre-push` hook: inspect commits about to leave the machine and fail on unasked cant/hard decisions."""
+    if sys.stdin.isatty():
+        return 0
+    lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
+    if not lines:
+        return 0
+    root = git("rev-parse", "--show-toplevel").strip()
+    failed = False
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) < 4:
+            continue
+        _, local_sha, _, remote_sha = parts[:4]
+        if not (re.fullmatch(r"[0-9a-fA-F]+", local_sha) and re.fullmatch(r"[0-9a-fA-F]+", remote_sha)):
+            continue
+        if all(ch == "0" for ch in local_sha):
+            continue   # remote ref deletion
+        if not all(ch == "0" for ch in remote_sha):
+            rng = f"{remote_sha}..{local_sha}"
+        else:
+            rng = _new_branch_push_range(root, local_sha)
+        code = main([rng, "--strict-approvals", "--fail-on", "hard"])
+        if code != 0:
+            failed = True
+    return 1 if failed else 0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3967,8 +6489,15 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
     n = sum(len(i) for i in rows)
     files, plus, minus = r["change"].stats
     out = []
-    head = (f"{n} decision{'s' * (n != 1)} nobody asked for, hardest to undo first" if r["ask"] else
-            f"{n} decision{'s' * (n != 1)} found, hardest to undo first") if n else "no unasked decisions found"
+    n_blk = len(r.get("blocking_in_change") or ())
+    head = (
+        (f"{n} decision{'s' * (n != 1)} nobody asked for, hardest to undo first" if r["ask"] else
+         f"{n} decision{'s' * (n != 1)} found, hardest to undo first")
+        if n else (
+            f"{n_blk} unratified in-change approval{'s' * (n_blk != 1)} blocked --fail-on"
+            if n_blk else "no unasked decisions found"
+        )
+    )
     out.append(paint("1", "unasked") + "  " + head)
     out.append(paint("2", f"change   {r['change'].label} · {files} file{'s' * (files != 1)} · +{plus:,} −{minus:,}"))
     if r["ask"]:
@@ -4121,10 +6650,15 @@ def main(argv=None) -> int:
     ap.add_argument("--reason", default="", metavar="TEXT", help="note saved alongside --approve")
     ap.add_argument("--setup", action="store_true", help="install the unasked SKILL.md into detected coding agents")
     ap.add_argument("--uninstall-setup", action="store_true", help="remove agent skill links installed by --setup")
-    ap.add_argument("--install-hook", choices=["claude", "pre-commit", "github"], metavar="KIND",
-                    help="install a repo hook or workflow (claude|pre-commit|github)")
+    ap.add_argument("--install-hook", choices=["claude", "codex", "antigravity", "pre-commit", "pre-push", "github", "all"], metavar="KIND",
+                    help="install repo hooks or CI workflow (claude|codex|antigravity|pre-commit|pre-push|github|all)")
     ap.add_argument("--doctor", action="store_true", help="check git, agent skill links, hooks and --deep readiness")
     ap.add_argument("--claude-hook", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--agent-hook", nargs="?", const="auto", choices=["auto", "claude", "codex", "antigravity"], help=argparse.SUPPRESS)
+    ap.add_argument("--pre-push-hook", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--strict-approvals", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--allow-in-change-approvals", action="store_true",
+                    help="let approvals added in the inspected range satisfy --fail-on (for CI with CODEOWNERS on .unasked-approved)")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--version", action="version", version=f"unasked {VERSION}")
     args = ap.parse_args(argv)
@@ -4132,6 +6666,10 @@ def main(argv=None) -> int:
     try:
         if args.claude_hook:
             return run_claude_hook()
+        if args.agent_hook:
+            return run_agent_hook(args.agent_hook)
+        if args.pre_push_hook:
+            return run_pre_push_hook()
         if args.setup:
             sys.stdout.write(setup_skills())
             return 0
@@ -4180,11 +6718,18 @@ def main(argv=None) -> int:
 
         open_now = [f for f in findings if not f.asked and not f.dismissed] + deep_added
         amap, fresh = (approved_map(root, change.log_text()), fresh_approvals(change)) if open_now else ({}, {})
-        unasked_list, approved_list, refused = [], [], 0
+        base_amap, ratified = {}, {}
+        if args.strict_approvals and open_now:
+            base_lines = change.read_basis(".unasked-approved") if change.read_basis else []
+            base_amap = _parse_approvals("\n".join(base_lines)) if base_lines else {}
+            ratified = _load_ratified(root)
+        unasked_list, approved_list, refused, unratified = [], [], 0, 0
         for x in open_now:
             note = match_approval(x.fid, amap)
             if note and x.kind in _NEVER_ASKED:   # shown even when asked for, so shown even when approved
                 note, refused = "", refused + 1
+            elif note and args.strict_approvals and not (match_approval(x.fid, base_amap) or match_approval(x.fid, ratified)):
+                note, unratified = "", unratified + 1
             if note:
                 x.approved, x.approved_in_change = note, bool(match_approval(x.fid, fresh))
                 approved_list.append(x)
@@ -4193,12 +6738,31 @@ def main(argv=None) -> int:
         if refused:
             notes.append(f"{refused} approval{'s' * (refused != 1)} ignored: credentials, switched-off security checks "
                          "and the other always-shown kinds cannot be approved")
+        if unratified:
+            notes.append(f"{unratified} unratified self-approval{'s' * (unratified != 1)} ignored: "
+                         "run `unasked --approve` directly to ratify")
+
+        blocking_in_change = []
+        if args.fail_on and not args.allow_in_change_approvals and approved_list:
+            floor = next(f for f, key, _ in TIERS if key == args.fail_on)
+            ratified_now = ratified if args.strict_approvals else _load_ratified(root)
+            blocking_in_change = [
+                x for x in approved_list
+                if x.score >= floor and x.approved_in_change and not match_approval(x.fid, ratified_now)
+            ]
+            if blocking_in_change:
+                notes.append(
+                    f"--fail-on {args.fail_on}: {len(blocking_in_change)} in-change approval"
+                    f"{'s' * (len(blocking_in_change) != 1)} not locally ratified "
+                    "(run `unasked --approve` locally, or pass `--allow-in-change-approvals` in CODEOWNERS-gated CI)"
+                )
 
         result = {
             "change": change, "ask": ask, "deep": deep_ran, "notes": notes,
             "unasked": unasked_list,
             "asked": [x for x in findings if x.asked],
             "approved": approved_list,
+            "blocking_in_change": blocking_in_change,
             "dismissed": [x for x in findings if x.dismissed and not x.asked],
         }
         if args.approve:
@@ -4218,7 +6782,7 @@ def main(argv=None) -> int:
         sys.stdout.write(render(result, max(1, args.top), args.all, color))
     if args.fail_on:
         floor = next(f for f, key, _ in TIERS if key == args.fail_on)
-        if any(x.score >= floor for x in result["unasked"]):
+        if any(x.score >= floor for x in result["unasked"]) or result["blocking_in_change"]:
             return 1
     return 0
 
