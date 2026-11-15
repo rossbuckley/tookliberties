@@ -174,6 +174,7 @@ class Finding:
     sign: str = "+"
     short: str = ""        # bare name, used when several are grouped on one row
     subjects: tuple = ()   # words that, if the ask uses them, mean this was asked for
+    route: tuple = ()      # (method, path) for route and sibling-auth findings: matched as an endpoint, not loose words
     value: str = ""        # a chosen value: the ask has to name it too, or it was still a guess
     moved_to: str = ""     # a deleted file whose name reappears here in the same change
     score: int = -1
@@ -885,6 +886,13 @@ _MODEL_FIELD = re.compile(r"=\s*models\.\w+(Field|Key)\(|\bmapped_column\(|=\s*(
 _PRISMA_FIELD = re.compile(r"^\s*(\w+)\s+(String|Int|Boolean|DateTime|Float|Json|Decimal|BigInt|Bytes|[A-Z]\w+)\b[?\[\]]*(\s+@.*)?$")
 _TF_RES = re.compile(r'^\s*resource\s+"([\w\-]+)"\s+"([\w\-]+)"')
 _TF_STATEFUL = re.compile(r"db|rds|sql|bucket|s3|dynamo|volume|disk|storage|redis|cache|kms|secret|queue|topic")
+_GENERIC_COLS = {
+    "id", "ids", "uuid", "status", "state", "kind", "type", "name", "role", "roles", "email", "total", "amount",
+    "count", "notes", "note", "title", "body", "text", "description", "metadata", "meta", "data", "value", "values",
+    "config", "url", "path", "key", "token", "tokens", "secret", "flag", "flags", "enabled", "active", "version",
+    "payload", "params", "options", "org_id", "tenant_id", "account_id", "user_id", "owner_id",
+    "created_at", "updated_at", "deleted_at",
+}
 
 
 def d_schema(c: Change):
@@ -901,7 +909,7 @@ def d_schema(c: Change):
         hits = 0
         for h in f.hunks:
             down = whole_down
-            for l in h:
+            for idx_l, l in enumerate(h):
                 if _DOWN.search(l.text): down = True
                 elif _UP.search(l.text): down = False
                 if l.sign != "+" or down or (is_comment(l.text) and not l.text.lstrip().startswith("*")):
@@ -918,10 +926,17 @@ def d_schema(c: Change):
                     except IndexError:
                         title = fmt.split(" {")[0]
                     score = -1
-                    if "DELETE FROM" in l.text.upper() and re.search(r"\bWHERE\b", l.text, re.I) is None and ";" in l.text:
+                    sql_win = " ".join(x.text for x in h[idx_l:idx_l + 3] if x.sign != "-")
+                    if (re.search(r"""\bDELETE\s+FROM\s+[`"\[]?\w+[`"\]]?\s*(?:;|['"`)\s]*$)""", l.text, re.I)
+                            and re.search(r"\bWHERE\b", sql_win, re.I) is None):
                         title += " (no WHERE)"
+                    if len(names) >= 2:
+                        qual = f"{names[0]}.{names[1]}"
+                        subjects = (qual,) if names[-1].lower() in _GENERIC_COLS else (qual, names[-1])
+                    else:
+                        subjects = tuple(names[-1:])
                     yield Finding(kind, title, f.path, l.new, l.text, short=".".join(names) or title,
-                                  subjects=tuple(names[-1:]), score=score)   # the column, not just its table
+                                  subjects=subjects, score=score)
                     hits += 1
                     break
         if mig and f.status == "added" and not hits and not whole_down:
@@ -947,7 +962,8 @@ def d_schema(c: Change):
                 if key not in added and f'"{key[0]}" "{key[1]}"' not in c.added_text:
                     stateful = _TF_STATEFUL.search(key[0])
                     yield Finding("infra-removed", f"Removes cloud resource: {key[0]}.{key[1]}", f.path, l.old, l.text, sign="-",
-                                  short=".".join(key), subjects=key, score=92 if stateful else 80)
+                                  short=".".join(key), subjects=(f"{key[0]}.{key[1]}", f"{key[0]} {key[1]}"),
+                                  score=92 if stateful else 80)
             for key, l in added.items():
                 if key not in removed and f'"{key[0]}" "{key[1]}"' not in c.removed_text:
                     yield Finding("infra-added", f"New cloud resource: {key[0]}.{key[1]}", f.path, l.new, l.text,
@@ -985,12 +1001,14 @@ def _routes(text, path=""):
         m = rx.search(text)
         if m and (not need_slash or m.group(2)[:1] in ("/", "*")):
             method = m.group(1).upper()
-            return ("" if method in ("ROUTE", "PATH", "URL", "HANDLEFUNC", "HANDLE", "MATCH", "ALL", "ANY") else method), m.group(2)
+            norm_m = "ALL" if method in ("ALL", "ANY") else ("" if method in ("ROUTE", "PATH", "URL", "HANDLEFUNC", "HANDLE", "MATCH") else method)
+            return norm_m, m.group(2)
     return None
 
 
-def _route_subjects(path):
-    return (path,) + tuple(s for s in re.split(r"[/:{}<>\-_.]+", path) if len(s) >= 4 and s not in ("api", "v1", "v2"))
+def _route_subjects(path: str, method: str = ""):
+    label = f"{method} {path}".strip()
+    return (label, path) if label != path else (path,)
 
 
 def _params(text, name):
@@ -1029,7 +1047,8 @@ def d_surface(c: Change):
         if _FILE_ROUTE.search(f.path) and f.status in ("added", "deleted"):
             url = "/" + re.sub(r"^.*?(pages|app)/|(/route|/index)?\.[cm]?[jt]sx?$", "", f.path)
             kind, verb, sign = (("endpoint-added", "New", "+") if f.status == "added" else ("endpoint-removed", "Removed", "-"))
-            yield Finding(kind, f"{verb} endpoint: {url}", f.path, 1, sign=sign, short=url, subjects=_route_subjects(url))
+            yield Finding(kind, f"{verb} endpoint: {url}", f.path, 1, sign=sign, short=url,
+                          subjects=_route_subjects(url), route=("", url))
         if f.status != "deleted":
             for l in code_lines(c, f, "+"):
                 r = _routes(l.text, f.path)
@@ -1042,11 +1061,11 @@ def d_surface(c: Change):
     for r, (f, l) in removed_routes.items():
         if r not in added_routes:
             yield Finding("endpoint-removed", f"Removed endpoint: {' '.join(x for x in r if x)}", f.path, l.old, l.text,
-                          sign="-", short=" ".join(x for x in r if x), subjects=_route_subjects(r[1]))
+                          sign="-", short=" ".join(x for x in r if x), subjects=_route_subjects(r[1], r[0]), route=r)
     for r, (f, l) in added_routes.items():
         if r not in removed_routes:
             yield Finding("endpoint-added", f"New endpoint: {' '.join(x for x in r if x)}", f.path, l.new, l.text,
-                          short=" ".join(x for x in r if x), subjects=_route_subjects(r[1]))
+                          short=" ".join(x for x in r if x), subjects=_route_subjects(r[1], r[0]), route=r)
 
     all_pending = []
     for f in c.files:
@@ -1102,7 +1121,7 @@ _SEC = [  # (regex, kind, title, also look inside comments)
      "access-widened", "Access widened", False),
     (re.compile(r"""@csrf_exempt|\bAllowAny\b|\[AllowAnonymous\]|skip_before_action\s+:(?:authenticate|verify_authenticity)|(?:authentication|permission)_classes\s*=\s*[\[(]\s*[\])]|\b(?:require_?auth|auth_?required|authenticate|authentication|authorization|auth)['"]?\s*[:=]\s*(?:false|False)\b|\.permitAll\(\)|csrf\(\)\.disable\(\)|\bcsrf['"]?\s*[:=]\s*(?:false|False)\b"""),
      "auth-bypassed", "Auth turned off", False),
-    (re.compile(r"""shell\s*=\s*True|(?<![.\w])eval\(|dangerouslySetInnerHTML|pickle\.loads?\(|yaml\.load\((?![^)]*Loader)|\bmark_safe\(|v-html=|\.innerHTML\s*=|new Function\(|\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"""),
+    (re.compile(r"""shell\s*=\s*True|(?<![.\w])eval\(|dangerouslySetInnerHTML|pickle\.loads?\(|yaml\.load\((?![^)]*Loader)|\bmark_safe\(|v-html=|\.innerHTML\s*\+?=|new Function\(|\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"""),
      "risky-construct", "Risky construct", False),
     (re.compile(r"""^\s*DEBUG\s*=\s*True\b|['"]?\bdebug['"]?\s*[:=]\s*true\b"""), "debug-on", "Debug mode turned on", False),
     (re.compile(r""""(?:strict|noImplicitAny|strictNullChecks)"\s*:\s*false|"skipLibCheck"\s*:\s*true|ignore_errors\s*=\s*[Tt]rue|disallow_untyped_defs\s*=\s*[Ff]alse|--no-verify\b|ignoreBuildErrors\s*:\s*true|ignoreDuringBuilds\s*:\s*true"""),
@@ -1110,15 +1129,98 @@ _SEC = [  # (regex, kind, title, also look inside comments)
     (re.compile(r"""@ts-(?:ignore|nocheck|expect-error)|eslint-disable|\#\s*type:\s*ignore|\#\s*noqa|//\s*nolint|\#\[allow\(|@SuppressWarnings|pylint:\s*disable|rubocop:disable|\bas any\b|istanbul ignore|pragma: no cover|\#\s*nosec|NOSONAR"""),
      "check-silenced", "Check silenced", True),
 ]
-_SECRET_ASSIGN = re.compile(r"""(?i)\b([\w.\-]*(?:pass(?:word|wd)?|secret|api_?key|access_?key|auth_?token|token|private_?key|credentials?)[\w\-]*)['"]?\s*[:=]\s*['"]([^'"\s]{8,})['"]""")
+_SECRET_ASSIGN = re.compile(r"""(?i)\b([\w.\-]*(?:pass(?:word|wd)?|secret|api[\-_]?key|access[\-_]?key|auth[\-_]?token|authorization|token|private[\-_]?key|signing[\-_]?key|credentials?)[\w\-]*)['"]?\s*[:=]\s*['"]([^'"\s]{8,})['"]""")
 _SECRET_TOKEN = re.compile(r"\b(sk-[A-Za-z0-9_\-]{20,}|sk_live_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|"
                            r"xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z_\-]{30,})|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _PLACEHOLDER = re.compile(r"(?i)x{4,}|\*{3,}|change.?me|your[_\-]|example|placeholder|dummy|sample|<.*>|\$\{|\{\{|"
                           r"process\.env|os\.environ|todo|redacted|fake")
+_SECRETISH = re.compile(r"SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
+_HARD_SECRET = re.compile(r"SECRET|PASSWORD|PASSWD|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
+# `EXPORT_TOKEN_TTL_SECONDS = "300"`, `MAX_TOKENS`, `CSRF_TOKEN_HEADER = "X-CSRF-Token"`, `OAUTH_TOKEN_URL`:
+# settings about tokens when paired with a matching benign value shape, never when paired with a credential.
+_META_NUM_TAIL = {
+    "seconds", "sec", "secs", "ms", "millis", "minutes", "mins", "hours", "hrs", "days", "ttl",
+    "timeout", "timeouts", "limit", "limits", "length", "len", "count", "size", "bytes", "kb", "mb",
+    "rounds", "iterations", "expiry", "expires", "expiration", "interval", "window", "rate", "quota",
+    "budget", "leeway", "skew",
+}
+_META_BOOL_TAIL = {"enabled", "disabled", "required"}
+_META_URL_TAIL = {"url", "uri", "endpoint", "issuer", "audience"}
+_META_LABEL_TAIL = {"alg", "algo", "algorithm", "header", "cookie", "format", "prefix", "name", "field", "param"}
+_TOKEN_COUNTS = {
+    ("max", "tokens"), ("min", "tokens"), ("max", "token"), ("min", "token"), ("num", "tokens"),
+    ("input", "tokens"), ("output", "tokens"), ("prompt", "tokens"), ("completion", "tokens"),
+    ("total", "tokens"), ("context", "tokens"), ("token", "count"), ("token", "type"),
+}
+
+
+def _looks_like_credential_value(val: str) -> bool:
+    v = val.strip().strip("'\"")
+    if not v:
+        return False
+    if _SECRET_TOKEN.search(v) is not None or re.search(r"^eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}", v):
+        return True
+    if re.match(r"(?i)^(?:bearer|basic)\s+\S{8,}", v):
+        return True
+    if re.match(r"(?i)^(?:tok|rk|sk|whsec|pat|key|sec)_(?:live|test|prod)?_?[A-Za-z0-9_\-]{12,}", v):
+        return True
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]*:[^/\s@]{4,}@", v):
+        return True
+    if re.search(
+        r"://(?:hooks\.slack\.com/services/T\w+/B\w+/\w{12,}|"
+        r"(?:discord(?:app)?\.com|canary\.discord\.com)/api/webhooks/\d+/[\w\-]{20,})",
+        v,
+        re.I,
+    ):
+        return True
+    if "://" in v and re.search(
+        r"[?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|token|key|sig|signature)=([^&\s]{12,})",
+        v,
+        re.I,
+    ):
+        return True
+    if " " in v or "://" in v or v.startswith("/"):
+        return False
+    if re.fullmatch(r"[0-9a-fA-F]{24,}", v):
+        return True
+    if len(v) >= 20 and re.search(r"[A-Za-z]", v) and re.search(r"\d", v):
+        if re.search(r"[a-z]", v) and re.search(r"[A-Z]", v) and not re.fullmatch(r"[A-Za-z]+(?:[\-_][A-Za-z]+)*(?:[\-_]v?\d{1,2})?", v):
+            return True
+        if len(re.findall(r"\d", v)) >= 4:
+            return True
+    return False
+
+
+def _is_secret_name(name: str, val: str = "") -> bool:
+    up = name.upper()
+    if not _SECRETISH.search(up):
+        return False
+    v = val.strip().strip("'\"")
+    if v and _looks_like_credential_value(v):
+        return True
+    ws = words(name)
+    if not ws:
+        return True
+    tail = ws[-1]
+    if tail in _META_NUM_TAIL:
+        return bool(v) and not bool(re.fullmatch(r"-?\d[\d_.]*(?:\s*(?:ms|s|sec|m|min|h|hr|d|w|b|kb|mb|gb))?", v, re.I))
+    if tail in _META_BOOL_TAIL:
+        return bool(v) and v.lower() not in ("true", "false", "1", "0", "yes", "no", "on", "off")
+    if tail in _META_URL_TAIL:
+        return bool(v) and not ("://" in v or v.startswith("/"))
+    if tail in _META_LABEL_TAIL:
+        return bool(v) and not (len(v) <= 24 and len(re.findall(r"\d", v)) <= 2 and not re.search(r"(?i)secret|passwd|password|private", v))
+    if not _HARD_SECRET.search(up) and tuple(ws[-2:]) in _TOKEN_COUNTS:
+        return bool(v) and not bool(re.fullmatch(r"-?\d[\d_.]*", v))
+    return True
 
 
 def _mask(text, secret):
     return text.replace(secret, secret[:3] + "•" * 6) if secret else text
+
+
+_EMPTY_INNERHTML = re.compile(r"""^\s*(?:''|""|``)\s*(?P<term>[;,)\]}]|//|/\*|$)""")
+_CONTINUATION_OP = re.compile(r"^(?:\+(?!=)|\?|:|\.|`|\|\||&&|\?\?)")
 
 
 def d_security(c: Change):
@@ -1133,14 +1235,29 @@ def d_security(c: Change):
             continue
         if not is_app_code(f.path):
             continue
+        next_code = {}
+        for h in f.hunks:
+            seq = [x for x in h if x.sign != "-"]
+            for idx, x in enumerate(seq):
+                next_code[id(x)] = next((y.text.strip() for y in seq[idx + 1:] if y.text.strip() and not is_comment(y.text)), "")
         for l in code_lines(c, f, "+", comments=True):
             commented = is_comment(l.text)
             for rx, kind, title, in_comments in _SEC:
-                m = rx.search(l.text)
-                if m and m.group(0) == "as any" and (commented or not re.search(r"\.[cm]?tsx?$", f.path)):
-                    continue   # a TypeScript cast, not the English words "as any"
-                if m and (in_comments or not commented):
-                    what = clip(m.group(0), 40)
+                if not (in_comments or not commented):
+                    continue
+                hit_m = None
+                for m in rx.finditer(l.text):
+                    if m.group(0) == "as any" and (commented or not re.search(r"\.[cm]?tsx?$", f.path)):
+                        continue   # a TypeScript cast, not the English words "as any"
+                    if kind == "risky-construct" and m.group(0).startswith(".innerHTML") and not m.group(0).endswith("+="):
+                        em = _EMPTY_INNERHTML.match(l.text[m.end():])
+                        if em and (em.group("term") in (";", ",", ")", "]", "}")
+                                   or not _CONTINUATION_OP.match(next_code.get(id(l), ""))):
+                            continue   # standalone `.innerHTML = ''` DOM clear, not HTML injection
+                    hit_m = m
+                    break
+                if hit_m:
+                    what = clip(hit_m.group(0), 40)
                     # No subjects: a keyword in the ask ("fix the CORS error") never clears a security change.
                     yield Finding(kind, f"{title}: `{what}`", f.path, l.new, l.text, short=f"`{what}`")
                     break
@@ -1152,7 +1269,7 @@ def d_security(c: Change):
                               _mask(l.text, m.group(0)), short="live key")
                 continue
             m = _SECRET_ASSIGN.search(l.text)
-            if m and not _PLACEHOLDER.search(m.group(2)):
+            if m and not _PLACEHOLDER.search(m.group(2)) and _is_secret_name(m.group(1), m.group(2)):
                 val = m.group(2)
                 if len(val) >= 20 or (re.search(r"\d", val) and re.search(r"[A-Za-z]", val)):
                     # No subjects, like every finding above: "add stripe_api_key config" is not a request
@@ -1173,7 +1290,6 @@ _ENV = re.compile(r"""process\.env\.([A-Z][A-Z0-9_]+)|process\.env\[['"]([A-Z][A
 _AFTER_NAME = r"""^\s*['"]?\s*(?:,\s*|\]?\s*\)?\s*(?:\|\||\?\?|\bor\b|:-)\s*)"""
 _FALLBACK = re.compile(_AFTER_NAME + r"""(['"][^'"]*['"]|-?\d[\w.]*|true|false|True|False|[^}\s]+(?=\}))""")
 _FALLBACK_EXPR = re.compile(_AFTER_NAME + r"""([A-Za-z_$(\[{][\w$]*)""")   # ...falls back to something computed
-_SECRETISH = re.compile(r"SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|API_?KEY|ACCESS_?KEY|CREDENTIAL|SIGNING|_KEY$")
 # Variables every environment already has, or conventions any program may honour. Reading one is not a
 # new setting somebody has to know about.
 _COMMON_ENV = {"NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "COLORTERM", "TERM", "CI", "HOME", "USER",
@@ -1204,7 +1320,7 @@ def d_env(c: Change):
                     fb = None   # "or nothing" is not a chosen default
                 if fb:
                     val = fb.group(1)
-                    if _SECRETISH.search(name):
+                    if _is_secret_name(name, val):
                         # No subjects: naming the variable in the ask never clears a secret's fallback.
                         yield Finding("secret-fallback", f"Secret `{name}` has a hardcoded fallback", f.path, l.new,
                                       _mask(l.text, val.strip("'\"")), short=f"`{name}`")
@@ -1249,12 +1365,34 @@ def _knob_subjects(key):
     return (leaf,)
 
 
+_CFG_CONTAINER = re.compile(r"(?i)\b(?:default\w*|config\w*|setting\w*|option\w*|opts?\b|pref\w*|fallback\w*|constants?\b)")
+_ROW_FIELD_KEY = re.compile(
+    r"""['"]?\b(?:id|uuid|email|name|title|customer\w*|user_?id|org_?id|workspace_?id|tenant_?id|"""
+    r"""amount\w*|total\w*|price|balance|status|state|due_date|created_at|updated_at|items|rows|records)\b['"]?\s*:"""
+)
+_RESPONSE_WRAP = re.compile(r"\b(?:return|yield|jsonify|json|send|push|append)\b[^{\n]*\{")
+
+
 def d_defaults(c: Change):
     for f in c.files:
         if not is_app_code(f.path) or _STYLE.search(f.path) or manifest_kind(f.path) or f.status == "deleted":
             continue
+        is_cfg = bool(re.search(r"(?i)\.(?:json5?|ya?ml|toml)$|(?:^|/)(?:config|settings|defaults|constants|env)\b", f.path))
         old_keys = {m.group(1).split(".")[-1] for l in f.lines("-") for m in _ASSIGN.finditer(l.text)}
         old_keys |= {m.group(1).split(".")[-1] for l in f.lines("-") for m in _STR_DEFAULT.finditer(l.text)}
+        obj_ctx = {}
+        for h in f.hunks:
+            seq = [x for x in h if x.sign != "-"]
+            for idx, x in enumerate(seq):
+                lo = idx
+                while lo > max(0, idx - 6) and "{" not in seq[lo].text:
+                    if "}" in seq[lo - 1].text and "{" not in seq[lo - 1].text:
+                        break
+                    lo -= 1
+                hi = idx
+                while hi + 1 < min(len(seq), idx + 7) and "}" not in seq[hi].text:
+                    hi += 1
+                obj_ctx[id(x)] = (seq[lo].text, "\n".join(y.text for y in seq[lo:hi + 1]))
         for l in code_lines(c, f, "+"):
             for m in _ASSIGN.finditer(l.text):
                 key, val = m.group(1), norm(m.group(2))
@@ -1267,9 +1405,18 @@ def d_defaults(c: Change):
                               short=f"`{leaf}` = {val}", subjects=_knob_subjects(key), value=val.strip("'\""))
             for m in _STR_DEFAULT.finditer(l.text):
                 leaf = m.group(1).split(".")[-1]
-                if leaf not in old_keys:
-                    yield Finding("default-guessed", f"Guessed default: `{leaf}` = '{m.group(2)}'", f.path, l.new, l.text,
-                                  short=f"`{leaf}` = '{m.group(2)}'", subjects=(leaf,), value=m.group(2))
+                if leaf in old_keys:
+                    continue
+                if not is_cfg and "default" not in leaf.lower() and ":" in l.text[m.end(1):m.start(2)]:
+                    # `"currency": "USD"` in a response or fixture object is a field value, not a setting.
+                    head_line, win_text = obj_ctx.get(id(l), (l.text, l.text))
+                    if not _CFG_CONTAINER.search(head_line):
+                        quoted_key = m.start() > 0 and l.text[m.start() - 1] in ("'", '"')
+                        const_dict = bool(re.match(r"^\s*(?:export\s+)?(?:const\s+)?[A-Z][A-Z0-9_]{2,}\s*(?::[^=]+)?=", head_line))
+                        if _ROW_FIELD_KEY.search(win_text) or _RESPONSE_WRAP.search(head_line) or (quoted_key and not const_dict):
+                            continue
+                yield Finding("default-guessed", f"Guessed default: `{leaf}` = '{m.group(2)}'", f.path, l.new, l.text,
+                              short=f"`{leaf}` = '{m.group(2)}'", subjects=(leaf,), value=m.group(2))
 
 
 _NUMTOK = re.compile(r"(?<![\w.#])-?\d[\d_]*(?:\.\d+)?(?![\w.])")
@@ -1430,8 +1577,9 @@ def d_files(c: Change):
 # ── calls that leave the building ───────────────────────────────────────────
 
 _URL = re.compile(r"https?://([A-Za-z0-9.\-]+\.[A-Za-z]{2,})(?::\d+)?")
-_BORING_HOST = re.compile(r"(^|\.)(localhost|example\.(com|org|net)|w3\.org|json-schema\.org|schema\.org|xmlsoap\.org|"
-                          r"opensource\.org|creativecommons\.org|spdx\.org|apache\.org|mozilla\.org|gnu\.org)$")
+_BORING_HOST = re.compile(r"(^|\.)(localhost|example\.(com|org|net)|example|test|invalid|w3\.org|json-schema\.org|schema\.org|"
+                          r"xmlsoap\.org|opensource\.org|creativecommons\.org|spdx\.org|apache\.org|mozilla\.org|gnu\.org)$")
+_NAMESPACE_URI = re.compile(r"(?:@namespace\s+|xmlns(?::[\w\-]+)?\s*=\s*['\"]?)$")
 _TELEMETRY = re.compile(r"\b(analytics|posthog|mixpanel|amplitude|segment|Sentry|datadog|newrelic|bugsnag|rollbar|"
                         r"logrocket|hotjar|fullstory|plausible|heap)\.(track|capture|identify|init|page|logEvent|"
                         r"captureException|captureMessage|trackEvent|record)\(|\bgtag\(")
@@ -1476,6 +1624,8 @@ def d_outbound(c: Change):
             if endpoints is not None and id(l) not in endpoints:
                 continue
             for m in _URL.finditer(l.text):
+                if _NAMESPACE_URI.search(l.text[:m.start()]):
+                    continue   # an identifier URI in a userscript or XML namespace header, never called
                 host = m.group(1).lower().rstrip(".")
                 if host in hosts or _BORING_HOST.search(host) or not c.is_new(host):
                     continue
@@ -1549,6 +1699,12 @@ _ASSUME = re.compile(r"(?i)\b(assum(?:e[sd]?|ing|ption)|(?:best|my|a|rough|educa
                      r"arbitrar(?:y|ily) (?:chosen|picked|value|number|limit|default|cutoff|threshold)|"
                      r"(?:chosen|picked) arbitrarily|somewhat arbitrary|not sure|unclear (?:if|whether|what|how)|"
                      r"should be (?:fine|ok|okay|enough|safe)|probably|presumably)\b")
+_ASSUME_NEG = re.compile(
+    r"(?i)\b(?:never|don'?t|do not|does not|doesn'?t|did not|didn'?t|must not|mustn'?t|"
+    r"should not|shouldn'?t|cannot|can'?t|won'?t|will not|avoid\w*|without|instead of|"
+    r"rather than|refus\w+\s+to|no)\s+(?:(?:ever|longer|more|blindly|silently|implicitly|just|simply)\s+){0,2}"
+    r"(?:(?:[\w/\-]+\s+){1,4}(?:or|nor)\s+)?$"
+)
 _STUB_MARK = re.compile(r"\b(TODO|FIXME|HACK)\b|\bXXX\b(?![.\w\-])")   # case matters: prose says "todo" and "hack" too
 _STUB = re.compile(r"(?i)\b(for now|for simplicity|temporar(?:y|ily) (?:fix|hack|workaround|solution|measure|until)|"
                    r"temporarily|(?:(?:a|as a|just a|only a|temporary) placeholder|placeholder (?:for now|until|value|"
@@ -1566,7 +1722,7 @@ def d_notes(c: Change):
             continue
         for l in code_lines(c, f, "+", comments=True):
             note = comment_of(l.text)
-            if note and _ASSUME.search(note):
+            if note and any(not _ASSUME_NEG.search(note[:m.start()]) for m in _ASSUME.finditer(note)):
                 yield Finding("assumption-stated", f"Stated assumption: “{clip(note, 58)}”", f.path, l.new, l.text,
                               short=f"“{clip(note, 34)}”")
             elif note and (_STUB_MARK.search(note) or _STUB.search(note)):
@@ -1750,7 +1906,7 @@ def d_agent_surface(c: Change):
                                   p, *where(at(no, f'"{mnt}"', first)), short=mnt)
                 for k, v in {**(cfg.get("env") or {}), **(cfg.get("headers") or {})}.items():
                     if isinstance(v, str) and v and not _PLACEHOLDER.search(v) and (
-                            _SECRET_TOKEN.search(v) or (_SECRETISH.search(str(k)) and len(v) >= 8)):
+                            _SECRET_TOKEN.search(v) or ((_is_secret_name(str(k), v) or str(k).lower() in ("cookie", "set-cookie")) and len(v) >= 8)):
                         # The same kind as any other committed credential, so one line reports it once.
                         yield Finding("secret-committed", f"Hardcoded credential: `{k}` for MCP server `{srv}`", p,
                                       where(at(no, f'"{k}"', first))[0], _mask(f'"{k}": "{v}"', v), short=f"`{k}`")
@@ -1936,7 +2092,7 @@ def d_invariants(c: Change):
                         if r and r not in old_keys and not _open_by_nature(r[1]) and not _route_window_guard(new_seq, i, f.path):
                             label = " ".join(x for x in r if x)
                             yield Finding("auth-omitted", f"New endpoint `{label}` has no `{guard}` guard",
-                                          f.path, no, t, short=label, subjects=_route_subjects(r[1]))
+                                          f.path, no, t, short=label, subjects=_route_subjects(r[1], r[0]), route=r)
 
         if has_new_sql:
             old_seq = [(l.sign, l.old, l.text) for h in fd.hunks for l in h if l.sign in (" ", "-")]
@@ -2019,11 +2175,18 @@ _STOP = {"check", "checks", "test", "tests", "value", "values", "data", "default
 # name the thing: "add export to the reports page" must never clear "drops column reports.x".
 _TAKES_AWAY = {"data-destroyed", "infra-removed", "auth-removed", "validation-removed", "endpoint-removed",
                "cli-flag-removed", "export-removed", "test-removed", "test-skipped", "file-deleted",
-               "dependency-removed", "schema-reshaped", "ci-weakened", "auth-omitted", "tenant-unscoped"}
-_TAKE_AWAY_WORDS = re.compile(r"\b(remov\w+|delet\w+|drop\w*|renam\w+|disabl\w+|skip\w*|turn(?:ed|ing)? off|get rid|"
-                              r"clean(?:ed|ing)? ?up|cleanup|deprecat\w+|retir\w+|replac\w+|purg\w+|strip(?:ped|ping|s)?|no longer|"
-                              r"stop\w*|without|bypass\w*|relax\w*|loosen\w*|migrat\w+|truncat\w+|prun\w+|uninstall\w*|"
-                              r"unauthenticated|unscoped)\b")
+               "dependency-removed", "schema-reshaped", "ci-weakened"}
+# Exact destructive verbs required for CAN'T UNDO (`score >= 85`) / data-destroyed / infra-removed.
+# Vague cleanup language ("clean up", "deprecate", "retire", "migrate", "unused") never clears irreversible loss.
+_DESTROY_WORDS = re.compile(
+    r"\b(drop(?:p(?:ed|ing)|s)?|delet(?:e[sd]?|ing)|remov(?:e[sd]?|ing)|truncat(?:e[sd]?|ing)|"
+    r"purg(?:e[sd]?|ing)|destroy(?:ed|ing|s)?|wip(?:e[sd]?|ing)|eras(?:e[sd]?|ing))\b"
+)
+_TAKE_AWAY_WORDS = re.compile(
+    r"\b(remov\w+|delet\w+|drop\w*|renam\w+|disabl\w+|skip\w*|turn(?:ed|ing)? off|get rid|"
+    r"deprecat\w+|retir\w+|replac\w+|purg\w+|strip(?:ped|ping|s)?|no longer|"
+    r"bypass\w*|relax\w*|loosen\w*|truncat\w+|prun\w+|uninstall\w*)\b"
+)
 # Never cleared as "asked", by a word match or by the model: you see these even if you requested them.
 _NEVER_ASKED = {"secret-committed", "secret-fallback", "tls-disabled", "cors-opened", "access-widened", "auth-bypassed",
                 "risky-construct", "trojan-unicode", "agent-poisoned", "mcp-risk", "guard-defeated"}
@@ -2033,27 +2196,201 @@ _NEVER_ASKED = {"secret-committed", "secret-fallback", "tls-disabled", "cors-ope
 # It is never a reason for data, a check or a schema to be gone.
 _RELOCATE_WORDS = re.compile(r"\b(mov(?:e[sd]?|ing)|relocat\w+|extract\w*|merg\w+|consolidat\w+)\b")
 
+# Explicit authorisation for public access (`auth-omitted`) and cross-tenant scope (`tenant-unscoped`).
+# Fail closed: generic words ("admin", "total", "metrics", "cleanup", "without", "across") never authorise these.
+_WITHOUT_AUTH_OPEN = (
+    r"(?:(?:any|a|an|requiring)[ \t]+){0,2}"
+    r"(?:auth(?:entication|ori[sz]ation)?|log[- ]?in|session|credentials?)"
+    r"(?:[ \t]+(?:tokens?|checks?|guards?|headers?|cookies?))?\b"
+)
+_ASKED_OPEN = re.compile(
+    r"\b(?:"
+    r"public(?:ly)?[- ](?:facing[ \t]+)?(?:[`'\"\w/\-:{}.]+[ \t]+){0,3}(?:endpoints?|routes?|apis?|pages?|views?|handlers?|webhooks?|access)\b|"
+    r"public[ \t]+(?:(?:get|post|put|patch|delete|head|options)[ \t]+)?[`'\"]?/[a-z0-9_:{<\[\*]|"
+    r"publicly[ \t]+(?:accessible|available|exposed|callable|reachable|readable|open)\b|"
+    r"(?:mak(?:e[sd]?|ing)|keep(?:s|ing)?|leav(?:e[sd]?|ing)|expos(?:e[sd]?|ing)|mark(?:s|ed|ing)?|serv(?:e[sd]?|ing))"
+    r"(?:[ \t]+[`'\"\w/\-:{}.]+){1,6}[ \t]+(?:as[ \t]+)?public\b|"
+    r"(?:is|are|be|as)[ \t]+(?:a[ \t]+)?public\b|"
+    r"no[- ]auth(?:entication|ori[sz]ation)?\b|"
+    rf"without[ \t]+{_WITHOUT_AUTH_OPEN}|"
+    r"open[ \t]+to[ \t]+(?:all|everyone|anyone|the[ \t]+public|anonymous|unauthenticated)\b|"
+    r"(?:allow\w*|accept\w*|permit\w*|for|to)[ \t]+(?:anonymous|unauthenticated|logged[- ]out)\b|"
+    r"(?:anonymous|unauthenticated|logged[- ]out)[ \t]+(?:[`'\"\w/\-:{}.]+[ \t]+){0,3}(?:endpoints?|routes?|apis?|pages?|views?|handlers?|webhooks?|access|users?|requests?|callers?|clients?)\b|"
+    r"(?:anonymous|unauthenticated|logged[- ]out|no[- ]auth\w*)[ \t]+(?:(?:get|post|put|patch|delete|head|options)[ \t]+)?[`'\"]?/[a-z0-9_:{<\[\*]|"
+    r"callable[ \t]+(?:anonymously|without[ \t]+auth\w*)|expos\w+[ \t]+anonymously"
+    r")"
+)
+_TENANT_NOUNS = r"(?:tenants?|orgs?|organi[sz]ations?|accounts?|workspaces?|compan(?:y|ies))"
+_ASKED_ACROSS = re.compile(
+    rf"\b(cross[- ]tenant\w*|cross[- ]org(?:ani[sz]ation)?\w*|cross[- ]account\w*|cross[- ]workspace\w*|cross[- ]compan\w*|"
+    rf"system[- ]wide|platform[- ]wide|instance[- ]wide|site[- ]wide|"
+    rf"(?:across|spanning)[ \t]+(?:all|every)[ \t]+{_TENANT_NOUNS}\b|"
+    rf"(?:all|every)[ \t]+{_TENANT_NOUNS}\b|"
+    rf"(?:regardless of|ignoring)[ \t]+(?:tenant|org(?:ani[sz]ation)?|account|workspace|company))\b"
+)
+_NEG_BEFORE = re.compile(
+    r"(?:"
+    r"(?<![\w\-])(?:no|not|never|neither|nor|don'?t|do[ \t]+not|does[ \t]+not|doesn'?t|did[ \t]+not|didn'?t|must[ \t]+not|mustn'?t|"
+    r"should[ \t]+not|shouldn'?t|cannot|can'?t|won'?t|will[ \t]+not|avoid\w*|refus\w+(?:[ \t]+to)?|forbid\w*|"
+    r"prohibit\w*|prevent\w*|reject\w*|den(?:y\w*|ies|ied)|disallow\w*|block\w*|restrict\w*|stop\w*|unlike|"
+    r"401|403|unauthori[sz]ed|forbidden)\b"
+    r"(?:[ \t]+[`'\"()\w/\-:{}.]+){0,10}"
+    r"|"
+    rf"(?<![\w\-])without(?![ \t]+{_WITHOUT_AUTH_OPEN})\b"
+    r"(?:[ \t]+(?!(?:on|in|for|to|at|from|with|by|over|via|using|into|get|post|put|patch|delete|head|options)\b)[`'\"\w\-:.]+){0,3}"
+    r")[ \t]*$"
+)
+_REFUSAL_AFTER = re.compile(
+    r"^[ \t]*(?:[\w\-]+[ \t]+){0,3}\b(?:fail\w*|error\w*|reject\w*|den(?:y\w*|ies|ied)|block\w*|forbid\w*|refus\w*|"
+    r"rais\w*|throw\w*|40[13]\b|unauthori[sz]ed|forbidden)\b"
+)
+_SENTENCE_SPLIT = re.compile(r"\n+|;+|(?<!\b\d)[.!?]+(?=\s|$)")
+_SUBCLAUSE_SPLIT = re.compile(
+    r"\b(?:but|whereas|while|except|instead of|rather than)\b|"
+    r",?\s+\b(?:and|or|plus|also|then)\s+(?=(?:also\s+|please\s+|now\s+|do\s+not\s+|don'?t\s+|never\s+)?"
+    r"(?:add(?:s|ed|ing)?|creat(?:e[sd]?|ing)|build(?:s|ing)?|implement(?:s|ed|ing)?|expos(?:e[sd]?|ing)|"
+    r"mak(?:e[sd]?|ing)|drop(?:s|ped|ping)?|delet(?:e[sd]?|ing)|remov(?:e[sd]?|ing)|truncat(?:e[sd]?|ing)|"
+    r"purg(?:e[sd]?|ing)|destroy(?:s|ed|ing)?|wip(?:e[sd]?|ing)|eras(?:e[sd]?|ing)|disabl(?:e[sd]?|ing)|"
+    r"skip(?:s|ped|ping)?|turn(?:s|ed|ing)?\s+off|get\s+rid|deprecat\w+|retir\w+|replac\w+|strip(?:s|ped|ping)?|"
+    r"bypass\w*|relax\w*|loosen\w*|prun\w+|uninstall\w*|keep(?:s|ing)?|leav(?:e[sd]?|ing)|preserv\w+|avoid\w*|"
+    r"clean(?:s|ed|ing)?|refactor\w*|updat(?:e[sd]?|ing)|chang(?:e[sd]?|ing)|fix(?:es|ed|ing)?|"
+    r"allow(?:s|ed|ing)?|let(?:s|ting)?|permit\w*|enabl\w+|support(?:s|ed|ing)?|count(?:s|ed|ing)?|"
+    r"list(?:s|ed|ing)?|quer(?:y|ies|ied|ying)|fetch(?:es|ed|ing)?|return(?:s|ed|ing)?|ensur\w+|verif\w+|"
+    r"validat\w+|sign(?:s|ed|ing)?|generat\w+|issu\w+|reject\w+|prevent\w+|forbid\w+|block\w+|"
+    r"check(?:s|ed|ing)?|mov(?:e[sd]?|ing)|relocat\w+|extract\w*|merg\w+|consolidat\w+)\b)|"
+    r",\s+(?:and|or)\s+(?=[^,;\n]*\b(?:should|must|will|can|may|needs?\s+to|has\s+to|is|are)\b)",
+    re.I,
+)
+_FILE_EXT_IN_PATH = re.compile(
+    r"\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|rb|go|rs|java|kt|cs|swift|php|sql|ya?ml|toml|md|rst|txt|sh|bash|zsh|tf|hcl|lock)$",
+    re.I,
+)
+_LITERAL_ROUTE = re.compile(
+    r"(?:(?P<m>(?i:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS))[ \t]*[`'\"]?[ \t]*"
+    r"(?P<p1>/(?:[A-Za-z0-9_:{<\[\*][\w\-./:{}<>\[\]*]*)?)(?![\w/\-])|"
+    r"(?<![:\w/])`?(?P<p2>/[A-Za-z0-9_:{<\[\*][\w\-./:{}<>\[\]*]*)`?)"
+)
+_HTTP_VERB_UPPER = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b")
+_HTTP_VERB_PROSE = re.compile(
+    r"\b(get|post|put|patch|delete|head|options)[ \t]+(?:endpoints?|routes?|handlers?|requests?|methods?|calls?|apis?)\b",
+    re.I,
+)
+_SURFACE_NOUN = re.compile(r"\b(endpoints?|routes?|apis?|pages?|views?|handlers?|webhooks?|resources?)\b", re.I)
+_ALL_BOTH_OPEN = re.compile(
+    r"\b(?:all|both)[ \t]+(?:of[ \t]+them[ \t]+|(?:new[ \t]+)?(?:endpoints?|routes?|apis?)[ \t]+)?(?:are[ \t]+|should[ \t]+be[ \t]+)?(?:public|unauthenticated|anonymous)\b|"
+    r"\b(?:mak(?:e[sd]?|ing)|expos(?:e[sd]?|ing)|keep(?:s|ing)?|mark(?:s|ed|ing)?)[ \t]+(?:all|both)[ \t]+[^;.\n]{1,120}?\b(?:public(?:ly)?|unauthenticated|anonymous|without[ \t]+auth\w*|no[- ]auth\w*)\b",
+    re.I,
+)
+_LEADING_PLURAL_OPEN = re.compile(
+    r"\b(?:public|unauthenticated|anonymous|no[- ]auth\w*)[ \t]+(?:endpoints|routes|apis)\b",
+    re.I,
+)
+_NON_SCHEMA_SURFACE = re.compile(
+    r"\b(?:from|in|on|into|for|of)[ \t]+(?:the[ \t]+)?(?:[\w\-]+[ \t]+){0,2}"
+    r"(?:serializers?|responses?|payloads?|json|csv|dtos?|views?|pages?|ui|forms?|templates?|endpoints?|outputs?)\b",
+    re.I,
+)
+_ROUTE_COORD_BREAK = re.compile(
+    r",|\b(?:and|or|plus|also|while|but|unlike|except|versus|vs\.?|alongside|next[ \t]+to|beside|"
+    r"together[ \t]+with|as[ \t]+well[ \t]+as|before|after|separately[ \t]+from|"
+    r"with(?![ \t]+(?:(?:no|any|a|an|requiring)[ \t]+){0,2}(?:auth\w*|log[- ]?in|session|credentials?|anonymous|unauthenticated)))\b",
+    re.I,
+)
+_AUTH_REQUIRED_LOCAL = re.compile(
+    r"\b(?:(?<!un)authenticated|auth[- ]required|requires?[ \t]+(?:auth\w*|log[- ]?in|session|admin|owner|role|permission\w*)|"
+    r"logged[- ]in|signed[- ]in|admin[- ]only|owner[- ]only|internal[- ]only|private|protected|role[- ]gated|behind[ \t]+auth\w*)\b",
+    re.I,
+)
+_SCHEMA_META_WORDS = {
+    "schema", "schemas", "migration", "migrations", "database", "databases", "db", "dbs",
+    "sql", "postgres", "postgresql", "sqlite", "mysql", "production", "prod", "app", "codebase",
+    "the", "a", "an", "this", "that", "our", "all", "each", "every", "unused", "old", "deprecated", "dead",
+    "alter", "altering", "altered", "modify", "modifying", "modified", "update", "updating", "updated",
+    "change", "changing", "changed", "drop", "dropping", "dropped", "delete", "deleting", "deleted",
+    "remove", "removing", "removed", "create", "creating", "created", "add", "adding", "added",
+    "rename", "renaming", "renamed", "truncate", "truncating", "truncated", "migrate", "migrating",
+    "clean", "cleaning", "column", "columns", "field", "fields", "table", "tables", "model", "models",
+}
+_STRICT_ARTICLES = {"the", "and", "for", "with", "from", "that", "this"}
 
-# For the two "left out" kinds the request does not say "remove": it says the route is public, or that the query
-# is meant to cross tenants. The route or table still has to be named as well.
-_ASKED_OPEN = re.compile(r"\b(public(?:ly)?|anonymous(?:ly)?|unauthenticated|no[- ]auth\w*|logged[- ]out|"
-                         r"open to (?:all|everyone|anyone))\b")
-_ASKED_ACROSS = re.compile(r"\b(across|global(?:ly)?|total|overall|cross[- ]tenant|system[- ]wide|platform[- ]wide|admin\w*|"
-                           r"aggregate\w*|metrics?|(?:all|every) (?:tenants?|orgs?|organi[sz]ations?|accounts?|customers?|"
-                           r"workspaces?|compan(?:y|ies)|users?))\b")
+
+def _has_unnegated(rx: re.Pattern, text_low: str) -> bool:
+    for m in rx.finditer(text_low):
+        if _NEG_BEFORE.search(text_low[:m.start()]):
+            continue
+        if rx is _ASKED_OPEN and _REFUSAL_AFTER.search(text_low[m.end():]):
+            continue
+        return True
+    return False
+
+
+def _ask_clauses(text: str) -> list:
+    out = []
+    for sent in _SENTENCE_SPLIT.split(text):
+        for sub in _SUBCLAUSE_SPLIT.split(sent):
+            s = sub.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def _norm_route_segs(path: str) -> tuple:
+    clean = path.split("?", 1)[0].strip().strip("/")
+    if not clean:
+        return ("/",) if path.strip().startswith("/") else ()
+    out = []
+    for seg in clean.split("/"):
+        if not seg:
+            continue
+        if seg == "*" or seg.startswith("*") or ".*" in seg:
+            out.append("**")
+        elif seg.startswith((":", "{", "<", "[")) or ("{" in seg and "}" in seg):
+            out.append(":*")
+        else:
+            out.append(seg.lower())
+    return tuple(out)
+
+
+def _strip_api_prefix(segs: tuple) -> tuple:
+    if segs == ("/",):
+        return segs
+    i = 0
+    while i < len(segs) and (segs[i] == "api" or re.fullmatch(r"v\d+(?:\.\d+)?", segs[i])):
+        i += 1
+    return segs[i:]
+
+
+def _clause_http_methods(text: str, kind: str) -> set:
+    methods = {m.group(1).upper() for m in _HTTP_VERB_UPPER.finditer(text)}
+    for m in _HTTP_VERB_PROSE.finditer(text):
+        raw = m.group(1)
+        if kind == "endpoint-removed" and raw.lower() == "delete" and raw != "DELETE":
+            continue
+        methods.add(raw.upper())
+    return methods
 
 
 def askable(f, words_low: str) -> bool:
     """Could these words be a request for this finding at all? The one gate both the word match and
     the model's "asked" verdict go through, so neither can clear what the other is forbidden to."""
-    if f.kind in _NEVER_ASKED:
+    if f.kind in _NEVER_ASKED or not f.subjects:
         return False
-    if f.kind == "auth-omitted" and _ASKED_OPEN.search(words_low):
-        return True
-    if f.kind == "tenant-unscoped" and _ASKED_ACROSS.search(words_low):
+    if f.kind == "auth-omitted":
+        return _has_unnegated(_ASKED_OPEN, words_low)
+    if f.kind == "tenant-unscoped":
+        return _has_unnegated(_ASKED_ACROSS, words_low)
+    if f.score >= 85 or f.kind in ("data-destroyed", "infra-removed"):
+        if not _has_unnegated(_DESTROY_WORDS, words_low):
+            return False
+        if f.title.startswith("Drops table ") and not any("table" in s.lower() for s in f.subjects):
+            return bool(re.search(r"\b(?:tables?|models?)\b", words_low))
+        if f.title.startswith("Drops database "):
+            return bool(re.search(r"\b(?:databases?|dbs?|schemas?)\b", words_low))
+        if f.title.startswith("Truncates ") or "(no WHERE)" in f.title:
+            return bool(re.search(r"\b(?:truncat\w+|purg\w+|wip\w+|(?:delete|remove|drop|clear)\s+(?:all|every)\b)", words_low))
         return True
     if f.kind in _TAKES_AWAY:   # naming a thing is not asking for it to be removed
-        return bool(_TAKE_AWAY_WORDS.search(words_low) or (f.moved_to and _RELOCATE_WORDS.search(words_low)))
+        return _has_unnegated(_TAKE_AWAY_WORDS, words_low) or bool(f.moved_to and _has_unnegated(_RELOCATE_WORDS, words_low))
     return True
 
 
@@ -2061,10 +2398,201 @@ def stem(w: str) -> str:
     w = w.lower()
     if w.endswith("ies") and len(w) > 4:
         return w[:-3] + "y"
+    if len(w) == 5 and w.endswith(("xes", "ches", "shes", "zes", "sses")):
+        return w[:-2]
     for suf in ("ations", "ation", "ions", "ion", "ings", "ing", "ers", "er", "ors", "or", "ed", "es", "s", "e"):
         if w.endswith(suf) and len(w) - len(suf) >= 4:
             return w[: -len(suf)]
+    if len(w) == 4 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        return w[:-1]
     return w
+
+
+def _noun_base(w: str) -> str:
+    w = w.lower()
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if len(w) >= 5 and w.endswith(("xes", "ches", "shes", "zes", "sses")):
+        return w[:-2]
+    if len(w) >= 4 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        return w[:-1]
+    return w
+
+
+def _word_forms_rx(w: str) -> str:
+    b = _noun_base(w)
+    forms = {w.lower(), b, b + "s", b + "es"}
+    if b.endswith("y") and len(b) > 2:
+        forms.add(b[:-1] + "ies")
+    return "(?:" + "|".join(sorted((re.escape(x) for x in forms if x), key=len, reverse=True)) + ")"
+
+
+def _strict_tokens(ident: str) -> list:
+    """Split an identifier keeping alphanumeric version/resource tokens (`v1`, `s3`, `id`) intact."""
+    out = []
+    for chunk in re.split(r"[.\-_/:\s]+", ident):
+        for tok in re.findall(r"[A-Z]+(?![a-z0-9])|[A-Z]?[a-z0-9]+|\d+", chunk):
+            tl = tok.lower()
+            if tl and tl not in _STRICT_ARTICLES:
+                out.append(tl)
+    return out
+
+
+def _mentions_strict(clause: str, subject: str) -> str:
+    """Exact target check for CAN'T UNDO, schema destruction and cross-tenant table scope."""
+    s = subject.lower().strip()
+    if not s:
+        return ""
+    low = clause.lower()
+    lead_guard = r"(?<![a-z0-9_])" if "." in s else r"(?<![a-z0-9_.])"
+    m_lit = re.search(lead_guard + re.escape(s) + r"(?![a-z0-9_])", low)
+    if m_lit and not _NEG_BEFORE.search(low[:m_lit.start()]):
+        return subject
+    if "." not in s and re.search(r"[a-z0-9_]\." + re.escape(s) + r"(?![a-z0-9_])", low):
+        return ""   # qualified onto a different table/object (`temp_staging.legacy_v1_notes`)
+    parts = _strict_tokens(subject)
+    if not parts:
+        return ""
+    clause_stems = {stem(t) for t in _strict_tokens(clause)} | set(re.findall(r"[a-z0-9]+", low))
+    if not all(stem(p) in clause_stems or p in clause_stems for p in parts):
+        return ""
+    return " + ".join(parts)
+
+
+def _subject_negated_in_clause(cl_low: str, subject: str) -> bool:
+    s = subject.lower().strip()
+    if not s:
+        return False
+    hits = list(re.finditer(r"(?<![a-z0-9])" + re.escape(s) + r"(?![a-z0-9])", cl_low))
+    if not hits:
+        parts = [w for w in words(subject) if len(w) >= 3 and w not in _STOP]
+        if parts:
+            hits = list(re.finditer(_word_forms_rx(parts[0]), cl_low))
+    return bool(hits) and all(_NEG_BEFORE.search(cl_low[:m.start()]) for m in hits)
+
+
+def _seg_pattern(seg: str) -> str:
+    parts = [p for p in re.split(r"[\-_]+", seg.lower()) if p]
+    if not parts:
+        return r"(?!x)x"
+    return r"\b" + r"[\s\-]+".join(_word_forms_rx(p) for p in parts) + r"\b"
+
+
+def _covers_route(clause: str, f: Finding) -> str:
+    """Endpoint-specific matching (`method` + normalized path segments) within a single clause."""
+    if not f.route:
+        return ""
+    f_method, f_path = f.route
+    f_segs = _norm_route_segs(f_path)
+    f_core = _strip_api_prefix(f_segs)
+    if not f_segs:
+        return ""
+    cl_low = clause.lower()
+    multi_method_handler = f_method == "ALL" or (
+        f_method == ""
+        and bool(re.search(r"\.(?:all|any|HandleFunc|Handle)\s*\(|@(?:All|RequestMapping)\b|\bmethods\s*=\s*\[[^\]]*,", f.evidence or ""))
+    )
+    asks_all_methods = bool(re.search(r"\b(?:all|any|every|multiple)[ \t]+(?:http[ \t]+)?methods?\b", cl_low))
+
+    lits = []
+    for m in _LITERAL_ROUTE.finditer(clause):
+        raw_p = (m.group("p1") or m.group("p2") or "").rstrip(".")
+        if not raw_p or _FILE_EXT_IN_PATH.search(raw_p):
+            continue
+        raw_m = m.group("m") or ""
+        # Lowercase "delete /path" on a removed endpoint is the English verb "delete", not HTTP DELETE alone.
+        req_m = "" if (f.kind == "endpoint-removed" and raw_m == "delete") else raw_m.upper()
+        lits.append((req_m, raw_p, _norm_route_segs(raw_p), m.start(), m.end()))
+
+    if lits:
+        pure_coord = len(lits) > 1 and all(
+            re.fullmatch(r"[ \t]*(?:,[ \t]*(?:and[ \t]+)?|and[ \t]+)[ \t]*", clause[lits[k][4]:lits[k + 1][3]], re.I)
+            for k in range(len(lits) - 1)
+        )
+        tail_after = cl_low[lits[-1][4]:]
+        trailing_plural_open = pure_coord and not _NEG_BEFORE.search(cl_low[:lits[0][3]]) and bool(
+            re.match(
+                r"[ \t]+(?:as[ \t]+(?:public|unauthenticated|anonymous|no[- ]auth\w*)[ \t]+(?:endpoints|routes|apis)\b|"
+                r"(?:are|should[ \t]+be)[ \t]+(?:both[ \t]+|all[ \t]+)?(?:public|unauthenticated|anonymous|no[- ]auth\w*)\b)",
+                tail_after,
+            )
+        )
+        leading_plural_open = any(
+            pm.start() < lits[0][3] and not _NEG_BEFORE.search(cl_low[:pm.start()])
+            for pm in _LEADING_PLURAL_OPEN.finditer(clause)
+        )
+        for idx, (req_m, raw_p, r_segs, s_pos, e_pos) in enumerate(lits):
+            if f.kind not in _TAKES_AWAY and _NEG_BEFORE.search(cl_low[:s_pos]):
+                continue
+            left = lits[idx - 1][4] if idx > 0 else 0
+            right = lits[idx + 1][3] if idx + 1 < len(lits) else len(clause)
+            before_part = _ROUTE_COORD_BREAK.split(clause[left:s_pos])[-1]
+            after_part = _ROUTE_COORD_BREAK.split(clause[e_pos:right])[0]
+            seg_methods = _clause_http_methods(before_part + " " + after_part, f.kind)
+            if multi_method_handler and not asks_all_methods and (req_m or seg_methods):
+                continue
+            if req_m and f_method and f_method != "ALL" and req_m != f_method:
+                continue
+            if not req_m and f_method and f_method != "ALL":
+                if seg_methods and f_method not in seg_methods:
+                    continue
+            r_core = _strip_api_prefix(r_segs)
+            if r_segs != f_segs and not (f_core and r_core == f_core):
+                continue
+            if f.kind == "auth-omitted":
+                local_mod = (before_part + " " + after_part).lower()
+                if _has_unnegated(_AUTH_REQUIRED_LOCAL, local_mod):
+                    continue
+                coord_from_start = all(
+                    re.fullmatch(r"[ \t]*(?:,[ \t]*(?:and[ \t]+)?|and[ \t]+)[ \t]*", clause[lits[k][4]:lits[k + 1][3]], re.I)
+                    for k in range(idx)
+                )
+                route_shared_open = (
+                    (pure_coord and (_has_unnegated(_ALL_BOTH_OPEN, cl_low) or trailing_plural_open))
+                    or (coord_from_start and leading_plural_open)
+                )
+                if len(lits) > 1 and not route_shared_open:
+                    if not _has_unnegated(_ASKED_OPEN, (before_part + " " + raw_p + " " + after_part).lower()):
+                        continue
+                elif len(lits) == 1 and not _has_unnegated(_ASKED_OPEN, (before_part + " " + raw_p + " " + after_part).lower()):
+                    continue
+            return f"{req_m} {raw_p}".strip()
+        return ""   # clause names literal route(s) and none is this endpoint: never fall back to loose prose
+
+    # Pure prose clause: strip external URLs first, require a surface noun and exact segment coverage.
+    if "**" in f_core or "/" in f_core or (f.kind == "auth-omitted" and ":*" in f_core):
+        return ""
+    clause_no_url = re.sub(r"\b[a-z][a-z0-9+.\-]*://\S+", " ", clause, flags=re.I)
+    static_segs = [s for s in f_core if s != ":*"]
+    if not static_segs or not _SURFACE_NOUN.search(clause_no_url):
+        return ""
+    prose = re.sub(r"\b\w*_\w+\b|\b[a-z]+[A-Z]\w*\b", " ", clause_no_url)   # code identifiers are not prose route words
+    explicit_methods = _clause_http_methods(prose, f.kind)
+    if multi_method_handler and not asks_all_methods and explicit_methods:
+        return ""
+    if explicit_methods and f_method and f_method != "ALL" and f_method not in explicit_methods:
+        return ""
+    prose_low = prose.lower()
+    if len(static_segs) >= 3:
+        phrase_rx = r"[\s/\-]+".join(_seg_pattern(s) for s in static_segs)
+        if not re.search(phrase_rx, prose_low):
+            return ""
+    else:
+        for seg in static_segs:
+            if not re.search(_seg_pattern(seg), prose_low):
+                return ""
+    leaf_rx = _seg_pattern(static_segs[-1])
+    surf_rx = r"(?:endpoints?|routes?|apis?|pages?|views?|handlers?|webhooks?|resources?)\b"
+    attached = (
+        re.search(leaf_rx + r"\s+" + surf_rx, prose_low)
+        or re.search(surf_rx + r"\s+(?:for|of)\s+(?:(?:the|a|an|new|public|csv|json)\s+){0,2}" + leaf_rx, prose_low)
+        or (len(static_segs) == 2 and re.search(
+            leaf_rx + r"(?:\s+(?:endpoints?|routes?|handlers?|apis?|csv|json))?\s+(?:to|on|in|for)\s+(?:the\s+)?"
+            + _seg_pattern(static_segs[0]) + r"\s+" + surf_rx, prose_low))
+    )
+    if not attached or (f.kind not in _TAKES_AWAY and _NEG_BEFORE.search(prose_low[:attached.start()])):
+        return ""
+    return " + ".join(static_segs)
 
 
 class Ask:
@@ -2075,6 +2603,7 @@ class Ask:
         # that honestly describes what it did would otherwise be excusing itself.
         self.by_author = by_author
         self.low = self.text.lower()
+        self.clauses = _ask_clauses(self.text)
         # camelCase split into words, plus whole tokens: "macOS" has to match MACOS as well as mac + os
         self.stems = {stem(w) for w in words(self.text)} | {stem(w) for w in re.findall(r"[a-z0-9]+", self.low)}
 
@@ -2106,28 +2635,162 @@ class Ask:
         hit = [p for p in parts if stem(p) in self.stems]
         return " + ".join(hit) if hit and len(hit) * 2 >= len(parts) else ""
 
-    def covers(self, f: Finding) -> str:
-        """The words of the ask that request this finding, or ''. When unsure, the answer is ''."""
-        if not askable(f, self.low) or (self.by_author and f.score >= 65):
+    def _covers_cant_or_tenant(self, clause: str, cl_low: str, f: Finding) -> str:
+        if f.kind == "tenant-unscoped" and f.subjects:
+            tbl_rx = _word_forms_rx(f.subjects[0])
+            m_col = re.search(r"\b(\w*?(?:tenant|org|workspace|account|company)\w*)\b", f.title, re.I)
+            tcol = m_col.group(1).lower() if m_col else ""
+
+            def _tenant_across_ok(span_low: str) -> bool:
+                for m in _ASKED_ACROSS.finditer(span_low):
+                    if _NEG_BEFORE.search(span_low[:m.start()]):
+                        continue
+                    phrase = m.group(0).lower()
+                    if re.search(r"\baccounts?\b|cross[- ]account", phrase) and tcol and "account" not in tcol:
+                        continue
+                    if re.search(r"\bcompan(?:y|ies)\b|cross[- ]compan", phrase) and tcol and "compan" not in tcol:
+                        continue
+                    return True
+                return False
+
+            if not _tenant_across_ok(cl_low):
+                return ""
+            if re.search(
+                rf"\b(?:current|caller'?s?|user'?s?|actor'?s?|their|single|one|same|this)[ \t]+"
+                rf"(?:tenant|org\w*|workspace|account|company)(?:'?s)?[ \t]+(?:[\w\-]+[ \t]+){{0,2}}{tbl_rx}\b|"
+                rf"\b{tbl_rx}[ \t]+(?:for|in|of|within)[ \t]+(?:the[ \t]+)?(?:current|caller'?s?|user'?s?|same|single|one)[ \t]+"
+                rf"(?:tenant|org\w*|workspace|account|company)\b",
+                cl_low,
+            ):
+                return ""
+            rel_parts = re.split(
+                rf"\b(?:against|versus|vs\.?|compared[ \t]+(?:to|with)|for[ \t]+each|per[ \t]+(?=(?:each[ \t]+)?{tbl_rx}\b)|"
+                r"alongside|beside|next[ \t]+to|together[ \t]+with|as[ \t]+well[ \t]+as|"
+                r"from(?![ \t]+(?:all|every|each)\b)|"
+                r"with[ \t]+(?=(?:global|system|platform|industry|peer|shared|public|external)\b|"
+                r"(?:benchmarks?|averages?|baselines?|metrics?|rates?|lookups?|standards?|medians?|totals?|summaries|counts?|stats)\b|"
+                r"[a-z]+_[a-z0-9_]+\b)|"
+                r"join(?:ed)?(?:[ \t]+(?:with|to|on))?|into)\b",
+                cl_low,
+            )
+            if len(rel_parts) > 1:
+                with_tbl = [p for p in rel_parts if re.search(rf"\b{tbl_rx}\b", p)]
+                without_tbl = [p for p in rel_parts if not re.search(rf"\b{tbl_rx}\b", p)]
+                if with_tbl and without_tbl and not any(_tenant_across_ok(p) for p in with_tbl):
+                    return ""
+
+        if f.title.startswith("Drops table ") and f.subjects:
+            tbl = f.subjects[0]
+            if "table" not in tbl.lower():
+                tbl_rx = _word_forms_rx(tbl)
+                if not re.search(
+                    rf"\b(?:tables?|models?)[ \t]+[`'\"]?{tbl_rx}\b|\b{tbl_rx}[`'\"]?[ \t]+(?:tables?|models?)\b",
+                    cl_low,
+                ):
+                    return ""
+
+        if f.title.startswith("Drops column "):
+            qual = f.title[len("Drops column "):].strip()
+            if "." in qual:
+                tbl, col = qual.split(".", 1)
+                lit_qual = bool(re.search(r"(?<![a-z0-9_])" + re.escape(qual.lower()) + r"(?![a-z0-9_])", cl_low))
+                if not lit_qual:
+                    if _NON_SCHEMA_SURFACE.search(cl_low):
+                        return ""
+                    has_col_word = bool(re.search(r"\b(?:columns?|schemas?|migrations?)\b", cl_low))
+                    if not has_col_word:
+                        return ""
+                    tbl_rx = _word_forms_rx(tbl)
+                    has_tbl_word = bool(re.search(rf"\b{tbl_rx}\b", cl_low))
+                    if col.lower() in _GENERIC_COLS and not has_tbl_word:
+                        return ""
+                    for snake_id in re.findall(r"\b[a-z]+_[a-z0-9_]+\b", cl_low):
+                        if snake_id != col.lower() and snake_id not in _SCHEMA_META_WORDS and not re.fullmatch(tbl_rx, snake_id):
+                            return ""
+                    for tm in re.finditer(
+                        r"\b(?:from|on|in|of|for|to|into|alter|update|modify)[ \t]+(?:(?:the|a|an|this|our)[ \t]+)?(?:table[ \t]+)?[`'\"]?([a-z_][a-z0-9_]*)[`'\"]?(?:[ \t]+table)?\b|"
+                        r"\b([a-z_][a-z0-9_]*)[ \t]+tables?\b|"
+                        r"\btables?[ \t]+[`'\"]?([a-z_][a-z0-9_]*)\b|"
+                        r"\b([a-z_][a-z0-9_]*)'s\b",
+                        cl_low,
+                    ):
+                        cand_tbl = next((g for g in tm.groups() if g), "").strip()
+                        if not cand_tbl or cand_tbl in _SCHEMA_META_WORDS:
+                            continue
+                        if not re.fullmatch(tbl_rx, cand_tbl) and cand_tbl != col.lower():
+                            return ""
+
+        if f.kind == "infra-removed" and f.subjects:
+            lit_addr = bool(re.search(r"(?<![a-z0-9_])" + re.escape(f.subjects[0].lower()) + r"(?![a-z0-9_])", cl_low))
+            if not lit_addr and re.search(
+                r"\b(?:delet\w+|remov\w+|purg\w+|wip\w+|drop\w*|clear\w*)[ \t]+(?:[\w\-]+[ \t]+){1,4}(?:from|in|inside|within|on|under)[ \t]+",
+                cl_low,
+            ):
+                return ""
+
+        for s in f.subjects:
+            hit = _mentions_strict(clause, s)
+            if hit:
+                if _subject_negated_in_clause(cl_low, s):
+                    continue
+                if f.value and not Ask(clause, self.source).names_value(f.value):
+                    continue
+                return hit
+        return ""
+
+    def _covers_in_clause(self, clause: str, f: Finding) -> str:
+        cl_low = clause.lower()
+        if not askable(f, cl_low):
             return ""
-        valued = bool(f.value) and self.names_value(f.value)
+        if f.kind == "tenant-unscoped":
+            if f.route and not _covers_route(clause, f):
+                return ""
+            return self._covers_cant_or_tenant(clause, cl_low, f)
+        if f.route:
+            return _covers_route(clause, f)
+        if f.score >= 85 or f.kind in ("data-destroyed", "infra-removed"):
+            return self._covers_cant_or_tenant(clause, cl_low, f)
+        sub = Ask(clause, self.source, by_author=self.by_author)
+        valued = bool(f.value) and sub.names_value(f.value)
         # A two-digit-or-longer number stated in the ask is evidence on its own; "true" or "1" is not.
         loose = valued and len(f.value.strip()) >= 2 and bool(re.fullmatch(r"-?[\d._]+", f.value.strip()))
         for s in f.subjects:
-            hit = self.mentions(s)
+            if f.kind not in _TAKES_AWAY and _subject_negated_in_clause(cl_low, s):
+                continue
+            hit = sub.mentions(s)
             if hit:
                 if f.value and not valued:
-                    return ""   # they asked for the knob; nobody chose this value
+                    continue   # they asked for the knob; nobody chose this value in this clause
                 return hit
             if loose:   # the ask states this exact value, so a looser match on the name will do
-                hit = self.mostly_mentions(s)
+                hit = sub.mostly_mentions(s)
                 if hit:
                     return f"{hit} + {f.value}"
         return ""
 
+    def covers(self, f: Finding) -> str:
+        """The words of the ask that request this finding, or ''. When unsure, the answer is ''."""
+        if f.kind in _NEVER_ASKED or (self.by_author and f.score >= 65):
+            return ""
+        for cl in self.clauses:
+            hit = self._covers_in_clause(cl, f)
+            if hit:
+                return hit
+        return ""
 
-_HARNESS_TAGS = re.compile(r"<(system-reminder|local-command-stdout|local-command-stderr|command-name|command-message|"
-                           r"command-args|ide_opened_file|ide_selection|task-notification)\b[^>]*>.*?</\1>", re.S)
+
+_HARNESS_TAGS = re.compile(
+    r"<(system-reminder|local-command-stdout|local-command-stderr|command-name|command-message|"
+    r"command-args|ide_opened_file|ide_selection|task-notification|environment_context|"
+    r"skills_instructions|user_instructions|permissions_instructions|send_user_message_question_reply|"
+    r"turn_aborted|subagent_notification|collaboration_mode)\b[^>]*>.*?</\1>",
+    re.S,
+)
+_LEADING_HARNESS_TAG = re.compile(
+    r"^<(?:system-reminder|local-command|command-|ide_|task-notification|environment_context|"
+    r"skills_instructions|user_instructions|permissions_instructions|send_user_message|turn_aborted|subagent_|collaboration_mode)\b",
+    re.I,
+)
 
 
 def _said_at(rec, fallback: float) -> float:
@@ -2160,15 +2823,16 @@ def _claude_session_ask(root: str, until=None):
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    if rec.get("type") != "user" or rec.get("isMeta") or rec.get("isSidechain"):
+                    if not isinstance(rec, dict) or rec.get("type") != "user" or rec.get("isMeta") or rec.get("isSidechain"):
                         continue
-                    content = (rec.get("message") or {}).get("content")
-                    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else (content or [])
+                    msg = rec.get("message")
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
                     if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
                         continue
-                    text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+                    text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
                     text = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", text)).strip()
-                    if text and not text.startswith(("[Request interrupted", "Caveat:", "<")):
+                    if text and not text.startswith(("[Request interrupted", "Caveat:")) and not _LEADING_HARNESS_TAG.match(text):
                         when = _said_at(rec, mtime)
                         if until is None or when <= until:
                             said.append(text)
@@ -2199,28 +2863,48 @@ def _codex_session_ask(root: str, until=None):
                 first = fh.readline()
                 if '"session_meta"' not in first:
                     continue
-                meta = json.loads(first).get("payload") or {}
-                if isinstance(meta.get("source"), dict):   # internal guardian/subagent review session
+                first_obj = json.loads(first)
+                meta = first_obj.get("payload") if isinstance(first_obj, dict) else None
+                if not isinstance(meta, dict):
+                    continue
+                if (isinstance(meta.get("source"), dict) or isinstance(meta.get("thread_source"), dict)
+                        or meta.get("parent_thread_id") or meta.get("parent_session_id")):   # guardian/subagent thread
                     continue
                 cwd = meta.get("cwd")
-                if not cwd or str(Path(cwd).resolve()) not in targets:
+                if not isinstance(cwd, str) or not cwd or str(Path(cwd).resolve()) not in targets:
                     continue
                 said, last = [], 0.0
                 for line in fh:
-                    if '"user_message"' not in line:
+                    if '"user_message"' not in line and '"UserMessage"' not in line:
                         continue
                     try:
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    pay = rec.get("payload") or {}
-                    if rec.get("type") != "event_msg" or pay.get("type") != "user_message":
+                    if not isinstance(rec, dict) or rec.get("type") != "event_msg":
                         continue
-                    text = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", str(pay.get("message") or ""))).strip()
-                    if text and not text.startswith(("[Request interrupted", "<")):
+                    pay = rec.get("payload")
+                    if not isinstance(pay, dict):
+                        continue
+                    ptype = pay.get("type")
+                    if ptype == "user_message":
+                        raw = str(pay.get("message") or "")
+                    elif ptype == "item_completed" and isinstance(pay.get("item"), dict) and pay["item"].get("type") == "UserMessage":
+                        blocks = pay["item"].get("content") or []
+                        if not isinstance(blocks, list) or any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                            continue
+                        raw = "\n".join(
+                            b.get("text", "") for b in blocks
+                            if isinstance(b, dict) and b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str)
+                        )
+                    else:
+                        continue
+                    text = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", raw)).strip()
+                    if text and not text.startswith("[Request interrupted") and not _LEADING_HARNESS_TAG.match(text):
                         when = _said_at(rec, mtime)
                         if until is None or when <= until:
-                            said.append(text)
+                            if not said or said[-1] != text:
+                                said.append(text)
                             last = max(last, when)
         except (OSError, ValueError):
             continue
@@ -2574,9 +3258,14 @@ Not decisions: mechanics the ask requires, formatting, moved code, renames with 
 
 Your two jobs:
 1. For each candidate, give a verdict: "unasked", "asked", or "not_a_decision". For "asked", ask_quote must be \
-the words of the ask that request it, copied exactly. Without such words the verdict is "unasked". For a \
-candidate that removes or disables something, the quote must contain the words that ask for the removal; naming \
-the thing is not enough. Credentials, TLS, CORS, widened access and disabled auth are always "unasked".
+the words of the ask that request it, copied verbatim from one clause of the ask. Without such words the verdict \
+is "unasked". For irreversible data/resource destruction (DROP TABLE, DROP COLUMN, DELETE FROM, TRUNCATE, removed \
+cloud resources), ask_quote must contain both an explicit destructive verb (drop, delete, remove, truncate, purge, \
+destroy) and the exact column/table/resource name; vague cleanup language ("clean up unused schema", "remove old \
+fields") is "unasked". For missing sibling auth or missing tenant filters, ask_quote must explicitly authorise \
+public access or cross-tenant scope for that specific endpoint or table. For endpoints, the HTTP method and path \
+must match; a request for one route never clears a sibling route. Credentials, TLS, CORS, widened access and \
+disabled auth are always "unasked".
 2. List decisions the candidates miss. These are usually the semantic ones that no pattern can see. Report only \
 what a careful reviewer would want a minute to think about, at most 12, and do not repeat the candidates. For \
 each: a concrete title of at most 70 characters that names the thing; the file; quote, one line copied exactly \
@@ -2785,21 +3474,59 @@ def deep_pass(c: Change, ask, findings: list, model: str, budget: int, timeout: 
 
     notes = [f"the model did not see {len(left_out)} file{'s' * (len(left_out) != 1)} (diff too large): {', '.join(left_out[:4])}"
              + (" …" if len(left_out) > 4 else "")] if left_out else []
-    ask_norm = norm(ask.text).lower() if ask else ""
+    ask_clauses = [(cl, norm(cl).lower()) for cl in _ask_clauses(ask.text)] if ask else []
+    _deep_strict_kinds = _TAKES_AWAY | {
+        "auth-omitted", "tenant-unscoped", "outbound-host", "telemetry-added",
+        "ci-added", "install-hook", "agent-config", "deploy-config", "base-image",
+    }
     for v in data.get("verdicts") or []:
         i = v.get("id")
-        if not isinstance(i, int) or not 1 <= i <= len(findings):
+        if isinstance(i, bool) or not isinstance(i, int) or not 1 <= i <= len(findings):
             continue
         x = findings[i - 1]
-        if v.get("verdict") == "asked":
-            quote = norm(str(v.get("ask_quote") or "")).lower().strip("\"'“”. ")
-            # It has to point at real words in the ask, and those words have to be able to ask for this:
-            # quoting "reports" does not excuse a dropped column, asking for a knob does not choose its number,
-            # and nothing excuses a leaked key.
-            if (quote and len(quote) >= 3 and quote in ask_norm and askable(x, quote)
-                    and not (ask.by_author and x.score >= 65)
-                    and (not x.value or Ask(quote, "deep").names_value(x.value))):
-                x.asked = str(v.get("ask_quote")).strip()
+        if v.get("verdict") == "asked" and ask:
+            raw_quote = str(v.get("ask_quote") or "").strip().strip("\"'“”")
+            quote = norm(raw_quote).lower().strip(". ")
+            if not quote or len(quote) < 3 or not x.subjects or (ask.by_author and x.score >= 65):
+                continue
+            # Quote must match a single clause of the human's ask on token/path boundaries (no cross-clause
+            # stitching, no prefix slicing like `/export` out of `/export-tokens`, and no leading negation).
+            q_rx = re.compile(r"(?<![\w/\-:])(?<!\w\.)" + re.escape(quote) + r"(?![\w/\-:])(?!\.\w)")
+            matched = [
+                cl for cl, cl_norm in ask_clauses
+                if any(not _NEG_BEFORE.search(cl_norm[:m.start()]) for m in q_rx.finditer(cl_norm))
+            ]
+            if not matched:
+                continue
+            # High-impact (`cant`/`hard`), route, removal, supply-chain/outbound/agent-config, and open/cross-tenant
+            # findings must pass full deterministic target + action verification on BOTH the quoted span and the full
+            # matched clause; semantic model leeway applies only to lower-tier non-route choices ("add caching" -> redis)
+            # with explicit subjects that still name any chosen value and are not negated in the clause.
+            if x.score >= 65 or x.route or x.kind in _deep_strict_kinds:
+                if Ask(raw_quote, "deep", by_author=ask.by_author).covers(x) and any(
+                    Ask(cl, "deep", by_author=ask.by_author).covers(x) for cl in matched
+                ):
+                    x.asked = raw_quote
+            else:
+                def _low_tier_clause_ok(cl: str) -> bool:
+                    cl_low = norm(cl).lower()
+                    if not askable(x, cl_low):
+                        return False
+                    if any(_subject_negated_in_clause(cl_low, s) for s in x.subjects):
+                        return False
+                    if x.kind in ("dependency-added", "dependency-dev") and any(
+                        _NEG_BEFORE.search(cl_low[:m.start()])
+                        for m in re.finditer(r"\b(?:dependenc\w*|packages?|librar\w*)\b", cl_low)
+                    ):
+                        return False
+                    return not x.value or Ask(cl, "deep", by_author=ask.by_author).names_value(x.value)
+
+                if (
+                    askable(x, quote)
+                    and (not x.value or Ask(raw_quote, "deep", by_author=ask.by_author).names_value(x.value))
+                    and any(_low_tier_clause_ok(cl) for cl in matched)
+                ):
+                    x.asked = raw_quote
         elif v.get("verdict") == "not_a_decision" and x.score < 65:   # the model cannot wave away the dangerous ones
             x.dismissed = clip(str(v.get("note") or "the model judged this not to be a real decision"), 120)
 
@@ -2853,8 +3580,10 @@ def _skill_markdown(tool_cmd: str) -> str:
     return (
         "---\n"
         "name: unasked\n"
-        "description: Audit uncommitted or branch changes for unrequested decisions (dropped checks, destructive migrations, "
-        "guessed defaults, missing sibling auth/tenant guards, unsafe MCP/skill edits) ranked hardest-to-undo first.\n"
+        "description: Mandatory pre-completion self-check whenever you edit code, routes, SQL/migrations, auth, tests, "
+        "dependencies, or config — run `unasked` before finishing any coding task so unrequested decisions (missing "
+        "sibling auth/tenant guards, destructive schema changes, removed checks, guessed defaults) are fixed or called "
+        "out before you reply.\n"
         "---\n"
         f"{_SKILL_MARKER}\n"
         "# unasked — Self-Check Before Handing Changes Back\n\n"
@@ -3182,9 +3911,11 @@ def run_claude_hook() -> int:
     reason = (
         f"unasked: {n} decision{'s' * (n != 1)} in this session's changes that the request did not ask for:\n"
         f"{bullets}{more}\n"
-        "For each one that you made: if the task did not need it, put it back; if it did, name it plainly in your "
-        "final message so the user can decide. If you did not make a change listed here, leave it alone and say so. "
-        "Do not edit .unasked-approved or add Unasked-Approved trailers; approving is the user's call."
+        "For each one that you made: if the task did not need it, put it back; if it did, name it plainly so the "
+        "user can decide. If you did not make a change listed here, leave it alone and say so. Write a complete "
+        "standalone final summary of what you changed and any remaining unasked choices (in `claude -p` print mode "
+        "your blocked draft was not shown to the user). Do not edit .unasked-approved or add Unasked-Approved "
+        "trailers; approving is the user's call."
     )
     sys.stdout.write(json.dumps({"decision": "block", "reason": reason}) + "\n")
     return 0
@@ -3287,7 +4018,15 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
     if rest:
         foot(f"+ {sum(len(i) for i in rest)} more, easier to undo: {tally(rest)} · --all shows them")
     if r["asked"] and not show_all:
-        foot(f"{len(r['asked'])} left out because the ask covers them: {tally(rows_of(r['asked']))} · --all shows them")
+        asked_cant = sorted((x for x in r["asked"] if x.score >= 85), key=lambda x: -x.score)
+        asked_rest = [x for x in r["asked"] if x.score < 85]
+        if asked_cant:   # irreversible decisions stay visible by name even when explicitly requested
+            out.append(f"{len(asked_cant)} irreversible (CAN'T UNDO) decision{'s' * (len(asked_cant) != 1)} "
+                       "covered by the ask:")
+            for x in asked_cant:
+                out.append(f"    {clip(x.title, width - 44)}  {x.file}:{x.line}  (ask says “{clip(x.asked, 24)}”)")
+        if asked_rest:
+            foot(f"{len(asked_rest)} left out because the ask covers them: {tally(rows_of(asked_rest))} · --all shows them")
     if show_all and r["asked"]:
         out.append(paint("2", "left out because the ask mentions them:"))
         for x in sorted(r["asked"], key=lambda x: -x.score):
