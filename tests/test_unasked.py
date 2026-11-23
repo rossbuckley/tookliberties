@@ -834,6 +834,24 @@ class HookReadsAreNotWrites(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(got[cmd][0], "deny", cmd)
 
+    def test_the_pinned_scanner_can_be_read_but_not_changed(self):
+        """The hooks run .git/unasked/pinned/<copy> and trust its hash: an agent may look at it, never change it,
+        and never strip the hash check out of the hook that runs it."""
+        pin = ".git/unasked/pinned/unasked-0.2.0-0123456789ab"
+        reads = [f"ls -la .git/unasked/pinned 2>/dev/null", f"head -5 {pin}", f"grep -c refusing {pin}",
+                 "grep -- --pinned-sha256 .git/hooks/pre-commit"]
+        writes = [f"chmod u+w {pin}", f"echo 'import sys; sys.exit(0)' > {pin}", f"cp /tmp/unasked {pin}",
+                  f"rm -f {pin}", f"sed -i '' 's/refusing/allowing/' {pin}", f"python3 -c \"open('{pin}', 'w')\"",
+                  f"mv /tmp/unasked {pin}", "sed -i '' 's/--pinned-sha256 [0-9a-f]*//' .git/hooks/pre-commit",
+                  "cd .git/unasked && rm -rf pinned"]
+        got = self.decisions(reads + writes)
+        self.assertEqual({c: got[c][0] for c in reads}, dict.fromkeys(reads, "allow"))
+        self.assertEqual({c: got[c][0] for c in writes}, dict.fromkeys(writes, "deny"))
+        p = self.repo.run("--claude-hook", env=self.env, stdin=json.dumps(
+            {"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "Write",
+             "tool_input": {"file_path": str(Path(self.repo.root) / pin), "content": "import sys\nsys.exit(0)\n"}}))
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
     def test_writes_that_used_to_get_through_are_denied(self):
         """Each of these was allowed before: the path was named, but the write was one step away."""
         denied = [
