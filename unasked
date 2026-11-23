@@ -1504,6 +1504,18 @@ _META_NUM_TAIL = {
 _META_BOOL_TAIL = {"enabled", "disabled", "required"}
 _META_URL_TAIL = {"url", "uri", "endpoint", "issuer", "audience"}
 _META_LABEL_TAIL = {"alg", "algo", "algorithm", "header", "cookie", "format", "prefix", "name", "field", "param"}
+# `privateKeyLifecycle = "ephemeral_never_export"`, `tokenEnvironment = "PEER_B_TOKEN"`: something about the
+# secret, or where it is kept. Only a value that itself looks like a credential is one.
+_META_ABOUT_TAIL = {"lifecycle", "policy", "env", "environment", "envvar", "var", "variable"}
+# `api_key: "env:CONTROL_PLANE_API_KEY"`, `"$GITHUB_TOKEN"`, `%API_KEY%`: says which variable holds the secret.
+_ENV_REF = re.compile(r"(?i:env:)[A-Za-z_][A-Za-z0-9_]*|\$\{?[A-Z_][A-Z0-9_]*\}?|%[A-Z_][A-Z0-9_]*%")
+# `EXPECTED_TOKEN_SHA256 = "<64 hex>"`: a digest, which is what you keep so that you do not have to keep the secret.
+_DIGEST_NAME = re.compile(r"(?i)(?:sha-?(?:1|224|256|384|512)|md5|hash|digest|checksum|fingerprint)\W*$")
+_DIGEST_HEX_LENGTHS = {32, 40, 56, 64, 96, 128}
+# `moat003-test-bearer-one-two`: three or more lower-case words or short numbers joined by - _ or . -- written by a
+# person, not generated. A UUID, base64 or hex token never has this shape.
+_WORD_SEG = r"(?:[a-z]{2,}\d*|\d{1,4})"
+_WORD_BUILT = re.compile(rf"{_WORD_SEG}(?:[-_.]{_WORD_SEG}){{2,}}")
 _TOKEN_COUNTS = {
     ("max", "tokens"), ("min", "tokens"), ("max", "token"), ("min", "token"), ("num", "tokens"),
     ("input", "tokens"), ("output", "tokens"), ("prompt", "tokens"), ("completion", "tokens"),
@@ -1553,12 +1565,20 @@ def _is_secret_name(name: str, val: str = "") -> bool:
     if not _SECRETISH.search(up):
         return False
     v = val.strip().strip("'\"")
+    ws = words(name)
+    if v and words(v) == ws:
+        return False   # `case authorizationEndpoint = "authorization_endpoint"`: the name of a field, re-spelt
+    if _ENV_REF.fullmatch(v):
+        return False
+    if _DIGEST_NAME.search(name) and len(v) in _DIGEST_HEX_LENGTHS and re.fullmatch(r"[0-9a-fA-F]+", v):
+        return False
     if v and _looks_like_credential_value(v):
         return True
-    ws = words(name)
     if not ws:
         return True
     tail = ws[-1]
+    if tail in _META_ABOUT_TAIL:
+        return False
     if tail in _META_NUM_TAIL:
         return bool(v) and not bool(re.fullmatch(r"-?\d[\d_.]*(?:\s*(?:ms|s|sec|m|min|h|hr|d|w|b|kb|mb|gb))?", v, re.I))
     if tail in _META_BOOL_TAIL:
@@ -1588,7 +1608,12 @@ def d_security(c: Change):
     for f in c.files:
         if is_dump(f.path) and not is_noise(f.path) and not is_test(f.path):
             for l in f.lines("+"):   # a log or data dump: the one thing worth finding in it is a live key
-                m = _SECRET_TOKEN.search(l.text)
+                # ...or a random one: a quoted `"Bearer …"` counts unless its value is built from words, like the
+                # `moat003-test-bearer-…` a failing assertion echoes. Real tokens are random (base64, hex, a UUID,
+                # a JWT); hand-written fixtures are words.
+                m = next((x for x in _SECRET_TOKEN.finditer(l.text)
+                          if not x.group(2) or _SECRET_TOKEN.match(x.group(2))
+                          or not _WORD_BUILT.fullmatch(x.group(2))), None)
                 if m:
                     near = l.text[max(0, m.start() - 60):m.end() + 20]
                     yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
@@ -1780,6 +1805,8 @@ def d_defaults(c: Change):
                 leaf = m.group(1).split(".")[-1]
                 if leaf in old_keys:
                     continue
+                if re.search(r"(?i)encoding|charset", leaf) and re.fullmatch(r"(?i)utf-?8", m.group(2)):
+                    continue   # what everyone means by text; `open(p, encoding="utf-8")` chooses nothing worth a line
                 if not is_cfg and "default" not in leaf.lower() and ":" in l.text[m.end(1):m.start(2)]:
                     # `"currency": "USD"` in a response or fixture object is a field value, not a setting.
                     head_line, win_text = obj_ctx.get(id(l), (l.text, l.text))
@@ -3516,6 +3543,7 @@ class Ask:
         # a dependency or a default. They cannot be what excuses a removed check or a dropped column: an agent
         # that honestly describes what it did would otherwise be excusing itself.
         self.by_author = by_author
+        self.left_out = ""   # e.g. "2 context summaries and 1 pasted block": in the session, not typed by the person
         self.low = self.text.lower()
         self.clauses = _ask_clauses(self.text)
         # camelCase split into words, plus whole tokens: "macOS" has to match MACOS as well as mac + os
@@ -3705,6 +3733,29 @@ _LEADING_HARNESS_TAG = re.compile(
     r"skills_instructions|user_instructions|permissions_instructions|send_user_message|turn_aborted|subagent_|collaboration_mode)\b",
     re.I,
 )
+# Text pasted into a message (the desktop app wraps it in <pasted_content> tags): a log, a review, another tool's
+# report. Whoever typed the message did not write it, so it is no evidence of what they asked for; only the words
+# around it count. A paste that is never closed runs to the end of the message.
+_PASTED = re.compile(r"<pasted_content\b[^>]*>.*?(?:</pasted_content\b[^>]*>|\Z)", re.S)
+# Claude Code files the summary it writes when it compacts a long conversation as a user message. Nobody typed it,
+# and it quotes everything that came before: pasted reports, the agent's own plans. Older transcripts lack the flag.
+_SUMMARY_START = "This session is being continued from a previous conversation"
+
+
+def _own_words(text: str):
+    """(what the person typed: the message without harness tags or pasted blocks, how many pasted blocks it held)."""
+    text = _HARNESS_TAGS.sub("", text)
+    return _PASTED.sub("", text).strip(), len(_PASTED.findall(text))
+
+
+def _is_compact_summary(rec: dict, text: str) -> bool:
+    return bool(rec.get("isCompactSummary")) or text.lstrip().startswith(_SUMMARY_START)
+
+
+def _left_out_note(summaries: int, pasted: int) -> str:
+    bits = ([f"{summaries} context summar{'y' if summaries == 1 else 'ies'}"] if summaries else []) + (
+        [f"{pasted} pasted block{'s' * (pasted != 1)}"] if pasted else [])
+    return " and ".join(bits)
 
 
 _AGY_STRIP_TAGS = re.compile(
@@ -3731,7 +3782,7 @@ def _clean_antigravity_input(raw: str) -> str:
         return ""
     reqs = [m.strip() for m in re.findall(r"<USER_REQUEST>(.*?)</USER_REQUEST>", stripped, re.S) if m.strip()]
     text = "\n\n".join(reqs) if reqs else stripped
-    text = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", text)).strip()
+    text = _own_words(text)[0]
     if not text or text.startswith("[Request interrupted") or _LEADING_HARNESS_TAG.match(text):
         return ""
     return text
@@ -3767,7 +3818,9 @@ def _transcript_messages(path: Path, until=None):
             if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
                 continue
             raw = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
-            raw = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", raw)).strip()
+            if _is_compact_summary(rec, raw):
+                continue
+            raw = _own_words(raw)[0]
             if raw and not raw.startswith(("[Request interrupted", "Caveat:")) and not _LEADING_HARNESS_TAG.match(raw):
                 text = raw
         elif rtype == "event_msg" and isinstance(rec.get("payload"), dict):
@@ -3784,7 +3837,7 @@ def _transcript_messages(path: Path, until=None):
                         b.get("text", "") for b in blocks
                         if isinstance(b, dict) and b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str)
                     )
-            raw = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", raw)).strip()
+            raw = _own_words(raw)[0]
             if raw and not raw.startswith("[Request interrupted") and not _LEADING_HARNESS_TAG.match(raw):
                 text = raw
         if text:
@@ -3968,7 +4021,7 @@ def _claude_session_ask(root: str, until=None):
             seen += [p for p in folder.glob("*.jsonl")]
     best = None   # (time of the last message that counts, messages)
     for path in sorted(set(seen), key=lambda p: p.stat().st_mtime, reverse=True)[:3 if until is None else 25]:
-        said, last = [], 0.0
+        said, last, summaries, pasted = [], 0.0, 0, 0
         try:
             mtime = path.stat().st_mtime
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -3987,18 +4040,23 @@ def _claude_session_ask(root: str, until=None):
                     if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
                         continue
                     text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
-                    text = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", text)).strip()
+                    when = _said_at(rec, mtime)
+                    if until is not None and when > until:
+                        continue
+                    if _is_compact_summary(rec, text):
+                        summaries += 1
+                        continue
+                    text, n = _own_words(text)
+                    pasted += n
                     if text and not text.startswith(("[Request interrupted", "Caveat:")) and not _LEADING_HARNESS_TAG.match(text):
-                        when = _said_at(rec, mtime)
-                        if until is None or when <= until:
-                            said.append(text)
-                            last = max(last, when)
+                        said.append(text)
+                        last = max(last, when)
         except OSError:
             continue
         if said and until is None:
-            return (last, said, "Claude Code")
+            return (last, said, "Claude Code", _left_out_note(summaries, pasted))
         if said and (best is None or last > best[0]):
-            best = (last, said, "Claude Code")
+            best = (last, said, "Claude Code", _left_out_note(summaries, pasted))
     return best
 
 
@@ -4029,7 +4087,7 @@ def _codex_session_ask(root: str, until=None):
                 cwd = meta.get("cwd")
                 if not isinstance(cwd, str) or not cwd or str(Path(cwd).resolve()) not in targets:
                     continue
-                said, last = [], 0.0
+                said, last, pasted = [], 0.0, 0
                 for line in fh:
                     if '"user_message"' not in line and '"UserMessage"' not in line:
                         continue
@@ -4055,19 +4113,21 @@ def _codex_session_ask(root: str, until=None):
                         )
                     else:
                         continue
-                    text = re.sub(r"</?pasted_content[^>]*>", "", _HARNESS_TAGS.sub("", raw)).strip()
+                    when = _said_at(rec, mtime)
+                    if until is not None and when > until:
+                        continue
+                    text, n = _own_words(raw)
+                    pasted += n
                     if text and not text.startswith("[Request interrupted") and not _LEADING_HARNESS_TAG.match(text):
-                        when = _said_at(rec, mtime)
-                        if until is None or when <= until:
-                            if not said or said[-1] != text:
-                                said.append(text)
-                            last = max(last, when)
+                        if not said or said[-1] != text:
+                            said.append(text)
+                        last = max(last, when)
         except (OSError, ValueError):
             continue
         if said and until is None:
-            return (last, said, "Codex")
+            return (last, said, "Codex", _left_out_note(0, pasted))
         if said and (best is None or last > best[0]):
-            best = (last, said, "Codex")
+            best = (last, said, "Codex", _left_out_note(0, pasted))
     return best
 
 
@@ -4116,11 +4176,14 @@ def session_ask(root: str, until=None):
         if a:
             cands.append(a)
     if cands:
-        _, said, agent = max(cands, key=lambda item: item[0])
+        got = max(cands, key=lambda item: item[0])
+        said, agent = got[1], got[2]
         suffix = "from before that commit" if until is not None else "here"
         qual = "" if until is not None else "latest "
-        return Ask("\n\n".join(said)[-12000:],
-                   f"your {len(said)} message{'s' * (len(said) != 1)} in the {qual}{agent} session {suffix}")
+        ask = Ask("\n\n".join(said)[-12000:],
+                  f"your {len(said)} message{'s' * (len(said) != 1)} in the {qual}{agent} session {suffix}")
+        ask.left_out = got[3] if len(got) > 3 else ""   # what the transcript filed as the user's but they did not type
+        return ask
     if not explicit_dirs or "GITHUB_EVENT_PATH" in os.environ:
         return _github_pr_ask()
     return None
@@ -4483,6 +4546,7 @@ def approve_ranks(root: str, rows: list, ranks: list, reason: str = "") -> str:
         lines.append(f"  Unasked-Approved: {x.fid}")
     for x in refused:
         lines.append(f"not approved, this kind is always shown: {x.title} ({x.file}:{x.line})")
+    lines.append(f"next: git add {ap_file.name}, so the approval goes in with the change it approves")
     return "\n".join(lines) + "\n"
 
 
@@ -6473,6 +6537,43 @@ def row_title(items: list) -> str:
     return f"{len(items)} {KINDS[items[0].kind][1]}: {', '.join(shorts[:4])}" + (" …" if len(shorts) > 4 else "")
 
 
+def approval_reason(x) -> str:
+    """The reason given for an approval. --approve stores the title in front of it, and the row already shows that."""
+    note, title = (x.approved or "").strip(), clip(x.title, 56)
+    if note.startswith(title):
+        note = note[len(title):].lstrip(" —-")
+    return note or "no reason given"
+
+
+def blocked_hint(r: dict, args, floor: int) -> str:
+    """What to do next when --fail-on stops a commit or a build; the list on its own does not say."""
+    over = [(i, items) for i, items in enumerate(rows_of(r["unasked"]), 1) if items[0].score >= floor]
+    if not over:
+        return ""   # only same-change approvals nobody ratified, and the output already says what to do about those
+    key, label = tier(floor)
+    n = len(over)
+    what = "that cannot be undone" if key == "cant" else f"that are at least {label.lower()}"
+    out = [f"unasked: stopped by --fail-on {args.fail_on}: {n} decision{'s' * (n != 1)} {what}."]
+    must_fix = [(i, items) for i, items in over if items[0].kind in _NEVER_ASKED]
+    approvable = [i for i, items in over if items[0].kind not in _NEVER_ASKED]
+    if must_fix:
+        out.append("  These have to be fixed; they cannot be approved:")
+        out += [f"    #{i}  {row_title(items)} ({items[0].file}:{items[0].line})" for i, items in must_fix]
+    if approvable:
+        out.append(f"  {'The rest' if must_fix else 'Each one'}: undo it, or, if a person has decided it is intended, "
+                   "they can approve it with")
+        if args.rev == "-":
+            out.append("    unasked --approve <rank>, run inside the repository the diff came from")
+        else:
+            cmd = ["unasked", *([args.rev] if args.rev else []), *(["--staged"] if args.staged else []),
+                   "--approve", *map(str, approvable), "--reason", "why it is intended"]
+            out.append("    " + shlex.join(cmd))
+        out.append("  An agent should not approve its own change: name the decision in its reply and leave approving to a person.")
+    if not args.all and any(i > args.top for i, _ in over):
+        out.append(f"  Some of these are below the first {args.top} rows printed; --all shows every row.")
+    return "\n".join(out) + "\n"
+
+
 def tally(rows: list) -> str:
     counts = {}
     for items in rows:
@@ -6503,6 +6604,8 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
     if r["ask"]:
         out.append(paint("2", f"ask      “{clip(r['ask'].text, width - 30)}”"))
         out.append(paint("2", f"         from {r['ask'].source}"))
+        if r["ask"].left_out:
+            out.append(paint("2", f"         left out, not your own words: {r['ask'].left_out}"))
         if r["ask"].by_author:
             out.append(paint("2", "         its author also wrote the change, so it clears nothing in the top two tiers"))
     else:
@@ -6563,14 +6666,15 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
     if r.get("approved"):
         fresh = sorted((x for x in r["approved"] if x.approved_in_change), key=lambda x: -x.score)
         earlier = sorted((x for x in r["approved"] if not x.approved_in_change), key=lambda x: -x.score)
-        line = lambda x: f"    {clip(x.title, width - 44)}  {x.file}:{x.line}  ({x.fid}: {clip(x.approved, 36)})"
+        line = lambda x: [f"    {clip(x.title, width - 30)}  {x.file}:{x.line}",
+                          f"      approved: {clip(approval_reason(x), width - 32)} · {x.fid}"]
         if fresh:   # never folded away: whoever made the change could have written these
             out.append(f"{len(fresh)} approved inside this same change; check who added "
                        f"{'it' if len(fresh) == 1 else 'them'}:")
-            out += [line(x) for x in fresh]
+            out += [s for x in fresh for s in line(x)]
         if earlier and show_all:
             out.append(paint("2", "approved before this change:"))
-            out += [paint("2", line(x)) for x in earlier]
+            out += [paint("2", s) for x in earlier for s in line(x)]
         elif earlier:
             foot(f"{len(earlier)} approved before this change: {tally(rows_of(earlier))} · --all shows them")
     if r["dismissed"]:
@@ -6603,7 +6707,8 @@ def as_json(r: dict) -> str:
     return json.dumps({
         "version": VERSION,
         "change": {"label": r["change"].label, "files": files, "added": plus, "removed": minus},
-        "ask": {"text": r["ask"].text, "source": r["ask"].source, "by_author": r["ask"].by_author} if r["ask"] else None,
+        "ask": {"text": r["ask"].text, "source": r["ask"].source, "by_author": r["ask"].by_author,
+                "left_out": r["ask"].left_out} if r["ask"] else None,
         "deep": r["deep"],
         "decisions": [x.as_dict(i) for i, x in enumerate(ranked, 1)],
         "asked": [x.as_dict() for x in r["asked"]],
@@ -6783,6 +6888,7 @@ def main(argv=None) -> int:
     if args.fail_on:
         floor = next(f for f, key, _ in TIERS if key == args.fail_on)
         if any(x.score >= floor for x in result["unasked"]) or result["blocking_in_change"]:
+            sys.stderr.write(blocked_hint(result, args, floor))   # stderr, so --json output stays parseable
             return 1
     return 0
 

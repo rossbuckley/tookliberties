@@ -60,11 +60,13 @@ When unsure, it shows the decision. A false alarm costs a glance; a wrongly hidd
 
 For a change that is already committed (`unasked A..B`, or the last commit on a clean tree), only what you said before that commit counts as the ask. A later, unrelated chat in the same directory is ignored.
 
-**Approving a decision.** When a listed decision is intended, `unasked --approve 2 --reason "backfilled in #412"` records its id in `.unasked-approved`, or you can put the `Unasked-Approved: <id>` trailer it prints in a commit message. An approved decision stops counting towards `--fail-on` and moves to its own section.
+Only words you typed count. Text pasted into a message (another tool's report, a log, a review) and the summaries Claude Code writes when it compacts a long session are left out, and the header says how many were. A message that is nothing but a paste adds nothing; if the paste is the request, pass it with `--ask`.
+
+**Approving a decision.** When a listed decision is intended, `unasked --approve 2 --reason "backfilled in #412"` records its id in `.unasked-approved`, or you can put the `Unasked-Approved: <id>` trailer it prints in a commit message. An approved decision stops counting towards `--fail-on` and moves to its own section, with the reason you gave. When `--fail-on` stops a commit or a build, it says which decisions have to be fixed and prints the command that approves the rest.
 
 An approval is a line of text, and the tool cannot tell who wrote it. So:
 
-- An approval written by the change being inspected (a line it adds to `.unasked-approved`, or a trailer on one of its commits) is always printed, by name, with the words "approved inside this same change", and does not pass `--fail-on` (`pre-commit`, `pre-push`, CI) unless ratified locally with `unasked --approve` or committed beforehand. Whoever reviews the change sees it, and an agent cannot self-ratify its own commit or pull request.
+- An approval written by the change being inspected (a line it adds to `.unasked-approved`, or a trailer on one of its commits) is always printed, by name, with the words "approved inside this same change", and does not pass `--fail-on` (`pre-commit`, `pre-push`, CI) unless ratified locally with `unasked --approve` or committed beforehand. Whoever reviews the change sees it. Ratifying records only that `unasked --approve` was run in this checkout, not that a person ran it: an agent that can run commands can run it too, and the hooks do not stop that. The skill and the blocked-commit message tell agents to leave approving to a person.
 - The never-cleared kinds above cannot be approved. They stay on the list and keep failing `--fail-on`.
 - If you want an approval to mean a person looked, protect `.unasked-approved` the way you protect anything else: a CODEOWNERS entry or a required review.
 

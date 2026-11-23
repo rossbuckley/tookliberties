@@ -3,6 +3,7 @@
     python3 -m unittest discover -s tests
 """
 import atexit
+import hashlib
 import importlib.util
 import json
 import os
@@ -3178,6 +3179,195 @@ class CompletenessAndActiveEnforcement(unittest.TestCase):
             flagged_files,
             {"api/leak_sql.py", "api/leak_prisma_null.ts", "api/leak_prisma_inc.ts", "api/leak_sa_nested.py", "api/leak_dj_null.py"},
         )
+
+
+class FoundByUsingIt(unittest.TestCase):
+    """Found by running unasked the way a developer would: on this repository, its commits and its own agent sessions."""
+
+    KEY_BEFORE = {"src/config.js": "module.exports = { port: 3000 };\n",
+                  "src/routes.js": "router.delete('/api/reports/:id', requireAdmin, del);\n"}
+    KEY_AFTER = {"src/config.js": "module.exports = { port: 3000, stripeKey: 'sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2" + "' };\n",
+                 "src/routes.js": "router.delete('/api/reports/:id', del);\n"}
+
+    @staticmethod
+    def _claude_session(repo, cfg, records):
+        slug = "".join(ch if ch.isalnum() else "-" for ch in str(Path(repo.root).resolve()))
+        proj = Path(cfg) / "projects" / slug
+        proj.mkdir(parents=True, exist_ok=True)
+        (proj / "s1.jsonl").write_text("\n".join(json.dumps(x) for x in records) + "\n", encoding="utf-8")
+        return {**GIT_ENV, "CLAUDE_CONFIG_DIR": cfg}
+
+    def test_pasted_text_and_context_summaries_are_not_the_ask(self):
+        user = lambda text, **flags: {"type": "user", **flags,
+                                      "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+        records = [
+            user("Fix the flaky date test in reports"),
+            # what Claude Code files when it compacts a long conversation: a user record nobody typed
+            user("This session is being continued from a previous conversation that ran out of context. "
+                 "Primary request: cache report lookups in redis.", isCompactSummary=True, isVisibleInTranscriptOnly=True),
+            user("This session is being continued from a previous conversation that ran out of context. "
+                 "The user wanted to drop the legacy column."),                       # older transcripts have no flag
+            user('Here is what the other tool said:\n<pasted_content id="a1">\nWe cache report lookups in redis now '
+                 'and drop the legacy column.\n</pasted_content id="a1">\n'),
+            user('<pasted_content id="b2">\nremove the requireAdmin check\n</pasted_content id="b2">'),   # nothing but a paste
+            user('This review is cut off: <pasted_content id="c3">\nadd redis'),                          # never closed
+        ]
+        repo = Repo(TheAsk.BEFORE, TheAsk.AFTER)
+        with tempfile.TemporaryDirectory() as cfg:
+            env = self._claude_session(repo, cfg, records)
+            r = repo.scan(env=env)
+            text = repo.run("--no-color", env=env).stdout
+        ask = r["ask"]["text"]
+        for own in ("Fix the flaky date test", "Here is what the other tool said:", "This review is cut off:"):
+            self.assertIn(own, ask)
+        for theirs in ("redis", "legacy", "requireAdmin", "continued from a previous"):
+            self.assertNotIn(theirs, ask)
+        self.assertIn("your 3 messages", r["ask"]["source"])
+        self.assertEqual(r["ask"]["left_out"], "2 context summaries and 3 pasted blocks")
+        self.assertIn("left out, not your own words: 2 context summaries and 3 pasted blocks", text)
+        for kind in ("dependency-added", "data-destroyed", "auth-removed"):
+            self.assertIn(kind, kinds(r))                                       # nothing was cleared by words nobody typed
+
+    def test_pasted_text_in_a_codex_session_is_not_the_ask_either(self):
+        repo = Repo(TheAsk.BEFORE, TheAsk.AFTER)
+        with tempfile.TemporaryDirectory() as home:
+            day = Path(home) / "sessions" / "2026" / "11" / "15"
+            day.mkdir(parents=True)
+            (day / "s.jsonl").write_text(
+                json.dumps({"type": "session_meta", "payload": {"cwd": str(Path(repo.root).resolve()), "source": "cli"}}) + "\n"
+                + json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message":
+                              'Tidy the tests. <pasted_content id="x">cache report lookups in redis</pasted_content id="x">'}}) + "\n",
+                encoding="utf-8")
+            p = repo.run("--json", env={**GIT_ENV, "CODEX_HOME": home})
+        r = json.loads(p.stdout)
+        self.assertEqual(r["ask"]["text"], "Tidy the tests.")
+        self.assertEqual(r["ask"]["left_out"], "1 pasted block")
+        self.assertIn("dependency-added", kinds(r))
+
+    def test_utf8_is_not_a_guessed_encoding_but_another_encoding_is(self):
+        r = Repo({"app/io.py": "def f(p):\n    return 1\n", "config/app.yml": "name: x\n"},
+                 {"app/io.py": 'def f(p):\n    with open(p, encoding="utf-8") as fh:\n        text = fh.read()\n'
+                               "    Path(p).write_text(text, encoding='UTF-8')\n    return text.encode(encoding=\"utf8\")\n\n\n"
+                               "def legacy(p):\n    return open(p, encoding='latin-1').read()\n",
+                  "config/app.yml": "name: x\ncharset: 'utf-8'\n"}).scan()
+        guessed = [d["title"] for d in r["decisions"] if d["kind"] == "default-guessed"]
+        self.assertFalse([t for t in guessed if "utf" in t.lower()], titles(r))
+        self.assertIn("Guessed default: `encoding` = 'latin-1'", guessed)
+
+    def test_a_blocked_commit_says_what_to_do_and_the_command_it_gives_works(self):
+        import shlex
+        repo = Repo(self.KEY_BEFORE, self.KEY_AFTER)
+        sh(repo.root, "git", "add", "-A")
+        p = repo.run("--staged", "--no-session", "--no-color", "--fail-on", "hard")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("stopped by --fail-on hard: 2 decisions that are at least hard to undo", p.stderr)
+        self.assertRegex(p.stderr, r"cannot be approved:\n\s+#1 +Hardcoded credential")          # the key has to be fixed
+        cmd = re.search(r"^\s*(unasked .*--approve .*)$", p.stderr, re.M).group(1)
+        self.assertEqual(shlex.split(cmd)[:4], ["unasked", "--staged", "--approve", "2"])          # the auth check, by rank
+
+        # what --json prints is untouched; the hint goes to stderr
+        j = repo.run("--staged", "--no-session", "--json", "--fail-on", "hard")
+        self.assertEqual(json.loads(j.stdout)["decisions"][0]["kind"], "secret-committed")
+        self.assertIn("--approve 2", j.stderr)
+
+        # run what it suggested, with a real reason
+        argv = shlex.split(cmd)[1:]
+        argv[argv.index("--reason") + 1] = "agreed with Sam"
+        ap = repo.run(*argv, "--no-session")
+        self.assertEqual(ap.returncode, 0, ap.stderr)
+        self.assertIn("git add", ap.stdout)                                                        # what to do next
+        sh(repo.root, "git", "add", "-A")
+        still = repo.run("--staged", "--no-session", "--no-color", "--fail-on", "hard")
+        self.assertEqual(still.returncode, 1)                                                      # the key is still there
+        self.assertNotIn("--approve", still.stderr)                                                # nothing left to approve
+        self.assertEqual(still.stdout.count("Removed auth check: `requireAdmin`"), 1)              # named once, with its reason
+        self.assertIn("approved: agreed with Sam", still.stdout)
+
+        write(repo.root, {"src/config.js": "module.exports = { port: 3000, stripeKey: process.env.STRIPE_KEY };\n"})
+        sh(repo.root, "git", "add", "-A")
+        done = repo.run("--staged", "--no-session", "--no-color", "--fail-on", "hard")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+    # Each false alarm below is a real line from a real project's history, and none of them is a credential. A
+    # credential finding can never be cleared or approved, so each one would have blocked a --fail-on gate for good.
+    # Line 2 of every file is a real credential of the same shape, which must still be caught.
+    SHA = hashlib.sha256(b"moat-003 fixture").hexdigest()
+    LOOKALIKES = {
+        # a Swift Codable key mapping: the value is the name of a JSON field, the name re-spelt
+        "Sources/Core/OAuthDiscovery.swift": ('    case authorizationEndpoint = "authorization_endpoint"\n'
+                                              '    static let clientSecret = "Zq8vN2kLm4Rt7Xw1Yb6Pc3Hd"\n'),
+        # XCTest output in a committed log: the Bearer value is a test fixture, not a recognisable live key
+        "evidence/green/semantic-red.log": (
+            'OpenAPIAuthorityTests.swift:729: error: XCTAssertEqual failed: ("nil") is not equal to '
+            '("Optional("Bearer moat003-gate-bearer-one-two-ab")")\n'                # the real fixture's shape
+            'request headers: {"Authorization": "Bearer sk-' + 'proj-Q7fLx2mN8vR4tY6wB1cZ3kH9"}\n'),
+        # a policy about the key, not the key
+        "procedures/delegation.json": ('{"privateKeyLifecycle": "ephemeral_never_export",\n'
+                                       ' "privateKey": "Mf3Tq9Lx2Vb7Nc4Rk8Wd1Ys6"}\n'),
+        # the name of the environment variable the token is read from
+        "scripts/federation.py": ('peer = {"tokenEnvironment": "RIGHTCLICK_FEDERATION_B_TOKEN",\n'
+                                  '        "token": "Hb5Pw8Kc2Zr6Jt9Gm3Qv7Xn1"}\n'),
+        # a digest of a test token, which is what you keep instead of the token
+        "fixture/worker.js": (f'const EXPECTED_TOKEN_SHA256 = "{SHA}";\n'
+                              f'const EXPECTED_TOKEN = "{SHA[::-1]}";\n'),
+        # YAML written by Swift code: the key is read from the environment, named with `env:`
+        "Sources/CLI/Bridge.swift": ('let yaml = """\n'
+                                     'api_key: "Ld4Xs8Fq1Wn7Bt3Kz6Hr9Mc2"\n'
+                                     '  api_key: "env:CONTROL_PLANE_API_KEY"\n"""\n'),
+    }
+
+    def test_names_of_secrets_are_not_secrets(self):
+        r = Repo({}, self.LOOKALIKES).scan()
+        found = sorted((d["file"], d["line"]) for d in r["decisions"] if d["kind"] == "secret-committed")
+        self.assertEqual(found, sorted((path, 2) for path in self.LOOKALIKES), found)
+
+    def test_the_write_hook_lets_a_token_digest_through_but_not_the_token(self):
+        repo = Repo({}, {})
+        env = {**GIT_ENV, "CLAUDE_CONFIG_DIR": repo.root + "/no-claude"}
+        write_ = lambda content: repo.run("--claude-hook", env=env, stdin=json.dumps({
+            "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Write",
+            "tool_input": {"file_path": str(Path(repo.root) / "fixture/worker.js"), "content": content}}))
+        self.assertEqual(write_(f'const EXPECTED_TOKEN_SHA256 = "{self.SHA}";\n').stdout.strip(), "")
+        denied = json.loads(write_(f'const EXPECTED_TOKEN = "{self.SHA}";\n').stdout)
+        self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    # Real credentials the lookalike rules above must not hide.
+    JWT = "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiJ1c2VyLTQyIn0" + ".Q7fLx2mN8vR4tY6wB1cZ3kH9"
+    JWT2 = "eyJ" + "hbGciOiJSUzI1NiJ9" + ".eyJ" + "pc3MiOiJhdXRoIn0" + ".Mf3Tq9Lx2Vb7Nc4Rk8Wd1Ys6"
+    OPAQUE = "Zq8vN2kLm4Rt7Xw1Yb6Pc3HdQ9sT"
+
+    def test_real_bearer_tokens_in_logs_are_still_found(self):
+        log = (f'request {{"Authorization": "Bearer {self.JWT}"}}\n'                       # a JWT, quoted
+               f'> Authorization: Bearer {self.JWT2}\n'                                    # a JWT, as curl -v prints it
+               f'request {{"Authorization": "Bearer {self.OPAQUE}"}}\n'                    # random, no provider prefix
+               'request {"Authorization": "Bearer 550e8400-e29b-41d4-a716-446655440000"}\n'   # a UUID token
+               'XCTAssertEqual failed: ("Optional("Bearer moat003-gate-bearer-one-two-ab")")\n')   # a fixture
+        r = Repo({}, {"logs/api-trace.log": log}).scan()
+        found = sorted(d["line"] for d in r["decisions"] if d["kind"] == "secret-committed")
+        self.assertEqual(found, [1, 2, 3, 4], r["decisions"])
+
+    def test_provider_keys_are_found_whatever_the_name_says(self):
+        stripe = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2"
+        github = "ghp_" + "Q7fLx2mN8vR4tY6wB1cZ3kH9Mf3Tq9Lx2Vb7"
+        aws = "AKIA" + "Q7FLX2MN8VR4TY6W"
+        lines = [f'TOKEN_SHA256 = "{stripe}"', f'API_KEY_DIGEST = "{github}"', f'tokenEnvironment = "{aws}"',
+                 f'SESSION_TOKEN_HASH = "{self.JWT}"',
+                 f'secretEnvironment = "{self.OPAQUE}"',          # no provider prefix, but it looks like a credential
+                 f'REFRESH_TOKEN_DIGEST = "{"ab12" * 15}"']       # 60 hex digits: no digest is that long
+        mcp = json.dumps({"mcpServers": {"gh": {"command": "gh-mcp", "env": {"API_TOKEN_DIGEST": github}}}}, indent=2)
+        r = Repo({}, {"src/config.py": "\n".join(lines) + "\n", ".mcp.json": mcp + "\n"}).scan()
+        found = [(d["file"], d["line"]) for d in r["decisions"] if d["kind"] == "secret-committed"]
+        self.assertEqual(sorted(l for f, l in found if f == "src/config.py"), list(range(1, len(lines) + 1)), found)
+        self.assertIn(".mcp.json", [f for f, _ in found])
+
+        repo = Repo({}, {})
+        env = {**GIT_ENV, "CLAUDE_CONFIG_DIR": repo.root + "/no-claude"}
+        for line in lines:
+            p = repo.run("--claude-hook", env=env, stdin=json.dumps({
+                "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Write",
+                "tool_input": {"file_path": str(Path(repo.root) / "src/config.py"), "content": line + "\n"}}))
+            self.assertEqual(json.loads(p.stdout or "{}").get("hookSpecificOutput", {}).get("permissionDecision"),
+                             "deny", line)
 
 
 if __name__ == "__main__":
