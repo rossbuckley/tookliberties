@@ -26,6 +26,27 @@ from datetime import datetime
 from pathlib import Path
 
 VERSION = "0.2.0"
+_SCANNER: dict = {}
+
+
+def scanner() -> dict:
+    """Which scanner produced a result: its version, the sha256 of this file, and whether this is a pinned copy
+    (put in the repository's git directory by --install-hook) rather than a working copy anyone can edit."""
+    if not _SCANNER:
+        import hashlib   # here, like the other lazy imports: most of the file never needs it
+        me = Path(__file__).resolve()
+        try:
+            digest = hashlib.sha256(me.read_bytes()).hexdigest()
+        except OSError:
+            digest = "unknown"
+        _SCANNER.update(version=VERSION, sha256=digest,
+                        pinned=me.parent.name == "pinned" and me.parent.parent.name == "unasked")
+    return dict(_SCANNER)
+
+
+def scanner_stamp() -> str:
+    s = scanner()
+    return f"unasked {s['version']} sha256:{s['sha256'][:12]}" + (" pinned" if s["pinned"] else "")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # How hard is it to undo?  One table, so the ranking can be read and argued with.
@@ -187,6 +208,9 @@ class Finding:
     dismissed: str = ""    # why the deep pass set it aside
     approved: str = ""     # the note on its approval, from .unasked-approved or a commit trailer
     approved_in_change: bool = False   # ...and that approval was written by the very change being inspected
+    hide: tuple = field(default=(), repr=False, compare=False)       # values to redact besides the ones recognised
+    id_text: str = field(default="", repr=False, compare=False)      # the evidence the id is made from
+    legacy_id: str = field(default="", repr=False, compare=False)    # the id unasked 0.2.0 gave it, before redaction
 
     def __post_init__(self):
         base_score, _, base_why = KINDS[self.kind]
@@ -194,14 +218,20 @@ class Finding:
             self.score = base_score
         self.why = self.why or base_why
         # Whatever found it, a finding never repeats a credential: not in the report, the JSON, a gate or a hook.
-        self.title, self.evidence = _redact(self.title), _redact(self.evidence)
-        self.short = _redact(self.short) or self.title
+        # Its id is made from the evidence with each credential replaced by a short fingerprint, so the id does not
+        # change with how a credential is shown, tells two values apart, and gives away at most 16 bits of one.
+        raw, spans = self.evidence, _credential_spans(self.evidence, self.hide)
+        self.id_text = _fingerprinted(raw, spans)
+        if spans:
+            self.legacy_id = _id_of(self.kind, self.file, raw)   # approvals written before this still find it
+        self.evidence = _cut(raw, spans)
+        self.title = _redact(self.title, self.hide)
+        self.short = _redact(self.short, self.hide) or self.title
+        self.hide = ()
 
     @property
     def fid(self) -> str:
-        raw = f"{self.kind}\0{self.file}\0{norm(self.evidence)}".encode("utf-8", "replace")
-        import hashlib   # only a change with findings needs it
-        return hashlib.sha256(raw).hexdigest()[:10]
+        return _id_of(self.kind, self.file, self.id_text)
 
     def as_dict(self, rank=None):
         d = {"id": self.fid, "rank": rank, "tier": tier(self.score)[0], "score": self.score, "kind": self.kind,
@@ -1617,26 +1647,65 @@ def _is_secret_name(name: str, val: str = "") -> bool:
 _PK_INLINE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(.+?)(?=-----END|$)")
 
 
-def _redact(text: str) -> str:
-    """`text` with every value unasked recognises as a credential cut to its first three characters, so that
-    no report, hook message or --deep payload repeats the key it is about."""
+_REDACT_KEEP = 3   # characters of a credential left showing, so a reader can tell which key it was
+
+
+def _credential_spans(text: str, hide=()) -> list:
+    """Where in `text` the credentials are: every value unasked recognises as one, and any of `hide`."""
     if not text:
-        return text
+        return []
     spans = [m.span(1 if m.group(1) else 2) for m in _SECRET_TOKEN.finditer(text) if m.group(1) or m.group(2)]
     spans += [m.span(1) for m in _BEARER_HEADER.finditer(text)]
     spans += [m.span(1) for m in _PK_INLINE.finditer(text)]
     spans += [m.span(2) for m in _SECRET_ASSIGN.finditer(text) if _is_secret_name(m.group(1), m.group(2))]
+    for v in hide:
+        if v and len(v) > _REDACT_KEEP:
+            spans += [(m.start(), m.end()) for m in re.finditer(re.escape(v), text)]
     merged = []
     for a, b in sorted(spans):
         if merged and a <= merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], b)
         else:
             merged.append([a, b])
+    return merged
+
+
+def _rewrite(text: str, spans, each) -> str:
     out, prev = [], 0
-    for a, b in merged:
-        out.append(text[prev:a] + text[a:a + 3] + "•" * 6)
+    for a, b in spans:
+        out.append(text[prev:a] + each(text[a:b]))
         prev = b
     return "".join(out) + text[prev:]
+
+
+def _cut(text: str, spans) -> str:
+    return _rewrite(text, spans, lambda v: v[:_REDACT_KEEP] + "•" * 6)
+
+
+def _fingerprinted(text: str, spans) -> str:
+    import hashlib
+    return _rewrite(text, spans, lambda v: "•" + hashlib.sha256(b"unasked-value\0" + v.encode("utf-8", "replace")).hexdigest()[:4])
+
+
+def _id_of(kind: str, file: str, text: str) -> str:
+    import hashlib   # only a change with findings needs it
+    return hashlib.sha256(f"{kind}\0{file}\0{norm(text)}".encode("utf-8", "replace")).hexdigest()[:10]
+
+
+def _redact(text: str, hide=()) -> str:
+    """`text` with every value unasked recognises as a credential cut to its first three characters, so that
+    no report, hook message or --deep payload repeats the key it is about."""
+    return _cut(text, _credential_spans(text, hide)) if text else text
+
+
+def _redact_note(text: str) -> str:
+    """A note a person typed, such as an approval reason, which is committed with .unasked-approved: what _redact
+    cuts, and also any run that looks generated, because a token pasted into a note has nothing around it that
+    says it is a credential. Too blunt for code, where it would cut long identifiers and hashes."""
+    if not text:
+        return text
+    generated = [m.span() for m in re.finditer(r"[A-Za-z0-9_\-.~+/=]{20,}", text) if _bearer_shape(m.group(0)) == "generated"]
+    return _cut(text, _credential_spans(text, [text[a:b] for a, b in generated]))
 
 
 def _redact_diff(lines) -> list:
@@ -1652,11 +1721,6 @@ def _redact_diff(lines) -> list:
             in_key = True
         out.append(_redact(ln))
     return out
-
-
-def _mask(text, secret):
-    text = _redact(text)   # first, while a private key's body still follows its BEGIN line
-    return text.replace(secret, secret[:3] + "•" * 6) if secret else text
 
 
 _EMPTY_INNERHTML = re.compile(r"""^\s*(?:''|""|``)\s*(?P<term>[;,)\]}]|//|/\*|$)""")
@@ -1681,15 +1745,15 @@ def d_security(c: Change):
                 hit = next((c for c in cands if c[2] == "generated"), None) or next((c for c in cands if c[2]), None)
                 if hit:
                     m, secret, shape = hit
-                    red = _mask(l.text, secret)
-                    at = max(0, red.find(secret[:3] + "•"))
-                    near = red[max(0, at - 60):at + 40]
+                    a, b = max(0, m.start() - 60), m.end() + 20
+                    for s0, e0 in _credential_spans(l.text, (secret,)):   # never cut a credential in half
+                        a, b = (s0 if s0 < a < e0 else a), (e0 if s0 < b < e0 else b)
                     if shape == "generated":
                         yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
-                                      near, short="live key")
+                                      l.text[a:b], short="live key", hide=(secret,))
                     else:
                         yield Finding("secret-possible", "Possible credential: a bearer value built from words",
-                                      f.path, l.new, near, short="bearer value")
+                                      f.path, l.new, l.text[a:b], short="bearer value", hide=(secret,))
             continue
         if not is_app_code(f.path):
             continue
@@ -1736,7 +1800,7 @@ def d_security(c: Change):
             if m and not _PLACEHOLDER.search(m.group(0)):
                 secret_val = next((g for g in m.groups() if g), m.group(0))
                 yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
-                              _mask(l.text, secret_val), short="live key")
+                              l.text, short="live key", hide=(secret_val,))
                 continue
             m = _SECRET_ASSIGN.search(code_clean)
             if m and not _PLACEHOLDER.search(m.group(2)) and _is_secret_name(m.group(1), m.group(2)):
@@ -1745,7 +1809,7 @@ def d_security(c: Change):
                     # No subjects, like every finding above: "add stripe_api_key config" is not a request
                     # to commit the key itself.
                     yield Finding("secret-committed", f"Hardcoded credential: `{m.group(1)}`", f.path, l.new,
-                                  _mask(l.text, val), short=f"`{m.group(1)}`")
+                                  l.text, short=f"`{m.group(1)}`", hide=(val,))
 
 
 # ── configuration read from the environment ─────────────────────────────────
@@ -1793,7 +1857,7 @@ def d_env(c: Change):
                     if _is_secret_name(name, val):
                         # No subjects: naming the variable in the ask never clears a secret's fallback.
                         yield Finding("secret-fallback", f"Secret `{name}` has a hardcoded fallback", f.path, l.new,
-                                      _mask(l.text, val.strip("'\"")), short=f"`{name}`")
+                                      l.text, short=f"`{name}`", hide=(val.strip("'\""),))
                     else:
                         yield Finding("env-defaulted", f"`{name}` falls back to {clip(val, 36)}", f.path, l.new, l.text,
                                       short=f"`{name}` → {clip(val, 20)}", subjects=(name,), value=val.strip("'\""))
@@ -2376,7 +2440,7 @@ def d_agent_surface(c: Change):
                     if ms:
                         poisoned = True
                         yield Finding("secret-committed", "Hardcoded credential in agent file", p, l.new,
-                                      _mask(l.text, ms.group(0)), short="live key")
+                                      l.text, short="live key", hide=(ms.group(0),))
 
         if is_adoc and not poisoned:
             verb = "Deleted" if f.status == "deleted" else ("New" if f.status == "added" else "Changed")
@@ -2484,7 +2548,7 @@ def d_agent_surface(c: Change):
                             _SECRET_TOKEN.search(v) or ((_is_secret_name(str(k), v) or str(k).lower() in ("cookie", "set-cookie")) and len(v) >= 8)):
                         # The same kind as any other committed credential, so one line reports it once.
                         yield Finding("secret-committed", f"Hardcoded credential: `{k}` for MCP server `{srv}`", p,
-                                      where(at(no, f'"{k}"', first))[0], _mask(f'"{k}": "{v}"', v), short=f"`{k}`")
+                                      where(at(no, f'"{k}"', first))[0], f'"{k}": "{v}"', short=f"`{k}`", hide=(v,))
 
 
 # ── repo-local invariants and guard dominance ───────────────────────────────
@@ -4524,6 +4588,12 @@ def fresh_approvals(c: Change) -> dict:
     return out
 
 
+def approval_for(x, amap: dict) -> str:
+    """The note approving finding `x`: by its id, or by the id unasked 0.2.0 gave it, before credentials in its
+    evidence were taken out of the id."""
+    return match_approval(x.fid, amap) or (match_approval(x.legacy_id, amap) if x.legacy_id else "")
+
+
 def match_approval(fid: str, amap: dict) -> str:
     if fid in amap:
         return amap[fid]
@@ -4593,7 +4663,7 @@ def approve_ranks(root: str, rows: list, ranks: list, reason: str = "") -> str:
     for x in chosen:
         if x.fid not in existing_ids:
             existing_ids.add(x.fid)
-            tail = f" — {norm(reason)}" if reason.strip() else ""
+            tail = f" — {_redact_note(norm(reason))}" if reason.strip() else ""
             existing_lines.append(f"{x.fid}  {x.kind}  {x.file}:{x.line}  # {clip(x.title, 56)}{tail}")
             added.append(x)
     ap_file.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
@@ -5180,11 +5250,11 @@ def _write_git_hook(root: str, hook_name: str, line: str, match_token: str) -> P
         git_dir = (Path(root) / git_dir).resolve()
     hook_file = git_dir / "hooks" / hook_name
     hook_file.parent.mkdir(parents=True, exist_ok=True)
-    me_str = str(Path(__file__).resolve())
+    ours = lambda l: "unasked" in l and match_token in l   # this hook's line, whichever copy it ran: replace, never run both
     if hook_file.is_file():
         cur = hook_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        if any(me_str in l and match_token in l for l in cur):
-            cur = [line if (me_str in l and match_token in l) else l for l in cur]
+        if any(ours(l) for l in cur):
+            cur = [line if ours(l) else l for l in cur]
         else:
             cur.append(line)
         hook_file.write_text("\n".join(cur) + "\n", encoding="utf-8")
@@ -5194,6 +5264,26 @@ def _write_git_hook(root: str, hook_name: str, line: str, match_token: str) -> P
     return hook_file
 
 
+def _pin_self(root: str):
+    """Copy this file into the repository's git directory, named by its hash and read-only, and return
+    (path, sha256). Hooks run that copy, so editing a working copy -- yours, or another agent's in another
+    worktree -- cannot change the rules a hook enforces. Reinstalling is how the rules change."""
+    import hashlib
+    git_dir = Path(git("rev-parse", "--git-common-dir", cwd=root).strip())
+    if not git_dir.is_absolute():
+        git_dir = (Path(root) / git_dir).resolve()
+    data = Path(__file__).resolve().read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    dest = git_dir / "unasked" / "pinned" / f"unasked-{VERSION}-{digest[:12]}"
+    if not (dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == digest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.write_bytes(data)
+        os.chmod(tmp, 0o555)
+        os.replace(tmp, dest)
+    return dest, digest
+
+
 def install_hook(kind: str) -> str:
     root = git("rev-parse", "--show-toplevel").strip()
     me = Path(__file__).resolve()
@@ -5201,30 +5291,34 @@ def install_hook(kind: str) -> str:
         parts = [install_hook(k).strip() for k in ("claude", "codex", "antigravity", "pre-commit", "pre-push")]
         return "\n".join(parts) + "\n"
 
+    if kind in ("claude", "codex", "antigravity", "pre-commit", "pre-push"):
+        pinned, digest = _pin_self(root)
+        run = f'"{sys.executable}" "{pinned}" --pinned-sha256 {digest}'
+        runs = f" (runs unasked {VERSION} pinned at {pinned}, sha256 {digest[:12]})\n"
+
     if kind == "claude":
         cfg_path = Path(root) / ".claude" / "settings.local.json"
-        _write_json_agent_hooks(cfg_path, f'"{sys.executable}" "{me}" --claude-hook', "--claude-hook")
-        return f"installed Claude Code SessionStart, PreToolUse and Stop hooks in {cfg_path}\n"
+        _write_json_agent_hooks(cfg_path, f"{run} --claude-hook", "--claude-hook")
+        return f"installed Claude Code SessionStart, PreToolUse and Stop hooks in {cfg_path}" + runs
 
     if kind == "codex":
         cfg_path = Path(root) / ".codex" / "hooks.json"
-        _write_json_agent_hooks(cfg_path, f'"{sys.executable}" "{me}" --agent-hook codex', "--agent-hook")
-        return f"installed Codex SessionStart, PreToolUse and Stop hooks in {cfg_path}\n"
+        _write_json_agent_hooks(cfg_path, f"{run} --agent-hook codex", "--agent-hook")
+        return f"installed Codex SessionStart, PreToolUse and Stop hooks in {cfg_path}" + runs
 
     if kind == "antigravity":
         cfg_path = Path(root) / ".agents" / "hooks.json"
-        _write_antigravity_hooks(cfg_path, f'"{sys.executable}" "{me}" --agent-hook antigravity', "--agent-hook")
-        return f"installed Antigravity SessionStart, PreToolUse and Stop hooks in {cfg_path}\n"
+        _write_antigravity_hooks(cfg_path, f"{run} --agent-hook antigravity", "--agent-hook")
+        return f"installed Antigravity SessionStart, PreToolUse and Stop hooks in {cfg_path}" + runs
 
     if kind == "pre-commit":
-        line = f'"{sys.executable}" "{me}" --staged --strict-approvals --fail-on hard'   # what is being committed, not the whole tree
+        line = f"{run} --staged --strict-approvals --fail-on hard"   # what is being committed, not the whole tree
         hook_file = _write_git_hook(root, "pre-commit", line, "--fail-on")
-        return f"installed git pre-commit hook at {hook_file}\n"
+        return f"installed git pre-commit hook at {hook_file}" + runs
 
     if kind == "pre-push":
-        line = f'"{sys.executable}" "{me}" --pre-push-hook'
-        hook_file = _write_git_hook(root, "pre-push", line, "--pre-push-hook")
-        return f"installed git pre-push hook at {hook_file}\n"
+        hook_file = _write_git_hook(root, "pre-push", f"{run} --pre-push-hook", "--pre-push-hook")
+        return f"installed git pre-push hook at {hook_file}" + runs
 
     # GitHub Actions has to run a copy of this file that is in the repository it checks out.
     root_p = Path(root).resolve()
@@ -5291,8 +5385,20 @@ def run_doctor(home: Path | None = None) -> str:
             ("pre-commit", git_dir / "hooks" / "pre-commit", "--fail-on"),
             ("pre-push", git_dir / "hooks" / "pre-push", "--pre-push-hook"),
         ):
-            active = p.is_file() and tok in p.read_text(encoding="utf-8", errors="replace")
-            checks.append(f"{label}: {'active' if active else 'off'}")
+            text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+            state = "off"
+            if tok in text:   # and which scanner it runs: a pinned copy that still matches, or something anyone can edit
+                m = re.search(r'"([^"\\]+)\\?" --pinned-sha256 ([0-9a-f]{64})', text)   # in JSON the quotes are escaped
+                if not m:
+                    state = "active, runs a working copy (run --install-hook again to pin it)"
+                else:
+                    import hashlib
+                    try:
+                        same = hashlib.sha256(Path(m.group(1)).read_bytes()).hexdigest() == m.group(2)
+                    except OSError:
+                        same = False
+                    state = f"active, pinned {m.group(2)[:12]}" if same else "PINNED COPY CHANGED OR MISSING: the hook refuses to run"
+            checks.append(f"{label}: {state}")
         out.append(f"  repo         {root} ({', '.join(checks)})")
     except Fail:
         out.append("  repo         (outside a git repository)")
@@ -6396,6 +6502,7 @@ def run_agent_hook(mode: str = "auto") -> int:
 
         reason = _pre_tool_block_reason(payload, root, _lazy_ask)
         if reason:
+            reason += f" [{scanner_stamp()}]"
             if is_agy:
                 sys.stdout.write(json.dumps({"decision": "deny", "reason": reason}) + "\n")
             else:
@@ -6467,7 +6574,7 @@ def run_agent_hook(mode: str = "auto") -> int:
             amap = {}
         seen = set(state.get("seen") or [])
         blockers = [x for x in findings if not x.asked and x.score >= 65 and x.fid not in seen
-                    and not (x.kind not in _NEVER_ASKED and match_approval(x.fid, amap))]
+                    and not (x.kind not in _NEVER_ASKED and approval_for(x, amap))]
         if not blockers:
             if is_agy:
                 sys.stdout.write(agy_ok)
@@ -6491,6 +6598,7 @@ def run_agent_hook(mode: str = "auto") -> int:
         "standalone final summary of what you changed and any remaining unasked choices (in `claude -p` print mode "
         "your blocked draft was not shown to the user). Do not edit .unasked-approved or add Unasked-Approved "
         "trailers; approving is the user's call."
+        f"\n[{scanner_stamp()}]"
     )
     if is_agy:
         sys.stdout.write(json.dumps({"decision": "continue", "reason": reason}) + "\n")
@@ -6643,6 +6751,7 @@ def blocked_hint(r: dict, args, floor: int) -> str:
         out.append("  An agent should not approve its own change: name the decision in its reply and leave approving to a person.")
     if not args.all and any(i > args.top for i, _ in over):
         out.append(f"  Some of these are below the first {args.top} rows printed; --all shows every row.")
+    out.append(f"  Checked by {scanner_stamp()}.")
     return "\n".join(out) + "\n"
 
 
@@ -6673,8 +6782,9 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
     )
     out.append(paint("1", "unasked") + "  " + head)
     out.append(paint("2", f"change   {r['change'].label} · {files} file{'s' * (files != 1)} · +{plus:,} −{minus:,}"))
+    out.append(paint("2", f"scanner  {scanner_stamp()}"))
     if r["ask"]:
-        out.append(paint("2", f"ask      “{clip(r['ask'].text, width - 30)}”"))
+        out.append(paint("2", f"ask      “{clip(_redact(r['ask'].text), width - 30)}”"))
         out.append(paint("2", f"         from {r['ask'].source}"))
         if r["ask"].left_out:
             out.append(paint("2", f"         left out, not your own words: {r['ask'].left_out}"))
@@ -6778,8 +6888,9 @@ def as_json(r: dict) -> str:
     ranked = [x for items in rows_of(r["unasked"]) for x in items]
     return json.dumps({
         "version": VERSION,
+        "scanner": scanner(),
         "change": {"label": r["change"].label, "files": files, "added": plus, "removed": minus},
-        "ask": {"text": r["ask"].text, "source": r["ask"].source, "by_author": r["ask"].by_author,
+        "ask": {"text": _redact(r["ask"].text), "source": r["ask"].source, "by_author": r["ask"].by_author,
                 "left_out": r["ask"].left_out} if r["ask"] else None,
         "deep": r["deep"],
         "decisions": [x.as_dict(i) for i, x in enumerate(ranked, 1)],
@@ -6837,8 +6948,15 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-in-change-approvals", action="store_true",
                     help="let approvals added in the inspected range satisfy --fail-on (for CI with CODEOWNERS on .unasked-approved)")
     ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("--pinned-sha256", default="", metavar="HASH", help=argparse.SUPPRESS)   # written by --install-hook
     ap.add_argument("--version", action="version", version=f"unasked {VERSION}")
     args = ap.parse_args(argv)
+    if args.pinned_sha256 and scanner()["sha256"] != args.pinned_sha256.strip().lower():
+        # Exit 2: git refuses the commit or push, and Claude Code and Codex block the tool call or the stop.
+        sys.stderr.write(f"unasked: refusing to run: {Path(__file__).resolve()} has sha256 {scanner()['sha256'][:12]}, "
+                         f"not the {args.pinned_sha256[:12]} this hook was installed with. Reinstall the hook with "
+                         "`unasked --install-hook ...` from the copy you trust.\n")
+        return 2
 
     try:
         if args.claude_hook:
@@ -6902,13 +7020,13 @@ def main(argv=None) -> int:
             ratified = _load_ratified(root)
         unasked_list, approved_list, refused, unratified = [], [], 0, 0
         for x in open_now:
-            note = match_approval(x.fid, amap)
+            note = approval_for(x, amap)
             if note and x.kind in _NEVER_ASKED:   # shown even when asked for, so shown even when approved
                 note, refused = "", refused + 1
-            elif note and args.strict_approvals and not (match_approval(x.fid, base_amap) or match_approval(x.fid, ratified)):
+            elif note and args.strict_approvals and not (approval_for(x, base_amap) or approval_for(x, ratified)):
                 note, unratified = "", unratified + 1
             if note:
-                x.approved, x.approved_in_change = note, bool(match_approval(x.fid, fresh))
+                x.approved, x.approved_in_change = note, bool(approval_for(x, fresh))
                 approved_list.append(x)
             else:
                 unasked_list.append(x)
@@ -6925,7 +7043,7 @@ def main(argv=None) -> int:
             ratified_now = ratified if args.strict_approvals else _load_ratified(root)
             blocking_in_change = [
                 x for x in approved_list
-                if x.score >= floor and x.approved_in_change and not match_approval(x.fid, ratified_now)
+                if x.score >= floor and x.approved_in_change and not approval_for(x, ratified_now)
             ]
             if blocking_in_change:
                 notes.append(

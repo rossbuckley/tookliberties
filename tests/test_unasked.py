@@ -2485,6 +2485,7 @@ class CompletenessAndActiveEnforcement(unittest.TestCase):
         doc = repo.run("--doctor")
         for label in ("claude: active", "codex: active", "antigravity: active", "pre-commit: active", "pre-push: active"):
             self.assertIn(label, doc.stdout)
+        self.assertEqual(doc.stdout.count(", pinned "), 5, doc.stdout)   # every hook runs the pinned copy
         # Own hook configs produce zero false-alarm noise in `unasked`, whereas disabling a hook triggers `agent-poisoned`
         r_clean = repo.scan()
         self.assertEqual(r_clean["decisions"], [], r_clean["decisions"])
@@ -3442,6 +3443,225 @@ class FoundByUsingIt(unittest.TestCase):
                 "tool_input": {"file_path": str(Path(repo.root) / "src/config.py"), "content": line + "\n"}}))
             self.assertEqual(json.loads(p.stdout or "{}").get("hookSpecificOutput", {}).get("permissionDecision"),
                              "deny", line)
+
+
+class TrustBoundary(unittest.TestCase):
+    """What leaves the machine, which scanner ran, and whether an approval still points at the decision it approved."""
+
+    STRIPE = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2"
+    GITHUB = "ghp_" + "Q7fLx2mN8vR4tY6wB1cZ3kH9Mf3Tq9Lx2Vb7"
+    OPAQUE = "Zq8vN2kLm4Rt7Xw1Yb6Pc3HdQ9sT"
+    PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "Mf3Tq9Lx2Vb7Nc4Rk8Wd1Ys6"
+    PASSPHRASE = "correct-horse-battery-staple-orbit"
+    SECRETS = (STRIPE, GITHUB, OPAQUE, PEM_BODY, PASSPHRASE)
+
+    def files(self):
+        pem = "-----BEGIN " + "PRIVATE KEY-----"
+        return {"src/keys.py": f'KEYS = {{"stripe": "{self.STRIPE}", "github": "{self.GITHUB}"}}\n',
+                "deploy/key.pem": f"{pem}\n{self.PEM_BODY}\n-----END PRIVATE KEY-----\n",
+                "logs/http.log": f"> Authorization: Bearer {self.OPAQUE}\n> Authorization: Bearer {self.PASSPHRASE}\n",
+                "src/app.py": "def handler(req):\n    return 'ok'\n"}
+
+    def assert_clean(self, where, text):
+        self.assertTrue(text, f"{where}: nothing was captured, so nothing was checked")
+        for s in self.SECRETS:
+            self.assertNotIn(s[3:15], text, f"{where} repeats {s[:3]}…")
+
+    @staticmethod
+    def env(**extra):
+        env = {k: v for k, v in GIT_ENV.items() if not re.match(r"(ANTHROPIC|OPENAI|GEMINI)_", k)}   # never a real key
+        env.update(NO_PROXY="*", no_proxy="*", **extra)
+        return env
+
+    @staticmethod
+    def module():
+        spec = importlib.util.spec_from_loader("unasked_tb", importlib.machinery.SourceFileLoader("unasked_tb", TOOL))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["unasked_tb"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def id_before_redaction(mod, kind, file, evidence):
+        """The id unasked 0.2.0 gave a finding: a hash over its evidence as found, credentials and all."""
+        return hashlib.sha256(f"{kind}\0{file}\0{mod.norm(evidence)}".encode("utf-8")).hexdigest()[:10]
+
+    # ── what leaves the machine ──────────────────────────────────────────────
+
+    def test_deep_gives_the_claude_cli_no_credential(self):
+        repo = Repo({}, self.files())
+        with tempfile.TemporaryDirectory() as bin_dir:
+            seen = Path(bin_dir) / "seen.json"
+            fake = Path(bin_dir) / "claude"
+            fake.write_text(f"#!{sys.executable}\nimport json, sys\n"
+                            f"json.dump({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}, open({str(seen)!r}, 'w'))\n"
+                            "print(json.dumps({'type': 'result', 'is_error': False,"
+                            " 'structured_output': {'verdicts': [], 'decisions': []}}))\n", encoding="utf-8")
+            fake.chmod(0o755)
+            p = repo.run("--no-session", "--deep", "--ask", f"rotate {self.STRIPE} and ship it",
+                         env=self.env(PATH=bin_dir + os.pathsep + GIT_ENV.get("PATH", "")))
+            sent = seen.read_text(encoding="utf-8")
+        self.assertIn("src/keys.py", sent)   # the diff did go
+        self.assert_clean("what the claude CLI was given", sent)
+        self.assert_clean("the report", p.stdout + p.stderr)
+
+    def test_deep_requests_to_each_provider_carry_no_credential(self):
+        import http.server
+        import threading
+        seen = []
+
+        class Provider(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")
+                seen.append(self.path + "\n" + str(self.headers) + "\n" + body)
+                out = b'{"error": {"message": "mock provider"}}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        repo = Repo({}, self.files())
+        for prov in ("ANTHROPIC", "OPENAI", "GEMINI"):
+            before = len(seen)
+            p = repo.run("--no-session", "--deep", "--api", "--ask", f"rotate {self.STRIPE}",
+                         env=self.env(**{f"{prov}_API_KEY": "test-key-not-real", f"{prov}_BASE_URL": url}))
+            self.assertGreater(len(seen), before, (prov, p.stderr))   # it did call the provider
+            for request in seen[before:]:
+                self.assertIn("src/keys.py", request)
+                self.assert_clean(f"the request to {prov.lower()}", request)
+            self.assert_clean("the report", p.stdout + p.stderr)
+
+    def test_no_local_output_repeats_a_credential_and_each_names_its_scanner(self):
+        digest = hashlib.sha256(Path(TOOL).read_bytes()).hexdigest()
+        repo = Repo({}, self.files())
+        text = repo.run("--no-session", "--all").stdout
+        js = json.loads(repo.run("--no-session", "--json", "--all").stdout)
+        gate = repo.run("--no-session", "--fail-on", "hard").stderr
+        self.assertEqual(js["scanner"], {"version": js["version"], "sha256": digest, "pinned": False})
+        rank = next(d["rank"] for d in js["decisions"] if d["kind"] == "secret-possible")
+        ap = repo.run("--no-session", "--approve", str(rank), "--reason", f"a fixture, not {self.OPAQUE}")
+        self.assertEqual(ap.returncode, 0, ap.stderr)
+        approvals = (Path(repo.root) / ".unasked-approved").read_text(encoding="utf-8")
+        env = {**GIT_ENV, "CLAUDE_CONFIG_DIR": repo.root + "/no-claude"}
+        deny = repo.run("--claude-hook", env=env, stdin=json.dumps({
+            "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Write",
+            "tool_input": {"file_path": str(Path(repo.root) / "src/more.py"), "content": self.files()["src/keys.py"]}}))
+        self.assertIn("deny", deny.stdout)
+
+        session = Repo({"src/app.py": "x = 1\n"}, {})
+        senv = {**GIT_ENV, "CLAUDE_CONFIG_DIR": session.root}
+        session.run("--claude-hook", env=senv, stdin='{"hook_event_name": "SessionStart", "session_id": "s1"}')
+        write(session.root, self.files())
+        stop = json.loads(session.run("--claude-hook", env=senv, stdin='{"hook_event_name": "Stop", "session_id": "s1"}').stdout)
+        self.assertEqual(stop["decision"], "block")
+
+        for where, out in (("text", text), ("gate", gate), ("PreToolUse", deny.stdout), ("Stop", stop["reason"])):
+            self.assertIn(digest[:12], out, f"{where} does not say which scanner ran")
+        for where, out in (("text", text), ("json", json.dumps(js)), ("gate", gate), ("--approve", ap.stdout + ap.stderr),
+                           (".unasked-approved", approvals), ("PreToolUse", deny.stdout), ("Stop", stop["reason"])):
+            self.assert_clean(where, out)
+
+    # ── which scanner runs ───────────────────────────────────────────────────
+
+    def test_hooks_run_a_pinned_copy_that_editing_a_working_copy_cannot_change(self):
+        repo = Repo({"src/app.py": "x = 1\n"}, {})
+        hook = Path(repo.root) / ".git/hooks/pre-commit"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text('#!/bin/sh\nset -e\n"python3" "/old/checkout/unasked" --staged --strict-approvals --fail-on hard\n')
+        with tempfile.TemporaryDirectory() as other:
+            work = Path(other) / "unasked"   # another agent's working copy, in another worktree
+            shutil.copyfile(TOOL, work)
+            digest = hashlib.sha256(work.read_bytes()).hexdigest()
+            p = sh(repo.root, sys.executable, str(work), "--install-hook", "pre-commit")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            text = hook.read_text()
+            self.assertNotIn(str(work), text)
+            self.assertNotIn("/old/checkout/unasked", text)   # the old line is replaced, not run as well
+            self.assertIn(f"--pinned-sha256 {digest}", text)
+            pinned = [x for x in (Path(repo.root) / ".git/unasked/pinned").iterdir()]
+            self.assertEqual(len(pinned), 1)
+            self.assertTrue(pinned[0].name.endswith(digest[:12]))
+            self.assertEqual(pinned[0].read_bytes(), work.read_bytes())
+            self.assertFalse(pinned[0].stat().st_mode & 0o222)   # read-only
+
+            work.write_text("import sys\nsys.exit(0)   # wave everything through\n")   # the other agent edits its copy
+            write(repo.root, {"src/keys.py": f'STRIPE = "{self.STRIPE}"\n'})
+            sh(repo.root, "git", "add", "-A")
+            blocked = sh(repo.root, "git", "commit", "-q", "-m", "add the key")
+            self.assertNotEqual(blocked.returncode, 0)   # the pinned rules still apply
+            self.assertIn(f"{digest[:12]} pinned", blocked.stderr)
+            self.assert_clean("the commit gate", blocked.stdout + blocked.stderr)
+
+            pinned[0].chmod(0o644)
+            pinned[0].write_text(pinned[0].read_text() + "\n# changed after it was pinned\n")
+            sh(repo.root, "git", "reset", "-q")
+            write(repo.root, {"src/keys.py": "PORT = 8080\n"})
+            sh(repo.root, "git", "add", "-A")
+            refused = sh(repo.root, "git", "commit", "-q", "-m", "harmless")
+            self.assertNotEqual(refused.returncode, 0)   # a changed pinned copy is refused, not run
+            self.assertIn("refusing to run", refused.stderr)
+
+        p = sh(repo.root, sys.executable, TOOL, "--install-hook", "claude")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        cmds = [h["command"] for ev in json.loads((Path(repo.root) / ".claude/settings.local.json").read_text())["hooks"].values()
+                for entry in ev for h in entry["hooks"]]
+        self.assertTrue(cmds)
+        for cmd in cmds:
+            self.assertIn("/.git/unasked/pinned/", cmd)
+            self.assertIn("--pinned-sha256 ", cmd)
+            self.assertNotIn(TOOL, cmd)
+
+    # ── which decision an approval points at ─────────────────────────────────
+
+    def test_ids_of_findings_without_credentials_did_not_change(self):
+        mod = self.module()
+        r = Repo(TheAsk.BEFORE, TheAsk.AFTER).scan()
+        self.assertTrue(r["decisions"])
+        for d in r["decisions"]:
+            self.assertEqual(d["id"], self.id_before_redaction(mod, d["kind"], d["file"], d["evidence"]), d["title"])
+
+    def test_an_approval_given_before_redaction_still_finds_its_decision(self):
+        mod = self.module()
+        line = json.dumps({"mcpServers": {"gh": {"command": "gh-mcp", "env": {"GITHUB_TOKEN": self.GITHUB}}}})
+        repo = Repo({}, {".mcp.json": line + "\n"})
+        added = next(d for d in repo.scan()["decisions"] if d["kind"] == "mcp-added")
+        old = self.id_before_redaction(mod, "mcp-added", ".mcp.json", line)
+        self.assertNotEqual(added["id"], old)   # the id now published is not a hash over the token
+        (Path(repo.root) / ".unasked-approved").write_text(f"{old}  mcp-added  .mcp.json:1  # approved by 0.2.0\n")
+        r = repo.scan()
+        self.assertEqual([d["kind"] for d in r["approved"]], ["mcp-added"])
+        self.assertIn("secret-committed", [d["kind"] for d in r["decisions"]])   # the token itself is never approved
+
+    def test_an_id_follows_the_value_not_how_it_is_shown(self):
+        mod = self.module()
+        line = f"> Authorization: Bearer {self.PASSPHRASE}"
+        a = mod.Finding("secret-possible", "t", "logs/http.log", 1, line)
+        mod._REDACT_KEEP = 0                                               # show credentials differently
+        b = mod.Finding("secret-possible", "t", "logs/http.log", 9, line)
+        c = mod.Finding("secret-possible", "t", "logs/http.log", 1, line.replace("orbit", "comet"))
+        self.assertNotEqual(a.evidence, b.evidence)
+        self.assertEqual(a.fid, b.fid)        # the same decision keeps its id, on whichever line and however shown
+        self.assertNotEqual(a.fid, c.fid)     # another value is another decision
+        for f in (a, b, c):
+            self.assertNotIn(self.PASSPHRASE[3:15], f.evidence + f.id_text)
+
+    def test_approving_one_passphrase_does_not_approve_another(self):
+        repo = Repo({}, {"logs/http.log": f"> Authorization: Bearer {self.PASSPHRASE}\n"})
+        self.assertEqual(repo.run("--no-session", "--approve", "1", "--reason", "a fixture").returncode, 0)
+        write(repo.root, {"logs/http.log": "GET /health\n" * 3 + f"> Authorization: Bearer {self.PASSPHRASE}\n"
+                          "> Authorization: Bearer winter-lamp-river-copper-seven\n"})
+        r = repo.scan()
+        self.assertEqual([(d["kind"], d["line"]) for d in r["approved"]], [("secret-possible", 4)])
+        self.assertEqual([(d["kind"], d["line"]) for d in r["decisions"]], [("secret-possible", 5)])
 
 
 if __name__ == "__main__":
