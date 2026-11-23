@@ -3345,6 +3345,80 @@ class FoundByUsingIt(unittest.TestCase):
         r = Repo({}, {"logs/api-trace.log": log}).scan()
         found = sorted(d["line"] for d in r["decisions"] if d["kind"] == "secret-committed")
         self.assertEqual(found, [1, 2, 3, 4], r["decisions"])
+        self.assertEqual([d["line"] for d in r["decisions"] if d["kind"] == "secret-possible"], [5])
+
+    def test_unquoted_bearer_headers_in_logs_are_found(self):
+        uuid, hexed = "550e8400-e29b-41d4-a716-446655440000", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
+        real = [f"> Authorization: Bearer {self.OPAQUE}",                          # as curl -v prints it
+                f"authorization: bearer {hexed}",                                  # HTTP/2 lower case
+                f"$ curl -H 'Authorization: Bearer {uuid}' https://api.test/v1",   # a command echoed into a log
+                f"headers={{Authorization=Bearer {self.OPAQUE}}}",                 # a key=value logger
+                f"< Proxy-Authorization: Bearer {self.OPAQUE}"]
+        # Built from words or one kind of character: a fixture, or a passphrase. Not dropped: shown for a person.
+        written = ["> Authorization: Bearer moat003-gate-bearer-one-two-ab",
+                   "> Authorization: Bearer testtokenforthelocalserver",
+                   "> Authorization: Bearer correct-horse-battery-staple-orbit"]
+        not_credentials = [
+            "> Authorization: Bearer <token>",
+            "> Authorization: Bearer $API_TOKEN",
+            "> Authorization: Bearer ${API_TOKEN}",
+            "> Authorization: Bearer [REDACTED]",
+            "> Authorization: Bearer REDACTED_REDACTED_REDACTED",
+            'request {"Authorization": "Bearer REDACTED_REDACTED_REDACTED"}',
+            "> Authorization: Bearer " + "*" * 32,
+            f"> Authorization: Bearer {hexed[:24]}****",                            # masked by the logger
+            "> Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",       # truncated by the logger
+            "401: missing Authorization: Bearer token required for this endpoint"]
+        r = Repo({}, {"logs/http.log": "\n".join(real + written + not_credentials) + "\n"}).scan()
+        by_kind = {k: [d["line"] for d in r["decisions"] if d["kind"] == k] for k in ("secret-committed", "secret-possible")}
+        self.assertEqual(by_kind["secret-committed"], list(range(1, len(real) + 1)), r["decisions"])
+        self.assertEqual(by_kind["secret-possible"], list(range(len(real) + 1, len(real) + len(written) + 1)), r["decisions"])
+        self.assertEqual(len(r["decisions"]), len(real) + len(written), r["decisions"])
+        evidence = " ".join(d["evidence"] for d in r["decisions"])
+        for token in (self.OPAQUE, hexed, uuid, "correct-horse-battery-staple-orbit"):
+            self.assertNotIn(token[3:15], evidence)   # a finding must not repeat the token it found
+
+    def test_a_bearer_value_built_from_words_waits_for_a_person(self):
+        # A passphrase-style token and a test fixture look the same. unasked shows it, blocks a hard gate on it,
+        # and lets a person, not the ask or the model, say which it is.
+        repo = Repo({}, {"logs/http.log": "> Authorization: Bearer correct-horse-battery-staple-orbit\n"})
+        r = repo.scan(ask="add the HTTP trace log with the bearer token")
+        self.assertEqual([(d["kind"], d["tier"]) for d in r["decisions"]], [("secret-possible", "hard")], r)
+        self.assertEqual(repo.run("--no-session", "--fail-on", "hard").returncode, 1)
+        ap = repo.run("--no-session", "--approve", "1", "--reason", "fixture from the auth tests")
+        self.assertEqual(ap.returncode, 0, ap.stderr)
+        self.assertEqual(repo.run("--no-session", "--fail-on", "hard").returncode, 0)
+        self.assertEqual([d["kind"] for d in repo.scan()["approved"]], ["secret-possible"])
+
+    def test_no_output_repeats_a_credential(self):
+        stripe = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2"
+        github = "ghp_" + "Q7fLx2mN8vR4tY6wB1cZ3kH9Mf3Tq9Lx2Vb7"
+        pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "Zq8vN2kLm4Rt7Xw1Yb6Pc3HdQ9sT"
+        pem = "-----BEGIN " + "PRIVATE KEY-----"
+        files = {
+            "src/keys.py": f'KEYS = {{"stripe": "{stripe}", "github": "{github}"}}\n',          # two on one line
+            "src/sa.py": f'SA = {{"private_key": "{pem}\\n{pem_body}\\n-----END PRIVATE KEY-----\\n"}}\n',
+            "deploy/key.pem": f"{pem}\n{pem_body}\n-----END PRIVATE KEY-----\n",
+            "logs/http.log": (f"> Authorization: Bearer {self.OPAQUE} cookie={github}\n"
+                              f'request {{"Authorization": "Bearer {self.JWT}"}}\n'),
+            ".mcp.json": json.dumps({"mcpServers": {"gh": {"command": "gh-mcp", "env": {"GITHUB_TOKEN": github}}}}) + "\n",
+        }
+        repo = Repo({}, files)
+        outputs = {"text": repo.run("--no-session", "--all").stdout,
+                   "json": repo.run("--no-session", "--json", "--all").stdout,
+                   "gate": repo.run("--no-session", "--fail-on", "hard").stderr,
+                   "deep prompt": repo.run("--no-session", "--show-prompt").stdout}
+        self.assertIn("secret-committed", outputs["json"])
+        self.assertIn("deploy/key.pem", outputs["deep prompt"])
+        for name, out in outputs.items():
+            for secret in (stripe, github, pem_body, self.OPAQUE, self.JWT):
+                self.assertNotIn(secret[3:15], out, f"{name} output repeats {secret[:3]}…")
+        env = {**GIT_ENV, "CLAUDE_CONFIG_DIR": repo.root + "/no-claude"}
+        p = repo.run("--claude-hook", env=env, stdin=json.dumps({
+            "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Write",
+            "tool_input": {"file_path": str(Path(repo.root) / "src/more.py"), "content": files["src/keys.py"]}}))
+        self.assertIn("deny", p.stdout)
+        self.assertNotIn(stripe[3:15], p.stdout + p.stderr)
 
     def test_provider_keys_are_found_whatever_the_name_says(self):
         stripe = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2"

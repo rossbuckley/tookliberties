@@ -41,6 +41,8 @@ KINDS = {
         "Once this runs the data is gone; reverting the code does not bring it back."),
     "secret-committed": (90, "hardcoded credentials",
         "A credential in git history has to be rotated; deleting the line later does not un-leak it."),
+    "secret-possible": (72, "possible credentials",
+        "Built from words, so it may be a test fixture or a passphrase; if it is a real token it has to be rotated. Only a person can say which."),
     "infra-removed": (88, "cloud resources removed",
         "Applying this destroys the resource and whatever it holds."),
     "agent-poisoned": (84, "dangerous agent instructions",
@@ -191,7 +193,9 @@ class Finding:
         if self.score < 0:
             self.score = base_score
         self.why = self.why or base_why
-        self.short = self.short or self.title
+        # Whatever found it, a finding never repeats a credential: not in the report, the JSON, a gate or a hook.
+        self.title, self.evidence = _redact(self.title), _redact(self.evidence)
+        self.short = _redact(self.short) or self.title
 
     @property
     def fid(self) -> str:
@@ -1512,10 +1516,27 @@ _ENV_REF = re.compile(r"(?i:env:)[A-Za-z_][A-Za-z0-9_]*|\$\{?[A-Z_][A-Z0-9_]*\}?
 # `EXPECTED_TOKEN_SHA256 = "<64 hex>"`: a digest, which is what you keep so that you do not have to keep the secret.
 _DIGEST_NAME = re.compile(r"(?i)(?:sha-?(?:1|224|256|384|512)|md5|hash|digest|checksum|fingerprint)\W*$")
 _DIGEST_HEX_LENGTHS = {32, 40, 56, 64, 96, 128}
-# `moat003-test-bearer-one-two`: three or more lower-case words or short numbers joined by - _ or . -- written by a
-# person, not generated. A UUID, base64 or hex token never has this shape.
+# `moat003-test-bearer-one-two`, `correct-horse-battery-staple`: three or more lower-case words or short numbers
+# joined by - _ or . -- the shape of a test fixture or a passphrase. A UUID, base64 or hex token does not have it.
 _WORD_SEG = r"(?:[a-z]{2,}\d*|\d{1,4})"
 _WORD_BUILT = re.compile(rf"{_WORD_SEG}(?:[-_.]{_WORD_SEG}){{2,}}")
+# `> Authorization: Bearer <token>` as curl -v prints it, `authorization: bearer …` (HTTP/2), `-H 'Authorization:
+# Bearer …'`, `Authorization=Bearer …`. A value cut short by `****`, `...` or `…` is the logger masking it.
+_BEARER_HEADER = re.compile(
+    r"(?i)\bauthorization['\"]?\s*[:=]\s*['\"]?bearer\s+([A-Za-z0-9_\-.~+/]{20,}={0,2})(?![A-Za-z0-9_\-.~+/=*…])")
+
+
+def _bearer_shape(v: str) -> str:
+    """How a bearer value was made. "generated": random, as real tokens are (base64, hex, a UUID, a JWT).
+    "written": built from words or of one kind of character -- a test fixture or a passphrase, which look the
+    same, so a person has to say which. "": no credential at all (a placeholder, or a value the logger cut short)."""
+    if _PLACEHOLDER.search(v) or ".." in v:
+        return ""
+    classes = sum(bool(re.search(p, v)) for p in ("[a-z]", "[A-Z]", "[0-9]"))
+    if not classes:
+        return ""
+    return "written" if classes < 2 or _WORD_BUILT.fullmatch(v) else "generated"
+
 _TOKEN_COUNTS = {
     ("max", "tokens"), ("min", "tokens"), ("max", "token"), ("min", "token"), ("num", "tokens"),
     ("input", "tokens"), ("output", "tokens"), ("prompt", "tokens"), ("completion", "tokens"),
@@ -1592,7 +1613,49 @@ def _is_secret_name(name: str, val: str = "") -> bool:
     return True
 
 
+# `"private_key": "-----BEGIN PRIVATE KEY-----\nMIIE…"`: a key written on one line, as in a service account JSON.
+_PK_INLINE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(.+?)(?=-----END|$)")
+
+
+def _redact(text: str) -> str:
+    """`text` with every value unasked recognises as a credential cut to its first three characters, so that
+    no report, hook message or --deep payload repeats the key it is about."""
+    if not text:
+        return text
+    spans = [m.span(1 if m.group(1) else 2) for m in _SECRET_TOKEN.finditer(text) if m.group(1) or m.group(2)]
+    spans += [m.span(1) for m in _BEARER_HEADER.finditer(text)]
+    spans += [m.span(1) for m in _PK_INLINE.finditer(text)]
+    spans += [m.span(2) for m in _SECRET_ASSIGN.finditer(text) if _is_secret_name(m.group(1), m.group(2))]
+    merged = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out, prev = [], 0
+    for a, b in merged:
+        out.append(text[prev:a] + text[a:a + 3] + "•" * 6)
+        prev = b
+    return "".join(out) + text[prev:]
+
+
+def _redact_diff(lines) -> list:
+    """A diff as --deep sends it and --show-prompt prints it: credentials cut short, private key bodies left out."""
+    out, in_key = [], False
+    for ln in lines:
+        if in_key:
+            if "-----END" not in ln:
+                out.append(ln[:1] + "[private key line left out]")
+                continue
+            in_key = False
+        elif re.search(r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*$", ln):
+            in_key = True
+        out.append(_redact(ln))
+    return out
+
+
 def _mask(text, secret):
+    text = _redact(text)   # first, while a private key's body still follows its BEGIN line
     return text.replace(secret, secret[:3] + "•" * 6) if secret else text
 
 
@@ -1608,16 +1671,25 @@ def d_security(c: Change):
     for f in c.files:
         if is_dump(f.path) and not is_noise(f.path) and not is_test(f.path):
             for l in f.lines("+"):   # a log or data dump: the one thing worth finding in it is a live key
-                # ...or a random one: a quoted `"Bearer …"` counts unless its value is built from words, like the
-                # `moat003-test-bearer-…` a failing assertion echoes. Real tokens are random (base64, hex, a UUID,
-                # a JWT); hand-written fixtures are words.
-                m = next((x for x in _SECRET_TOKEN.finditer(l.text)
-                          if not x.group(2) or _SECRET_TOKEN.match(x.group(2))
-                          or not _WORD_BUILT.fullmatch(x.group(2))), None)
-                if m:
-                    near = l.text[max(0, m.start() - 60):m.end() + 20]
-                    yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
-                                  _mask(near, m.group(0)), short="live key")
+                # ...or a bearer token, quoted (`"Bearer …"`) or in a header (`Authorization: Bearer …`). A generated
+                # value is a credential. One built from words, like the `moat003-test-bearer-…` a failing assertion
+                # echoes, may be a fixture or a passphrase: shown as a possible credential for a person, not dropped.
+                cands = [(x, x.group(0), "generated" if not x.group(2) or _SECRET_TOKEN.match(x.group(2))
+                          else _bearer_shape(x.group(2))) for x in _SECRET_TOKEN.finditer(l.text)]
+                cands += [(x, x.group(1), "generated" if _SECRET_TOKEN.match(x.group(1)) else _bearer_shape(x.group(1)))
+                          for x in _BEARER_HEADER.finditer(l.text)]
+                hit = next((c for c in cands if c[2] == "generated"), None) or next((c for c in cands if c[2]), None)
+                if hit:
+                    m, secret, shape = hit
+                    red = _mask(l.text, secret)
+                    at = max(0, red.find(secret[:3] + "•"))
+                    near = red[max(0, at - 60):at + 40]
+                    if shape == "generated":
+                        yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
+                                      near, short="live key")
+                    else:
+                        yield Finding("secret-possible", "Possible credential: a bearer value built from words",
+                                      f.path, l.new, near, short="bearer value")
             continue
         if not is_app_code(f.path):
             continue
@@ -4616,12 +4688,12 @@ def deep_payload(c: Change, ask, findings: list, budget: int):
     for f in c.files:
         if is_noise(f.path) or f.binary:
             continue
-        chunk = "\n".join(f.raw)
+        chunk = "\n".join(_redact_diff(f.raw))   # the model is told a key was committed, never given the key
         if used + len(chunk) > budget:
             left_out.append(f.path); continue
         parts.append(chunk); used += len(chunk)
     cands = "\n".join(f"[{i}] {x.kind}: {x.title} ({x.file}:{x.line})" for i, x in enumerate(findings, 1)) or "(none)"
-    payload = (f"<ask>\n{ask.text if ask else '(no ask available)'}\n</ask>\n\n<candidates>\n{cands}\n</candidates>\n\n"
+    payload = (f"<ask>\n{_redact(ask.text) if ask else '(no ask available)'}\n</ask>\n\n<candidates>\n{cands}\n</candidates>\n\n"
                + (f"<not_shown>\nToo large to include; do not guess about these files: {', '.join(left_out)}\n</not_shown>\n\n" if left_out else "")
                + "<diff>\n" + "\n".join(parts) + "\n</diff>\n")
     return payload, left_out
@@ -4849,8 +4921,8 @@ def deep_pass(c: Change, ask, findings: list, model: str, budget: int, timeout: 
     for f in c.files:
         for h in f.hunks:
             for l in h:
-                if l.sign != " " and len(norm(l.text)) > 2:
-                    index.setdefault(f.path, []).append((norm(l.text), l))
+                if l.sign != " " and len(norm(l.text)) > 2:   # the model quotes the line as it was sent: redacted
+                    index.setdefault(f.path, []).append((norm(_redact(l.text)), l))
     added, unverified = [], 0
     for d in (data.get("decisions") or [])[:20]:
         path, quote = str(d.get("file", "")), norm(str(d.get("quote", "")).lstrip("+-"))
