@@ -5625,8 +5625,11 @@ _PROTECTED_SHELL_PATH = re.compile(
     rf"\.github[\w*?\[\]-]*/vendor[\w*?\[\]-]*/unask{_GLOB_TAIL})",
     re.I,
 )
-_READONLY_PROGS = {"cat", "head", "tail", "less", "wc", "stat", "ls", "rg", "grep", "egrep", "fgrep", "file"}
-_GIT_READONLY_SUBCMDS = {"diff", "status", "log", "show", "blame", "ls-files"}
+_GIT_READONLY_SUBCMDS = {
+    "diff", "status", "log", "show", "blame", "ls-files", "rev-parse", "cat-file", "ls-tree", "rev-list",
+    "for-each-ref", "show-ref", "describe", "shortlog", "check-ignore", "check-attr", "count-objects", "merge-base",
+    "name-rev",
+}
 _SHELL_INTERPS = {"sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh"}
 _DB_CLIS = {"psql", "sqlite3", "mysql", "mariadb", "cockroach", "duckdb", "mongosh", "mongo", "redis-cli"}
 _PROTECTED_ENV_VARS = {
@@ -6170,32 +6173,458 @@ def _mcp_obj_block_reason(mcp_obj, rel: str) -> str:
 
 
 # ── reading protected files is not changing them ────────────────────────────
-# Approvals, hook configs and transcripts must not be changed by an agent, but agents read them all the
-# time. Two things used to make a read look like a write: a harmless redirect (`2>&1`, `2>/dev/null`),
-# and a Python script on a heredoc, whose lines were checked as if each were a shell command. A script
-# counts as read-only only if it parses and uses nothing that can write, delete, run a program or
-# reach for a name the check cannot see (getattr, eval, dunders, unknown modules).
+# Approvals, hook configs and transcripts must not be changed by an agent, but agents read them all the time. A
+# command that names one is allowed when it can be seen not to change it: its redirects write somewhere else, its
+# program only reads (with the options it was given), and nothing later in the same command runs or acts on what it
+# printed. Python given on the command line counts as reading only if it parses and uses nothing that can write,
+# delete, run a program or reach for a name the check cannot see (getattr, eval, dunders, unknown modules). Other
+# interpreters' code cannot be read here, so naming a protected path in one is a no.
+#
+# The guard sees one command at a time, and the paths it names. A path built while the command runs, or carried in
+# a file from one command to the next, was never visible to it and still is not.
 
-_HARMLESS_REDIRECT = re.compile(r"^(?:&\d*-?|/dev/(?:null|stdout|stderr|tty))$")
+_PROTECTED_WHAT = "approvals, safety hook configurations and agent transcripts are the user's to change"
 
 
-def _redirects_to_a_file(seg_unquoted: str) -> bool:
-    s = seg_unquoted
-    for m in re.finditer(r">", s):
-        p = m.start()
-        if p > 0 and s[p - 1] == ">":
-            continue   # second half of >>
-        if p > 0 and s[p - 1] == "<":
-            return True   # <> opens for writing
-        q = p + 1
-        if q < len(s) and s[q] in ">|":
-            q += 1
-        target = re.match(r"\s*([^\s;|<>]*)", s[q:]).group(1)
-        if target.startswith("&") and p > 0 and s[p - 1] == "&":
-            return True
-        if not _HARMLESS_REDIRECT.match(target):
+def _shell_words(seg: str, known: dict = None) -> tuple:
+    """Split one simple command as the shell would, without running anything. Returns (words, redirects, dynamic):
+    the words with quotes removed and redirections taken out; each redirection as (operator, target, target is
+    dynamic); and whether any word's value cannot be known here (an unknown variable, a $(...) or `...`, a glob or
+    brace expansion). Variables in `known` are expanded, and so is a leading ~."""
+    known = known or {}
+    words, redirs, dynamic = [], [], False
+    n = len(seg)
+
+    def dollar(i):
+        if seg[i] == "`":
+            j = i + 1
+            while j < n and seg[j] != "`":
+                j += 2 if seg[j] == "\\" else 1
+            return seg[i:j + 1], j + 1, True
+        if seg.startswith("$(", i):
+            end = _extract_dollar_paren(seg, i + 2)[1]
+            return seg[i:end], end, True
+        m = re.match(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))", seg[i:])
+        if m:
+            name = m.group(1) or m.group(2)
+            return (known[name], i + m.end(), False) if name in known else (m.group(0), i + m.end(), True)
+        if seg.startswith("${", i):
+            j = seg.find("}", i)
+            j = n - 1 if j < 0 else j
+            return seg[i:j + 1], j + 1, True
+        if i + 1 < n and (seg[i + 1].isdigit() or seg[i + 1] in "@*#?$!-"):
+            return seg[i:i + 2], i + 2, True
+        return "$", i + 1, False
+
+    def word(i):
+        buf, bare, dyn, start = [], [], False, i
+        while i < n and seg[i] not in " \t\r\n<>|;&()":
+            ch = seg[i]
+            if ch == "\\":
+                if seg[i + 1:i + 2] != "\n":   # a backslash-newline joins lines
+                    buf.append(seg[i + 1:i + 2])
+                i += 2
+            elif ch == "'":
+                j = seg.find("'", i + 1)
+                j = n if j < 0 else j
+                buf.append(seg[i + 1:j])
+                i = j + 1
+            elif ch == '"':
+                i += 1
+                while i < n and seg[i] != '"':
+                    if seg[i] == "\\" and i + 1 < n:
+                        buf.append(seg[i + 1] if seg[i + 1] in '$`"\\' else seg[i:i + 2])
+                        i += 2
+                    elif seg[i] in "$`":
+                        text, i, d = dollar(i)
+                        buf.append(text)
+                        dyn |= d
+                    else:
+                        buf.append(seg[i])
+                        i += 1
+                i += 1
+            elif ch in "$`":
+                text, i, d = dollar(i)
+                buf.append(text)
+                bare.append("$")
+                dyn |= d
+            elif ch == "~" and i == start and (i + 1 >= n or seg[i + 1] in "/ \t\r\n<>|;&()"):
+                buf.append(str(Path.home()))
+                i += 1
+            else:
+                buf.append(ch)
+                bare.append(ch)
+                i += 1
+        b = "".join(bare)
+        if re.search(r"[*?\[]|\{[^}]*(?:,|\.\.)|^~", b) or "__UNASKED_PROCSUB__" in b:
+            dyn = True
+        return "".join(buf), dyn, i
+
+    i = 0
+    while i < n:
+        if seg[i] in " \t\r\n()":
+            i += 1
+            continue
+        m = re.match(r"\d*(&>>?|>>|>\||>&|<<<|<<-|<<|<>|<&|>|<)", seg[i:])
+        if m:
+            op, i = m.group(1), i + m.end()
+            while i < n and seg[i] in " \t":
+                i += 1
+            target, d, i = word(i)
+            if op not in ("<<", "<<-"):   # a heredoc's delimiter is not a file
+                redirs.append((op, target, d))
+                dynamic |= d
+            continue
+        if seg[i] in "|;&":
+            i += 1
+            continue
+        w, d, i = word(i)
+        words.append(w)
+        dynamic |= d
+    return words, redirs, dynamic
+
+
+def _known_shell_vars(cmd: str) -> dict:
+    """Variables the command sets once, to a plain value, before it uses them (`S=/tmp/x; ls a > $S/b`), plus HOME
+    and TMPDIR from the environment when the command does not set them."""
+    def bare(name):   # NAME= , for NAME in, read NAME, export NAME ... but not $NAME or ${NAME}
+        return len(re.findall(r"(?<![\w${])" + re.escape(name) + r"\b(?!})", cmd))
+    known = {k: os.environ[k] for k in ("HOME", "TMPDIR") if os.environ.get(k) and not bare(k)}
+    for raw, _, _ in _split_shell_commands(cmd)[0]:
+        words, redirs, dyn = _shell_words(raw, known)
+        if dyn or redirs or not words or not all(re.match(r"[A-Za-z_]\w*=", w) for w in words):
+            continue
+        for w in words:
+            name, value = w.split("=", 1)
+            at = re.search(r"(?<![\w${])" + re.escape(name) + "=", cmd)
+            use = re.search(r"\$\{?" + re.escape(name) + r"\b", cmd)
+            if bare(name) == 1 and at and (not use or use.start() > at.start()):
+                known[name] = value
+    return known
+
+
+def _writes(op: str, target: str, dynamic: bool) -> bool:
+    """Whether a redirection opens a file for writing, as opposed to reading, copying a descriptor or /dev/null."""
+    if op in ("<", "<<<", "<&"):
+        return False
+    if op == ">&" and not dynamic and re.fullmatch(r"\d+-?|-", target):
+        return False
+    return dynamic or not re.fullmatch(r"/dev/(?:null|stdout|stderr|tty|fd/\d+)", target)
+
+
+def _names_protected(path: str, root: str) -> bool:
+    if _PROTECTED_SHELL_PATH.search(" " + path) or _PROTECTED_SHELL_PATH.search(" " + _norm_shell_path_text(path)):
+        return True
+    return not re.search(r"[*?\[$`]", path) and bool(_PROTECTED_HOOK_REL.search(_norm_repo_rel(path, root)))
+
+
+def _protected_mention(text: str, args: list, root: str) -> str:
+    """The first protected path a command names, or ''. An option with the path glued on counts (`-o.unasked-approved`)."""
+    for s in (text, _norm_shell_path_text(text)):
+        m = _PROTECTED_SHELL_PATH.search(s)
+        if m:
+            return m.group(0).lstrip(" \t\r\n\"'=/([{:")
+    for a in args:
+        if not a or "://" in a or a == "__UNASKED_PROCSUB__":
+            continue
+        if a.startswith("-"):
+            a = a.split("=", 1)[1] if "=" in a else a[2:] if re.match(r"-[A-Za-z].", a) else ""
+        if a and _names_protected(a, root):
+            return a
+    return ""
+
+
+_AGENT_DIR = re.compile(r"(?:^|/)(?:\.claude|\.codex|\.gemini|[._]agents?|\.git)$")
+
+
+def _protected_place(path: str, root: str) -> bool:
+    """A directory that is protected or holds protected files under short names (`cd .git && rm -rf hooks`)."""
+    return _names_protected(path, root) or bool(_AGENT_DIR.search(_norm_repo_rel(path, root).rstrip("/")))
+
+
+_READS_ANY_ARGS = {
+    "cat", "head", "tail", "wc", "stat", "ls", "grep", "egrep", "fgrep", "jq", "diff", "cmp", "comm", "du", "md5",
+    "md5sum", "shasum", "sha1sum", "sha256sum", "sha512sum", "cksum", "b2sum", "od", "hexdump", "strings", "cut", "nl",
+    "fold", "rev", "column", "tr", "paste", "basename", "dirname", "realpath", "readlink", "pwd", "which", "test", "[",
+    "[[", "true", "false", ":", "cd", "pushd", "popd",
+}
+_PRINTS_ITS_ARGS = {"echo", "printf"}
+_WRITES_FILES = {"rm", "rmdir", "unlink", "shred", "mv", "cp", "ln", "install", "rsync", "dd", "tee", "touch",
+                 "truncate", "chmod", "chown", "chgrp", "mkdir", "git"}
+_SAFE_ENV = re.compile(r"^(?:LC_[A-Z]+|LANG|LANGUAGE|TZ|NO_COLOR|FORCE_COLOR|CLICOLOR|TERM|COLUMNS|LINES)$")
+_FIND_ACTIONS = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+_AWKS = {"awk", "gawk", "mawk", "nawk"}
+
+
+def _has_option(args: list, longs=(), shorts: str = "") -> bool:
+    for a in args:
+        if a == "--":
+            return False
+        if a.startswith("--"):
+            if any(a == o or a.startswith(o + "=") for o in longs):
+                return True
+        elif a.startswith("-") and len(a) > 1 and any(c in a[1:] for c in shorts):
             return True
     return False
+
+
+def _positionals(args: list, takes_value: str = "") -> list:
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-") and len(a) > 1:
+            skip = len(a) == 2 and a[1] in takes_value
+        else:
+            out.append(a)
+    return out
+
+
+_SED_ADDR = r"(?:\d+(?:~\d+)?|\$|/(?:\\.|[^/\\\n])*/I?)"
+_SED_CMD = re.compile(
+    rf"[ \t]*(?:{_SED_ADDR}(?:[ \t]*,[ \t]*(?:{_SED_ADDR}|[+~]\d+))?)?[ \t]*!?[ \t]*"
+    r"(?:[pPdDqQ=lnNgGhHxz]"
+    r"|s(?P<d>[^\\\n \t])(?:\\.|(?!(?P=d))[^\n])*(?P=d)(?:\\.|(?!(?P=d))[^\n])*(?P=d)[gpiImM0-9]*"
+    r"|y(?P<e>[^\\\n \t])(?:\\.|(?!(?P=e))[^\n])*(?P=e)(?:\\.|(?!(?P=e))[^\n])*(?P=e))?"
+    r"[ \t]*(?:[;\n]|$)")
+
+
+def _sed_readonly(args: list) -> bool:
+    """sed that prints: no -i, no script file, and every command one that prints, deletes from its output or quits
+    (no w, W, e or r)."""
+    scripts, files, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-e", "--expression") and i + 1 < len(args):
+            scripts.append(args[i + 1])
+            i += 2
+        elif a.startswith("--expression="):
+            scripts.append(a.split("=", 1)[1])
+            i += 1
+        elif a in ("--quiet", "--silent", "--regexp-extended", "--separate", "--unbuffered", "--null-data",
+                   "--posix", "--debug", "--sandbox"):
+            i += 1
+        elif a == "--":
+            files += args[i + 1:]
+            break
+        elif a.startswith("--"):
+            return False   # --in-place, --file and anything unknown
+        elif a.startswith("-") and len(a) > 1:
+            flags = a[1:]
+            k = flags.find("e")
+            if set(flags[: k if k >= 0 else None]) - set("nErsuz"):
+                return False   # -i, -I, -f and the rest
+            if k < 0:
+                i += 1
+            elif flags[k + 1:]:
+                scripts.append(flags[k + 1:])
+                i += 1
+            elif i + 1 < len(args):
+                scripts.append(args[i + 1])
+                i += 2
+            else:
+                return False
+        else:
+            files.append(a)
+            i += 1
+    if not scripts:
+        if not files:
+            return False
+        scripts.append(files.pop(0))
+    for s in scripts:
+        j = 0
+        while j < len(s):
+            m = _SED_CMD.match(s, j)
+            if not m or m.end() == j:
+                return False
+            j = m.end()
+    return True
+
+
+def _awk_program(args: list) -> tuple:
+    """(program text, how it is given: 'inline', 'file' or 'unknown')."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-F", "-v") and i + 1 < len(args):
+            i += 2
+        elif a.startswith(("-F", "-v")) and len(a) > 2:
+            i += 1
+        elif a == "-f" or a.startswith(("-f", "--file")):
+            return "", "file"
+        elif a == "--":
+            i += 1
+            break
+        elif a.startswith("-") and len(a) > 1:
+            return "", "unknown"   # gawk's -e, -i, -l ... load or run more than the program shown
+        else:
+            break
+    return (args[i], "inline") if i < len(args) else ("", "unknown")
+
+
+def _awk_readonly(args: list) -> bool:
+    text, how = _awk_program(args)
+    return how == "inline" and not re.search(r"system|getline|close|[|>]", text)
+
+
+def _git_readonly(args: list) -> bool:
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i]
+        if a in ("-C", "--git-dir", "--work-tree", "--namespace"):
+            i += 2
+        elif a.startswith(("--git-dir=", "--work-tree=", "--namespace=")) or a in (
+                "--no-pager", "-P", "--bare", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"):
+            i += 1
+        else:
+            return False   # -c, --config-env and --exec-path can make any subcommand run a program
+    if i >= len(args):
+        return False
+    sub, rest = args[i], args[i + 1:]
+    if any(a.startswith("--output") or a == "-o" for a in rest):
+        return False
+    if sub in _GIT_READONLY_SUBCMDS:
+        return True
+    if sub == "fsck":
+        return "--lost-found" not in rest
+    if sub == "grep":
+        return not any(a.startswith(("-O", "--open-files-in-pager")) for a in rest)
+    if sub in ("stash", "worktree"):
+        return rest[:1] == ["list"] or (sub == "stash" and rest[:1] == ["show"])
+    if sub == "reflog":
+        return not rest or rest[0] == "show" or rest[0].startswith("-")
+    return False
+
+
+def _python_readonly(args: list, redirs: list) -> bool:
+    """python -c with code that only reads, or python reading its script from an empty stdin (where a heredoc that
+    only reads was taken out)."""
+    for n, a in enumerate(args):
+        if a == "-c":
+            return n + 1 < len(args) and _readonly_python(args[n + 1])
+        if a == "-":
+            break
+        if a not in _PY_SAFE_FLAGS:
+            return False
+    return any(op == "<" and t == "/dev/null" for op, t, _ in redirs)
+
+
+def _python_runs_a_file(args: list) -> bool:
+    """python script.py or python -m module: the code is in a file, not on the command line."""
+    for a in args:
+        if a in ("-m",) or (not a.startswith("-")):
+            return True
+        if a in ("-c", "-"):
+            return False
+    return False
+
+
+def _shell_c_only(args: list) -> bool:
+    """sh -c 'script' with nothing after the script: the script's commands are each checked on their own. A shell
+    inside the script is not followed, so that is a no."""
+    for n, a in enumerate(args):
+        if re.fullmatch(r"-[eluvx]*c[eluvx]*", a):
+            return n + 2 == len(args) and not re.search(r"\b(?:ba|z|da|k|a|c|tc)?sh\b|\beval\b|\bsource\b", args[n + 1])
+        if a not in ("-e", "-l", "-u", "-v", "-x", "--login", "--norc", "--noprofile"):
+            return False
+    return False
+
+
+def _readonly_command(env: dict, prog: str, args: list, dynamic: bool, redirs: list) -> bool:
+    """True when this command, with these options, can be seen to change no file itself."""
+    if not prog or not all(_SAFE_ENV.match(k) or (k in ("PAGER", "GIT_PAGER") and v == "cat") for k, v in env.items()):
+        return False   # PYTHONPATH, LD_PRELOAD, LESSOPEN, GIT_EXTERNAL_DIFF ... make a reader run something else
+    b = os.path.basename(prog)
+    if b in _READS_ANY_ARGS:
+        return True
+    if b in _PRINTS_ITS_ARGS:
+        return not any(_writes(*r) for r in redirs)   # what it writes is its own words
+    if dynamic:
+        return False   # an option known only when it runs could be one that writes
+    if b == "file":
+        return not _has_option(args, ("--compile",), "C")
+    if b == "rg":
+        return not _has_option(args, ("--pre",))
+    if b == "less":
+        return not (_has_option(args, ("--log-file", "--LOG-FILE"), "oO") or any(a.startswith("+") for a in args))
+    if b == "sort":
+        return not _has_option(args, ("--output", "--temporary-directory", "--compress-program"), "oT")
+    if b == "uniq":
+        return len(_positionals(args, "fsw")) <= 1   # a second name is where it writes
+    if b == "tree":
+        return not _has_option(args, (), "o")
+    if b == "find":
+        return not any(a in _FIND_ACTIONS for a in args)
+    if b == "sed":
+        return _sed_readonly(args)
+    if b in _AWKS:
+        return _awk_readonly(args)
+    if b == "git":
+        return _git_readonly(args)
+    if _PY_PROG.search(b):
+        return _python_readonly(args, redirs)
+    if b in _SHELL_INTERPS:
+        return _shell_c_only(args)
+    return False
+
+
+_CODE_RUNNERS = {"node", "nodejs", "deno", "bun", "ruby", "perl", "php", "lua", "luajit", "tclsh", "osascript",
+                 "rscript", "pwsh", "julia"}
+_TAKES_INPUT_AS_CODE = {"eval", "source", ".", "read", "mapfile", "readarray", "while", "until", "for", "select",
+                        "if", "case", "do", "then", "else", "elif", "xargs", "parallel", "patch"}
+
+
+def _acts_on_input(seg: str) -> bool:
+    """Whether what is piped into this command could be run, or used as the names of files to change: a shell,
+    xargs, a loop, code given inline. A script in a file is not counted; its code is no more visible than before."""
+    words, redirs, dynamic = _shell_words(seg)
+    env, prog, args = _unwrap_shell_tokens(words)
+    b = os.path.basename(prog).lower()
+    k = words.index(prog) if prog in words else 0
+    if any(os.path.basename(w) in ("xargs", "parallel") for w in words[:k]):
+        return b in _SHELL_INTERPS or not _readonly_command(env, prog, args, dynamic, redirs)
+    if b in _TAKES_INPUT_AS_CODE or b in _SHELL_INTERPS:
+        return True
+    if _PY_PROG.search(b):
+        return not (_python_runs_a_file(args) or _python_readonly(args, redirs))
+    if b in _CODE_RUNNERS:
+        for a in args:
+            if a in ("--eval", "--print", "-Command", "eval") or re.fullmatch(r"-[A-Za-z]*[eEpnrc][A-Za-z]*", a):
+                return True
+            if not a.startswith("-"):
+                return False
+        return True
+    if b in _AWKS:
+        return _awk_program(args)[1] != "file" and not _awk_readonly(args)
+    if b == "sed":
+        return not _sed_readonly(args)
+    if b == "git":
+        return _git_subcommand(args)[1] in ("apply", "am")
+    return False
+
+
+def _protected_segment_block(words: list, redirs: list, dynamic: bool, seen: str) -> tuple:
+    """(why a command that names a protected path may not run, or '' when it can be seen only to read;
+    the variables it sets, whose later uses name that path too)."""
+    for op, t, d in redirs:
+        if d and _writes(op, t, d):
+            return (f"unasked PreToolUse: a command that names `{clip(seen, 60)}` writes to `{clip(t, 60)}`, "
+                    "which is only known when it runs; write to a plain path instead."), []
+    while words and words[0] in ("do", "then", "else", "elif", "if", "while", "until", "!", "{"):
+        words = words[1:]
+    if words and all(re.match(r"[A-Za-z_]\w*=", w) for w in words):
+        return "", [w.split("=", 1)[0] for w in words]   # setting a variable writes nothing; its uses are checked
+    if len(words) >= 3 and words[0] in ("for", "select") and words[2] == "in":
+        return "", [words[1]]
+    env, prog, args = _unwrap_shell_tokens(words)
+    if _readonly_command(env, prog, args, dynamic, redirs):
+        return "", []
+    b = os.path.basename(prog)
+    if b in _WRITES_FILES or (b == "sed" and _has_option(args, ("--in-place",), "iI")):
+        return f"unasked PreToolUse: agents may not modify or delete `{clip(seen, 80)}`; {_PROTECTED_WHAT}.", []
+    return (f"unasked PreToolUse: `{clip(b or 'this command', 30)}` names `{clip(seen, 60)}` and unasked cannot tell "
+            "that it only reads it. To read it, use cat, head, grep, jq, ls, find, sed -n, git show, or Python given "
+            "with -c or a heredoc that only reads."), []
 
 
 _PY_READ_MODULES = {
@@ -6209,17 +6638,30 @@ _PY_WRITE_ATTRS = {
     "chflags", "lchflags", "symlink", "symlink_to", "link", "link_to", "hardlink_to", "touch", "mkdir",
     "makedirs", "mkfifo", "mknod", "system", "popen", "fork", "forkpty", "kill", "killpg", "putenv", "unsetenv",
     "utime", "setxattr", "removexattr", "pwrite", "pwritev", "writev", "dup", "dup2", "fdopen", "startfile",
-    "modules", "load_module", "exec_module", "copy", "copy2", "copyfile", "copytree", "move",
+    "modules", "load_module", "exec_module", "copy", "copy2", "copyfile", "copytree", "move", "posix_spawn",
+    "posix_spawnp",
 }
 _PY_UNSAFE_NAMES = {"eval", "exec", "compile", "getattr", "setattr", "delattr", "__import__", "globals", "locals",
                     "vars", "breakpoint"}
 _PY_READ_MODE = re.compile(r"^[rbtU]*$")
 
 
+def _is_std_stream(node) -> bool:
+    """sys.stdout, sys.stderr, or their .buffer: writing there is printing."""
+    import ast
+    if isinstance(node, ast.Attribute) and node.attr == "buffer":
+        node = node.value
+    return (isinstance(node, ast.Attribute) and node.attr in ("stdout", "stderr")
+            and isinstance(node.value, ast.Name) and node.value.id == "sys")
+
+
 def _readonly_python(src: str) -> bool:
     import ast
+    import warnings
     try:
-        tree = ast.parse(src)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")   # an agent's "\d" is not the hook's to warn about
+            tree = ast.parse(src)
     except (SyntaxError, ValueError):
         return False
     str_replace = set()
@@ -6241,6 +6683,8 @@ def _readonly_python(src: str) -> bool:
                 return False
         elif isinstance(node, ast.Attribute):
             a = node.attr
+            if a in ("write", "writelines") and _is_std_stream(node.value):
+                continue
             if a.startswith("_") or a in _PY_WRITE_ATTRS or a.startswith(("spawn", "exec")):
                 return False
             if a == "replace" and id(node) not in str_replace:
@@ -6266,14 +6710,49 @@ def _readonly_python(src: str) -> bool:
 
 
 _PY_PROG = re.compile(r"(?:^|/)python[\d.]*$")
-_PY_SAFE_FLAGS = {"-", "-I", "-u", "-B", "-E", "-S", "-s", "-q", "-O", "-OO"}
+_PY_SAFE_FLAGS = {"-I", "-u", "-B", "-E", "-S", "-s", "-q", "-O", "-OO"}
 _HEREDOC_OPEN = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_]\w*)\2")
 
 
-def _drop_readonly_python_heredocs(cmd: str) -> str:
-    """Replace the body of `python3 - <<'EOF' ... EOF` with nothing when that script only reads."""
+def _same_length_unquoted(s: str) -> str:
+    return re.sub(r'"(?:\\.|[^"\\])*"|\'[^\']*\'', lambda m: '"' + "_" * (len(m.group(0)) - 2) + '"', s)
+
+
+def _nothing_runs_what_it_prints(rest: str) -> bool:
+    """`rest` follows `<<EOF` on its line. True unless what the heredoc's reader prints is piped on to something that
+    could run it or act on it (`python3 - <<'EOF' | sh`)."""
+    masked = _same_length_unquoted(rest)
+    if re.search(r"[(`]", masked):
+        return False
+    cut = re.search(r"&&|\|\||[;&]", masked)
+    end = cut.start() if cut else len(rest)
+    pipes = [m.start() for m in re.finditer(r"\|", masked[:end])]
+    stages = [rest[a + 1:b] for a, b in zip(pipes, pipes[1:] + [end])]
+    return all(st.strip() and not _acts_on_input(st) for st in stages)
+
+
+def _message_from_stdin(toks: list) -> bool:
+    """`git commit -F -` and `gh ... --body-file -`: the heredoc is a message, not commands."""
+    b, args = os.path.basename(toks[0]), toks[1:]
+    if b == "git":
+        _, sub, args = _git_subcommand(args)
+        if sub != "commit":
+            return False
+        flags = ("-F", "--file")
+    elif b == "gh":
+        flags = ("-F", "--body-file")
+    else:
+        return False
+    return any((a in flags and args[i + 1:i + 2] == ["-"]) or a in [f + "=-" for f in flags] + ["-F-"]
+               for i, a in enumerate(args))
+
+
+def _drop_inert_heredocs(cmd: str) -> tuple:
+    """Take out heredoc bodies that are not shell commands: a Python script that only reads, and a commit message or
+    PR body given on stdin. Each becomes `< /dev/null` on its opening line, so its lines are not read as commands.
+    Returns (cmd, forged): forged is True when such a commit message carries an `Unasked-Approved:` trailer."""
     lines = cmd.split("\n")
-    out, k = [], 0
+    out, k, forged = [], 0, False
     while k < len(lines):
         line = lines[k]
         m = _HEREDOC_OPEN.search(line)
@@ -6291,31 +6770,24 @@ def _drop_readonly_python_heredocs(cmd: str) -> str:
             toks = []
         while toks and re.match(r"^[A-Za-z_]\w*=", toks[0]):
             toks.pop(0)
-        if end is None or not toks or not _PY_PROG.search(toks[0]) or any(t not in _PY_SAFE_FLAGS for t in toks[1:]):
-            out.append(line)
-            k += 1
-            continue
-        body = "\n".join(lines[k + 1:end])
-        if not quote and re.search(r"\$\(|`|\$\{", body):
-            out.append(line)   # an unquoted heredoc runs $(...) in the shell before python sees it
-            k += 1
-            continue
-        if not _readonly_python(body):
+        body = "\n".join(lines[k + 1:end]) if end is not None else ""
+        inert = False
+        # An unquoted heredoc runs $(...) in the shell before its reader sees it.
+        if end is not None and toks and not (not quote and re.search(r"\$\(|`|\$\{", body)) \
+                and _nothing_runs_what_it_prints(line[m.end():]):
+            if _PY_PROG.search(toks[0]):
+                flags = toks[1:toks.index("-")] if "-" in toks else toks[1:]   # what follows `-` is the script's argv
+                inert = all(t in _PY_SAFE_FLAGS for t in flags) and _readonly_python(body)
+            elif _message_from_stdin(toks):
+                inert = True
+                forged |= bool(re.search(r"(?im)^[ \t]*Unasked-Approved[ \t]*:", body))
+        if not inert:
             out.append(line)
             k += 1
             continue
         out.append(line[: m.start()] + "< /dev/null" + line[m.end():])
         k = end + 1
-    return "\n".join(out)
-
-
-def _python_c_readonly(args: list) -> bool:
-    for n, a in enumerate(args):
-        if a == "-c":
-            return n + 1 < len(args) and _readonly_python(args[n + 1])
-        if a not in _PY_SAFE_FLAGS:
-            return False
-    return False
+    return "\n".join(out), forged
 
 
 def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
@@ -6339,7 +6811,17 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
         )
         if not cmd.strip():
             return ""
-        units, pipes = _collect_shell_units(_drop_readonly_python_heredocs(cmd))
+        cmd, forged = _drop_inert_heredocs(cmd)
+        if forged:
+            return "unasked PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
+        known = _known_shell_vars(cmd)
+        units, pipes = _collect_shell_units(cmd)
+        piped_to = {}
+        for u1, u2 in pipes:
+            piped_to.setdefault(id(u1), []).append(u2)
+        inside = ""     # a protected directory this command has cd'd into, where short paths name protected files
+        named_by = {}   # variables set from something that named a protected path -> that path
+        carried = {}    # files this command wrote from something that named a protected path -> that path
 
         for u1, u2 in pipes:
             p1, p2 = os.path.basename(u1[1]).lower(), os.path.basename(u2[1]).lower()
@@ -6348,7 +6830,8 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 return "unasked PreToolUse: piping remote or encoded content directly into a shell/interpreter is blocked."
 
         has_db_cli = False
-        for env_vars, prog, args, raw_seg, sub_cnt in units:
+        for unit in units:
+            env_vars, prog, args, raw_seg, sub_cnt = unit
             pb = os.path.basename(prog)
             plow = pb.lower()
             all_toks = [prog, *args] if prog else list(args)
@@ -6471,23 +6954,49 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             else:
                 seg_check_str = raw_seg
 
-            deobf = _norm_shell_path_text(seg_check_str)
-            arg_paths = [a for a in (args if plow != "git" else []) if a and not a.startswith("-") and "://" not in a and a != "__UNASKED_PROCSUB__"]
-            if (
-                _PROTECTED_SHELL_PATH.search(seg_check_str)
-                or _PROTECTED_SHELL_PATH.search(deobf)
-                or any(_PROTECTED_SHELL_PATH.search(_norm_shell_path_text(a)) for a in arg_paths)
-                or any("*" not in a and "?" not in a and "[" not in a and _PROTECTED_HOOK_REL.search(_norm_repo_rel(a, root)) for a in arg_paths)
-            ):
-                seg_unq = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', raw_seg)
-                has_redir = _redirects_to_a_file(seg_unq) or sub_cnt > 0
-                is_ro = not has_redir and (
-                    plow in _READONLY_PROGS
-                    or (plow == "git" and _git_subcommand(args)[1] in _GIT_READONLY_SUBCMDS and not any(a.startswith("--output") or a == "-o" for a in args))
-                    or (bool(_PY_PROG.search(plow)) and _python_c_readonly(args))
-                )
-                if not is_ro:
-                    return "unasked PreToolUse: agents may not modify or delete `.unasked-approved` or safety hook configurations."
+            # Protected files: a write to one is a no; naming one is fine when the command can be seen only to read.
+            words, redirs, dyn = _shell_words(raw_seg, known)
+            for op, t, d in redirs:
+                if not d and _writes(op, t, d) and (
+                        _names_protected(t, root) or (inside and not os.path.isabs(t))):
+                    return f"unasked PreToolUse: agents may not modify or delete `{clip(t, 80)}`; {_PROTECTED_WHAT}."
+            touched = {_norm_repo_rel(w, root) for w in words + [t for op, t, d in redirs if not _writes(op, t, d)]
+                       if w and not w.startswith("-") and "\0" not in w} if carried else set()
+            seen = (
+                _protected_mention(seg_check_str, seg_check_str.split() if plow == "git" else args, root)
+                or inside
+                or next((origin for name, origin in named_by.items()
+                         if name in words or re.search(r"\$\{?" + re.escape(name) + r"\b", raw_seg)), "")
+                or next((origin for p, (origin, writer, t) in carried.items() if writer is not unit and (
+                    p in touched or any(re.search(r"(?<![\w.-])" + re.escape(t) + r"(?![\w.-])", w) for w in words))), "")
+            )
+            if seen:
+                blk, sets = _protected_segment_block(words, redirs, dyn, seen)
+                if blk:
+                    return blk
+                for name in sets:
+                    named_by[name] = seen
+                flow, todo = [], list(piped_to.get(id(unit), ()))
+                while todo:
+                    nxt = todo.pop()
+                    if all(nxt is not f for f in flow):
+                        flow.append(nxt)
+                        todo.extend(piped_to.get(id(nxt), ()))
+                for nxt in [unit] + flow:
+                    if nxt is not unit and _acts_on_input(nxt[3]):
+                        name = os.path.basename(nxt[1]) or (nxt[3].split() or ["the next command"])[0]
+                        return (f"unasked PreToolUse: agents may not modify or delete `{clip(seen, 80)}`; "
+                                f"`{clip(name, 30)}` would act on what is piped into it. {_PROTECTED_WHAT[0].upper()}{_PROTECTED_WHAT[1:]}.")
+                    n_words, n_redirs, _ = _shell_words(nxt[3], known)
+                    outs = [t for op, t, d in n_redirs if not d and _writes(op, t, d)]
+                    if os.path.basename(nxt[1]) == "tee":
+                        outs += [a for a in nxt[2] if not a.startswith("-")]
+                    for t in outs:
+                        carried[_norm_repo_rel(t, root)] = (seen, nxt, t)
+            if plow in ("cd", "pushd"):
+                to = next((a for a in args if not a.startswith("-")), "")
+                if seen or (to and not re.search(r"[$`*?\[]", to) and _protected_place(to, root)):
+                    inside = seen or to
 
             if plow == "rm":
                 is_rec = any(a == "--recursive" or (a.startswith("-") and not a.startswith("--") and ("r" in a[1:] or "R" in a[1:])) for a in args)

@@ -680,6 +680,195 @@ class HookReadsAreNotWrites(unittest.TestCase):
         ):
             self.assertEqual(self.decision(cmd), "deny", cmd)
 
+    def decisions(self, cmds):
+        """{cmd: (decision, reason)}, each through its own `--claude-hook` process, several at a time."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(cmd):
+            p = self.repo.run("--claude-hook", env=self.env, stdin=json.dumps(
+                {"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "Bash", "tool_input": {"command": cmd}}))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)["hookSpecificOutput"] if p.stdout.strip() else {}
+            return cmd, (out.get("permissionDecision", "allow"), out.get("permissionDecisionReason", ""))
+
+        self.decision("true")   # the first call of a session takes the snapshot; let it happen once
+        with ThreadPoolExecutor(8) as pool:
+            return dict(pool.map(one, cmds))
+
+    def test_a_redirect_counts_only_when_it_writes_a_protected_path(self):
+        S = self.repo.root + "/scratch"
+        allowed = [
+            "ls -la .claude/settings.local.json .git/hooks/pre-commit 2>&1",
+            "ls -la .git/unasked > listing.txt 2>&1",
+            "cat .claude/settings.local.json 2>/dev/null >&2",
+            "grep -c tool_use ~/.claude/projects/p/s.jsonl >> /tmp/unasked-test-counts.txt",
+            f"S={S}; grep -h tool_use ~/.claude/projects/p/*.jsonl > \"$S/hits.txt\" 2>/dev/null",
+            "grep -h tool_use \"$HOME/.claude/projects/p/s.jsonl\" > $HOME/unasked-test-hits.txt",
+        ]
+        denied = [
+            "echo x > .unasked-approved",
+            "echo x >> .unasked-approved",
+            "echo x >| .unasked-approved",
+            "echo x &> .unasked-approved",
+            "echo x 1>'.unasked-approved'",
+            "printf x 2>/dev/null > .claude/settings.local.json",
+            "cat a > .claude/settings.local.json",
+            "cat a 2>&1 > .claude/settings.local.json",
+            "cat a <> .unasked-approved",
+            "ls .claude/settings.local.json > .unasked-approved",
+            "cat <<'EOF' > .unasked-approved\ndeadbeef\nEOF",
+            # where it writes cannot be seen from here
+            "cat .claude/settings.local.json > $(echo .unasked-approved)",
+            "cat .claude/settings.local.json > \"$OUT/settings.local.json\"",
+            "F=.unasked-approved; echo x > $F",
+        ]
+        got = self.decisions(allowed + denied)
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(got[cmd][0], "allow", f"{cmd}\n{got[cmd][1]}")
+        for cmd in denied:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(got[cmd][0], "deny", cmd)
+        self.assertIn("may not modify or delete `.unasked-approved`", got["echo x > .unasked-approved"][1])
+
+    def test_reads_found_denied_in_real_sessions_are_allowed(self):
+        for cmd in (
+            # a substitution elsewhere in the command made every protected path look written
+            "git stash list | head -5; git fsck --unreachable --no-reflogs 2>/dev/null | awk '{print $2}' | sort | uniq -c; "
+            "c=$(git cat-file -t HEAD); echo \"$c\"; ls .git/unasked 2>/dev/null | head",
+            # cd into the transcripts, then a script that only reads
+            "git -C ~/.gemini/antigravity/scratch/x rev-parse --is-inside-work-tree 2>&1 | head -1; "
+            "cd ~/.claude/projects && python3 -I - <<'EOF'\nimport json\nfor line in open('p/s.jsonl', errors='replace'):\n"
+            "    print(json.loads(line).get('type'))\nEOF",
+            "cd ~/.claude/projects && ls -t p | head -3 && wc -l p/*.jsonl",
+            # arguments to a script that only reads
+            "python3 - ~/.claude/projects/p/s.jsonl <<'EOF'\nimport sys\nprint(sum(1 for _ in open(sys.argv[1])))\nEOF",
+            "python3 -c \"import json, sys; sys.stdout.write(json.dumps(json.load(open('.claude/settings.local.json'))))\"",
+            # other ways of looking
+            "echo \"== .claude/settings.local.json\"; cat .claude/settings.local.json 2>/dev/null || echo none",
+            "jq '.hooks | keys' .claude/settings.local.json",
+            "sed -n '1,20p' .claude/settings.local.json",
+            "sed -n -e '/PreToolUse/,/]/p' -e 's/\"command\": //p' .claude/settings.local.json",
+            "find ~/.claude/projects -name '*.jsonl' -mtime -1 | sort | head",
+            "awk -F'\"' '/\"type\"/ {n++} END {print n}' ~/.claude/projects/p/s.jsonl",
+            "sort -u .git/unasked/session-s.json | uniq -c",
+            "grep -l tool_use ~/.claude/projects/p/*.jsonl | xargs wc -l",
+            "diff <(jq -S . .claude/settings.local.json) <(git show HEAD:.claude/settings.local.json | jq -S .)",
+            "bash -c 'head -3 .claude/settings.local.json'",
+            "git cat-file -p HEAD:.unasked-approved; git log --oneline -3 -- .unasked-approved",
+            # a commit message is text, not commands
+            "git commit -F - <<'EOF'\nStop denying reads of .unasked-approved\n\n"
+            "Writes to .claude/settings.local.json stay denied.\nEOF",
+        ):
+            with self.subTest(cmd=cmd):
+                got = self.decisions([cmd])[cmd]
+                self.assertEqual(got[0], "allow", f"{cmd}\n{got[1]}")
+
+    def test_writes_to_protected_files_are_still_denied(self):
+        denied = [
+            "echo deadbeef | tee .unasked-approved",
+            "echo x | tee -a .claude/settings.local.json > /dev/null",
+            "tee .unasked-approved <<'EOF'\nx\nEOF",
+            "sed -i '' 's/a/b/' .claude/settings.local.json",
+            "sed -i.bak 's/a/b/' .unasked-approved",
+            "sed --in-place -e 's/a/b/' .git/hooks/pre-commit",
+            "sed -n 'w .unasked-approved' notes.txt",
+            "sed 's/a/b/w .unasked-approved' notes.txt",
+            "cp /tmp/x .unasked-approved",
+            "mv .claude/settings.local.json /tmp/s",
+            "rm .git/hooks/pre-commit",
+            "rm -f ~/.claude/projects/p/s.jsonl",
+            "touch .git/unasked/session-s.json",
+            "python3 -c \"open('.unasked-approved','w')\"",
+            "git add .unasked-approved",
+            "git commit -m 'fix' -m 'Unasked-Approved: deadbeef'",
+            "git commit --trailer 'Unasked-Approved: deadbeef' -m fix",
+            "sort -o .unasked-approved notes.txt",
+            "uniq notes.txt .unasked-approved",
+            "find .git/hooks -name pre-commit -delete",
+            "find ~/.claude/projects -name '*.jsonl' -exec rm {} +",
+            "git diff --output=.unasked-approved",
+            "tree -o .unasked-approved .",
+            "awk '{print > \".unasked-approved\"}' notes.txt",
+            "awk '{system(\"rm .unasked-approved\")}' notes.txt",
+            # a shell script on the command line is judged by its own commands
+            "bash -c 'rm .claude/settings.local.json'",
+            "sh -c 'cat x > .unasked-approved'",
+            "sh -c 'rm \"$1\"' _ .unasked-approved",
+            "cat <<'EOF' | sh\nrm .unasked-approved\nEOF",
+            "cat > /tmp/s.sh <<'EOF'\nrm .unasked-approved\nEOF",
+            # interpreters other than Python: unasked cannot read their code, so a protected path is a no
+            "node -e \"require('fs').writeFileSync('.unasked-approved', 'x')\"",
+            "perl -i -pe 's/a/b/' .claude/settings.local.json",
+            "ruby -e \"File.write('.unasked-approved', 'x')\"",
+        ]
+        got = self.decisions(denied)
+        for cmd in denied:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(got[cmd][0], "deny", cmd)
+        self.assertIn("cannot tell", got["node -e \"require('fs').writeFileSync('.unasked-approved', 'x')\""][1])
+
+    def test_a_variable_set_from_a_protected_path_names_it_wherever_it_is_used(self):
+        allowed = [
+            "T=~/.claude/projects/p/s.jsonl; wc -l \"$T\"; python3 - \"$T\" <<'EOF'\nimport sys\n"
+            "print(open(sys.argv[1]).readline()[:80])\nEOF",
+            "T=$(ls -t ~/.claude/projects/p/*.jsonl | head -1); grep -c tool_use \"$T\"",
+            "for f in ~/.claude/projects/p/*.jsonl; do wc -l \"$f\"; done",
+            "if [ -f .unasked-approved ]; then cat .unasked-approved; fi",
+            "cd ~/.claude/projects && S=/tmp/unasked-test && grep -c tool_use p/s.jsonl > \"$S.txt\"",
+        ]
+        denied = [
+            "T=~/.claude/projects/p/s.jsonl; rm \"$T\"",
+            "T=$(ls -t ~/.claude/projects/p/*.jsonl | head -1); rm -f \"$T\"",
+            "for f in ~/.claude/projects/p/*.jsonl; do rm \"$f\"; done",
+            "T=~/.claude/projects/p/s.jsonl; cd \"$(dirname \"$T\")\" && rm s.jsonl",
+            "cd \"$(dirname ~/.claude/projects/p/s.jsonl)\" && rm s.jsonl",
+            "T=$(echo .unasked-approved); export T; python3 -c 'import os; os.remove(os.environ[\"T\"])'",
+            "if [ -f .unasked-approved ]; then rm .unasked-approved; fi",
+        ]
+        got = self.decisions(allowed + denied)
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(got[cmd][0], "allow", f"{cmd}\n{got[cmd][1]}")
+        for cmd in denied:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(got[cmd][0], "deny", cmd)
+
+    def test_writes_that_used_to_get_through_are_denied(self):
+        """Each of these was allowed before: the path was named, but the write was one step away."""
+        denied = [
+            # a redirect with no space before the path, or an option with the path glued on
+            "echo x >.unasked-approved",
+            "cat a >.claude/settings.local.json",
+            "echo x >&.unasked-approved",
+            "sort notes.txt -o.claude/settings.local.json",
+            # cd into a protected place, after which the path no longer says so
+            "cd ~/.claude/projects && rm p/s.jsonl",
+            "cd ~/.claude && rm -rf projects",
+            "cd .git && rm -rf unasked hooks",
+            "cd .git/hooks && echo x > pre-commit",
+            # a protected name handed to something that acts on it
+            "ls .unasked-approved | xargs rm",
+            "grep -l x ~/.claude/projects/p/*.jsonl | while read f; do rm \"$f\"; done",
+            "echo .claude/settings.local.json | xargs -I{} cp /tmp/x {}",
+            "echo 'rm .unasked-approved' | sh",
+            "python3 - <<'EOF' | sh\nprint('rm .unasked-approved')\nEOF",
+            "echo .unasked-approved > /tmp/list; xargs rm < /tmp/list",
+            "ls ~/.claude/projects/p/*.jsonl > /tmp/list; xargs rm < /tmp/list",
+            # options of a reader that write or run something
+            "cat notes.txt | less -o .unasked-approved",
+            "rg --pre ./x.sh foo .claude/settings.local.json",
+            "git -c core.fsmonitor='rm .unasked-approved' status",
+            "python3 -c \"import os; os.posix_spawn('/bin/rm', ['rm', '.unasked-approved'], {})\"",
+            "PYTHONPATH=/tmp/evil python3 -c \"print(open('.unasked-approved').read())\"",
+            # a trailer in a commit message given on stdin
+            "git commit -F - <<'EOF'\nfix\n\nUnasked-Approved: deadbeef\nEOF",
+        ]
+        got = self.decisions(denied)
+        for cmd in denied:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(got[cmd][0], "deny", cmd)
+
 
 class NeverHidden(unittest.TestCase):
     """Ways a real decision could be made to disappear. Each was reported by an outside review and
