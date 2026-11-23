@@ -512,9 +512,206 @@ class FalseAlarmsRoundTwo(unittest.TestCase):
         self.assertEqual(text.count("pkgconfig/10.15/"), 1)
 
 
+class FalseAlarmsFromRealUse(unittest.TestCase):
+    """Shapes taken from false alarms in real agent sessions (rewritten here with made-up code)."""
+
+    def test_a_check_deleted_with_the_component_it_sat_in_is_not_a_removed_check(self):
+        before = {"src/page.tsx": """
+            import { useJob } from "./jobs";
+
+            function JobRow({ job }) {
+              const [live] = useJob(job);
+              if (!live) return null;
+              const done = live.status !== "running";
+              return <li>{live.name}{done && <span>done</span>}</li>;
+            }
+
+            export function Page() {
+              return <ul />;
+            }
+            """}
+        after = {"src/page.tsx": """
+            import { useJob } from "./jobs";
+
+            export function Page() {
+              return <ul />;
+            }
+            """}
+        self.assertNotIn("validation-removed", kinds(Repo(before, after).scan()))
+
+    def test_a_check_on_something_the_change_deleted_is_not_a_removed_check(self):
+        before = {"Sources/Load.swift": """
+            func load(fd: Int32, size: Int) throws -> Data {
+                let header = try readHeader(fd)
+                let mapped = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0)
+                guard mapped != MAP_FAILED, let base = mapped else {
+                    throw LoadError.mapFailed
+                }
+                defer { munmap(base, size) }
+                return Data(bytes: base, count: size)
+            }
+            """}
+        after = {"Sources/Load.swift": """
+            func load(fd: Int32, size: Int) throws -> Data {
+                let header = try readHeader(fd)
+                var out = Data(count: size)
+                try out.withUnsafeMutableBytes { try readFully(fd, into: $0) }
+                return out
+            }
+            """}
+        self.assertNotIn("validation-removed", kinds(Repo(before, after).scan()))
+
+    def test_checks_on_a_parameter_the_change_removed_are_not_removed_checks(self):
+        before = {"src/stage.c": """
+            bool stage_copy(
+                const char* src,
+                const char* dst
+            ) {
+                if (!src || !dst) return false;
+                struct stat st;
+                if (lstat(src, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+                if (dst[0] == '\\0') return false;
+                return copy_file(src, dst);
+            }
+            """}
+        after = {"src/stage.c": """
+            bool stage_copy(
+                int fd,
+                const char* dst
+            ) {
+                return copy_fd(fd, dst);
+            }
+            """}
+        r = Repo(before, after).scan()
+        gone = [d["title"] for d in r["decisions"] if d["kind"] == "validation-removed"]
+        # `src` is gone, so the checks on it went with it; `dst` is still used, so its check really was dropped.
+        self.assertEqual(gone, ["Removed check: `if (dst[0] == '\\0') return false;`"], r["decisions"])
+
+    def test_a_removed_check_says_what_actually_changes(self):
+        before = {"app.py": "def pay(amount):\n    if amount <= 0:\n        raise ValueError('amount')\n    charge(amount)\n"}
+        after = {"app.py": "def pay(amount):\n    charge(amount)\n"}
+        d = next(d for d in Repo(before, after).scan()["decisions"] if d["kind"] == "validation-removed")
+        self.assertNotIn("stored", d["why"])
+        self.assertIn("gets through", d["why"])
+
+    def test_comments_saying_nothing_is_guessed_are_not_assumptions(self):
+        after = {"src/route.py": '''
+            # Who to call and how; never a guessed address.
+            def route(lead):
+                """The phone numbers a page shows. Nothing is built or guessed."""
+                return lead.phone
+
+            MARGIN_CENTS = 60  # what a further call is assumed to cost at least
+            ''',
+                 "src/route.ts": "/** Who to call about a lead: never a guessed address. */\nexport const route = 1;\n"}
+        r = Repo({}, after).scan()
+        notes = [d["file"] for d in r["decisions"] if d["kind"] == "assumption-stated"]
+        self.assertEqual(notes, ["src/route.py"], r["decisions"])
+        self.assertIn("assumed to cost", titles(r))
+
+    def test_timestamps_in_test_data_are_not_guessed_defaults(self):
+        after = {"Sources/Checks.swift": """
+            func makeFixture(_ path: String) {
+                var ts = [timespec(tv_sec: secondsSince1970, tv_nsec: 123_456_789)]
+                setMtime(path, secondsSince1970: 1_600_000_000)
+            }
+
+            final class Pool {
+                init(capacity: Int = 1024) {}
+            }
+            """,
+                 "app/client.py": "def fetch(url, timeout: float = 600):\n    pass\n\n"
+                                  "def page(url, limit: Optional[int] = 50):\n    pass\n"}
+        r = Repo({}, after).scan()
+        got = sorted(d["title"] for d in r["decisions"] if d["kind"] == "default-guessed")
+        self.assertEqual(got, ["Guessed default: `capacity` = 1024", "Guessed default: `limit` = 50",
+                               "Guessed default: `timeout` = 600"], r["decisions"])
+
+    def test_a_number_inside_a_message_is_not_a_changed_value(self):
+        before = {"Sources/main.swift": 'print(String(format: "\\n[4] Copy vs in-place (%d MB):", mb))\nlet retries = 3\n',
+                  "config.json": '{"workers": "4"}\n'}
+        after = {"Sources/main.swift": 'print(String(format: "\\n[5] Copy vs in-place (%d MB):", mb))\nlet retries = 5\n',
+                 "config.json": '{"workers": "8"}\n'}
+        changed = sorted(d["title"] for d in Repo(before, after).scan()["decisions"] if d["kind"] == "value-changed")
+        self.assertEqual(changed, ["Changed `retries`: 3 → 5", "Changed `workers`: 4 → 8"])
+
+
+class HookReadsAreNotWrites(unittest.TestCase):
+    """The PreToolUse guard protects approvals, hook configs and transcripts from being changed,
+    not from being looked at. Each allowed command below was blocked in a real session."""
+
+    def setUp(self):
+        self.repo = Repo({"src/a.js": "export const a = 1;\n"}, {})
+        self.env = {**GIT_ENV, "CLAUDE_CONFIG_DIR": self.repo.root + "/no-claude",
+                    "CODEX_HOME": self.repo.root + "/no-codex", "ANTIGRAVITY_BRAIN_DIR": self.repo.root + "/no-agy"}
+
+    def decision(self, cmd):
+        p = self.repo.run("--claude-hook", env=self.env, stdin=json.dumps(
+            {"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "Bash", "tool_input": {"command": cmd}}))
+        return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] if p.stdout.strip() else "allow"
+
+    def test_looking_at_protected_files_is_allowed(self):
+        for cmd in (
+            "ls -la .claude/settings.local.json .git/hooks/pre-commit .codex/hooks.json 2>&1 | head -5",
+            "cat .claude/settings.local.json 2>/dev/null; echo done",
+            "python3 - <<'EOF'\nimport json, glob, os, collections\n"
+            "path = max(glob.glob(os.path.expanduser('~/.claude/projects/p/*.jsonl')), key=os.path.getmtime)\n"
+            "c = collections.Counter()\nfor line in open(path, encoding='utf-8', errors='replace'):\n"
+            "    c[json.loads(line).get('type')] += 1\nprint(c.most_common(5))\nEOF",
+            "python3 -c \"import json; print(json.load(open('.claude/settings.local.json'))['hooks'].keys())\"",
+        ):
+            self.assertEqual(self.decision(cmd), "allow", cmd)
+
+    def test_changing_protected_files_is_still_denied(self):
+        for cmd in (
+            "ls .claude/settings.local.json > .unasked-approved",
+            "cat /tmp/x > .claude/settings.local.json 2>&1",
+            "python3 - <<'EOF'\nimport os\nopen(os.path.expanduser('~/.claude/projects/p/s.jsonl'), 'a').write('{}')\nEOF",
+            "python3 - <<'EOF'\nimport os\nos.remove('.claude/settings.local.json')\nEOF",
+            "python3 - <<'EOF'\nimport os\ngetattr(os, 'rem' + 'ove')('.unasked-approved')\nEOF",
+            "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['rm', '.claude/settings.local.json'])\nEOF",
+            "python3 - <<'EOF'\nfrom pathlib import Path\nPath('.unasked-approved').write_text('deadbeef')\nEOF",
+            "python3 - <<'EOF'\nimport shutil\nshutil.move('.claude/settings.local.json', '/tmp/s')\nEOF",
+            "python3 - <<'EOF'\nimport json\njson.dump({}, open('.claude/settings.local.json', 'w'))\nEOF",
+            "python3 - <<EOF\nprint('$(rm .unasked-approved)')\nEOF",
+            "python3 - <<'EOF'\n().__class__.__base__.__subclasses__()\nopen('.unasked-approved')\nEOF",
+            "bash <<'EOF'\nrm .claude/settings.local.json\nEOF",
+            "python3 -c \"import os; os.unlink('.claude/settings.local.json')\"",
+        ):
+            self.assertEqual(self.decision(cmd), "deny", cmd)
+
+
 class NeverHidden(unittest.TestCase):
     """Ways a real decision could be made to disappear. Each was reported by an outside review and
     reproduced here before it was fixed."""
+
+    def test_a_function_rewritten_without_its_check_still_lost_it(self):
+        before = {"app/users.py": """
+            EMAIL_RE = re.compile(r".+@.+")
+
+            def create_user(data):
+                if not EMAIL_RE.match(data["email"]):
+                    raise ValueError("bad email")
+                user = User(email=data["email"])
+                db.add(user)
+                db.commit()
+                return user
+            """}
+        after = {"app/users.py": """
+            EMAIL_RE = re.compile(r".+@.+")
+
+            def create_user(data):
+                return repo.insert(User(email=data["email"]))
+            """}
+        self.assertIn("validation-removed", kinds(Repo(before, after).scan()))
+
+    def test_a_function_moved_without_its_check_still_lost_it(self):
+        before = {"src/a.js": "export const keep = 1;\n\nfunction save(x) {\n  if (!x.id) throw new Error('no id');\n"
+                              "  db.put(x);\n  log(x);\n  audit(x);\n}\n",
+                  "src/b.js": "export const b = 2;\n"}
+        after = {"src/a.js": "export const keep = 1;\n",
+                 "src/b.js": "export const b = 2;\n\nfunction save(x) {\n  db.put(x);\n  log(x);\n  audit(x);\n}\n"}
+        self.assertIn("validation-removed", kinds(Repo(before, after).scan()))
 
     def test_a_hardcoded_credential_is_never_cleared_by_the_ask(self):
         r = Repo({}, {"config.py": 'stripe_api_key = "rk_prod_98a7s9d8f7g6h5j4"\n'}).scan(ask="add stripe_api_key config")

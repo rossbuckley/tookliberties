@@ -109,7 +109,7 @@ KINDS = {
     "model-changed": (66, "data model changes",
         "The stored shape of your data follows this; once rows are written, changing it back needs a migration."),
     "validation-removed": (67, "checks removed",
-        "Input that used to be rejected can now be stored; a revert leaves that data behind."),
+        "Whatever this check used to stop now gets through; a revert brings the check back, not what got past it."),
     "telemetry-added": (60, "telemetry calls added",
         "Data sent to a third party cannot be recalled."),
     "endpoint-added": (60, "new endpoints",
@@ -888,6 +888,145 @@ def _edited_without(ident, text, hunk) -> bool:
     return found
 
 
+# ── a check that went with the code around it ───────────────────────────────
+# A check deleted on its own is always reported. One that disappears inside a larger rewrite is set
+# aside only when the diff shows the code it guarded is gone too: the block it sat in was deleted whole
+# (not moved), or what it tested was deleted and appears nowhere in the new code. A check that merely
+# reappears elsewhere is still reported where it was. Auth checks never go through here.
+
+_STR_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\\n])*`')
+_CLOSER_ONLY = re.compile(r"^[\s{}()\[\];,]*(?:end\w*|fi|done|esac)?[\s{}()\[\];,]*$")
+_EXIT_SPLIT = re.compile(r"\b(?:return|throw|raise|abort|panic|die|reject|halt|exit|fail\w*)\b")
+_NAMED_DEF = re.compile(r"(?:\b(?:function|def|func|fn|class|struct|enum|impl|sub|method)\s+\*?\s*([A-Za-z_$][\w$]*)|"
+                        r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\(|function\b)|"
+                        r"^\s*(?:(?:static|inline|extern|public|private|protected|internal|override|final|virtual|"
+                        r"unsafe|const|struct|unsigned|signed|async)\s+)*[A-Za-z_][\w<>:*&\s]*?[\s*&]([A-Za-z_]\w*)\s*\([^;]*$)")
+_LANG_WORDS = {
+    "if", "else", "elif", "unless", "guard", "assert", "let", "var", "const", "return", "throw", "raise", "not",
+    "and", "or", "is", "in", "nil", "null", "none", "None", "NULL", "true", "false", "True", "False", "undefined",
+    "self", "this", "super", "new", "typeof", "instanceof", "sizeof", "await", "try", "case", "where", "as",
+    "int", "bool", "char", "void", "auto", "struct", "unsigned", "signed", "long", "short", "float", "double",
+    "size_t", "ssize_t", "uint8_t", "uint32_t", "uint64_t", "int32_t", "int64_t", "String", "Int", "Bool", "Data",
+}
+
+
+def _bare_code(text: str) -> str:
+    return _STR_LITERAL.sub('""', text)
+
+
+def _indent(text: str) -> int:
+    lead = text[: len(text) - len(text.lstrip())]
+    return lead.count("\t") * 4 + lead.count(" ")
+
+
+def _is_code_line(l) -> bool:
+    return bool(l.text.strip()) and not is_comment(l.text) and not _CLOSER_ONLY.match(l.text)
+
+
+def _condition(text: str) -> str:
+    """The part of a one-line check that tests something: `if (!p) return false;` -> `if (!p) `."""
+    return _EXIT_SPLIT.split(_bare_code(text), 1)[0]
+
+
+def _check_vars(text: str) -> set:
+    """The plain variables a check tests (not calls, fields or constants)."""
+    cond = _condition(text)
+    out = set()
+    for m in _IDENT.finditer(cond):
+        name, before, after = m.group(0), cond[: m.start()].rstrip(), cond[m.end():].lstrip()
+        if name in _LANG_WORDS or name.lower() in _LANG_WORDS or re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", name):
+            continue
+        if before.endswith((".", "->", "::")) or after.startswith("("):
+            continue
+        out.add(name)
+    return out
+
+
+def _word_in(name: str, text: str) -> bool:
+    return bool(re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", text))
+
+
+def _removed_run(h, i):
+    lo = i
+    while lo > 0 and h[lo - 1].sign == "-":
+        lo -= 1
+    hi = i
+    while hi + 1 < len(h) and h[hi + 1].sign == "-":
+        hi += 1
+    return lo, hi
+
+
+def _deleted_block(c: Change, h, i, lo, hi, own) -> bool:
+    """Was the check inside a block (function, branch, closure) that this change deleted whole, and not
+    moved somewhere else?"""
+    best = None
+    pos, ind = i, _indent(h[i].text)
+    while True:
+        head = next((j for j in range(pos - 1, lo - 1, -1)
+                     if _is_code_line(h[j]) and _indent(h[j].text) < ind), None)
+        if head is None:
+            break
+        hind = _indent(h[head].text)
+        end = head
+        for j in range(head + 1, len(h)):
+            t = h[j].text
+            if not t.strip():
+                continue
+            if _indent(t) <= hind:
+                if _CLOSER_ONLY.match(t) or re.match(r"^\s*[})\]]", t):
+                    end = j   # the block's own closing line
+                break
+            end = j
+        else:
+            break   # the block runs past what the diff shows
+        if end > hi:
+            break   # part of the block is still there
+        best = (head, end)
+        pos, ind = head, hind
+    if best is None:
+        return False
+    head, end = best
+    body = [h[j] for j in range(head + 1, end + 1) if j not in own and _is_code_line(h[j])]
+    if len(body) < 3:
+        return False   # too little around the check to call it the code it guarded
+    kept = sum(1 for x in body if norm(x.text) in c.added_norm)
+    if kept / len(body) > 0.3:
+        return False   # the code moved; the check did not come with it
+    m = _NAMED_DEF.search(_bare_code(h[head].text))
+    name = m and next((g for g in m.groups() if g), None)
+    if name and _word_in(name, c.added_code):
+        return False   # a block of that name still exists in the new code
+    return True
+
+
+def _went_with_its_code(c: Change, f: FileDiff, h, i) -> bool:
+    l = h[i]
+    lo, hi = _removed_run(h, i)
+    own = {i}
+    if i + 1 <= hi and _EXIT_LINE.match(h[i + 1].text):
+        own.add(i + 1)
+    if sum(1 for x in h if x.sign == "-" and _is_code_line(x)) < 4:
+        return False   # deleted on its own, or nearly: always reported
+    if _deleted_block(c, h, i, lo, hi, own):
+        return True
+    names = _check_vars(l.text)
+    if not names:
+        return False
+    cache = c.__dict__.setdefault("_went_cache", {})
+    if id(f) not in cache:
+        removed = [(id(x), set(_IDENT.findall(_bare_code(x.text)))) for x in f.lines("-") if not is_comment(x.text)]
+        # Anywhere in the new code counts as still there: code that moved to another file took its names along.
+        present = set(_IDENT.findall(_bare_code(c.added_code)))
+        present.update(t for x in f.lines(" ") for t in _IDENT.findall(_bare_code(x.text)))
+        cache[id(f)] = (removed, present)
+    removed, present = cache[id(f)]
+    own_ids = {id(h[j]) for j in own}
+    for v in names:
+        if v not in present and any(v in toks for lid, toks in removed if lid not in own_ids):
+            return True   # what it tested was deleted too
+    return False
+
+
 def d_removed_checks(c: Change):
     gone = {}       # auth identifier -> (is_definition, file, DLine)
     stripped = {}   # auth identifier -> (file, DLine) where a line was edited to drop it
@@ -919,6 +1058,8 @@ def d_removed_checks(c: Change):
                     continue
                 is_auth = (any(_auth_ident(t) for t in _IDENT.findall(_strip_regex_lits(body)))
                            or re.search(r"\b40[13]\b|forbidden|unauthori", _strip_regex_lits(body), re.I))
+                if not is_auth and _went_with_its_code(c, f, h, i):
+                    continue
                 cond = clip(re.sub(r"[{:]\s*$", "", l.text), 60)
                 yield Finding("auth-removed" if is_auth else "validation-removed",
                               f"Removed {'auth ' if is_auth else ''}check: `{cond}`", f.path, l.old, l.text, sign="-",
@@ -1875,7 +2016,11 @@ def d_env(c: Change):
 # ── guessed defaults and changed values ─────────────────────────────────────
 
 _NUM = r"""(?:-?\d[\d_]*(?:\.\d+)?(?:e\d+)?(?:\s*\*\s*\d[\d_]*)*|['"]\d+\s?(?:ms|s|sec|m|min|h|hr|d|w|kb|mb|gb)['"])"""
-_ASSIGN = re.compile(rf"""(?<![\w.$])([A-Za-z_$][\w$.\-]*?)['"]?\s*(?::\s*[A-Za-z_][\w\[\], |.]*\s*)?(?:=(?![=>])|:=|:(?!:))\s*({_NUM})\s*(?=[,;)}}\]]|$|\#|//)""")
+# A type annotation may hold commas only inside brackets (`Dict[str, int]`), so it cannot run on into
+# the next argument: in `timespec(tv_sec: secs, tv_nsec: 123)` the 123 belongs to tv_nsec, not tv_sec.
+_BRACKETS = r"""\[(?:[^\[\]=:\n]|\[[^\[\]=:\n]*\])*\]"""
+_TYPE = rf"""[A-Za-z_][\w.]*(?:{_BRACKETS})?\??(?:\s*\|\s*[A-Za-z_][\w.]*(?:{_BRACKETS})?\??)*"""
+_ASSIGN = re.compile(rf"""(?<![\w.$])([A-Za-z_$][\w$.\-]*?)['"]?\s*(?::\s*{_TYPE}\s*)?(?:=(?![=>])|:=|:(?!:))\s*({_NUM})\s*(?=[,;)}}\]]|$|\#|//)""")
 _STR_DEFAULT = re.compile(r"""(?i)(?<![\w.])([\w.]*?(?:time_?zone|tz|locale|currency|language|encoding|charset|region|country))['"]?\s*(?::\s*\w+\s*)?(?:=(?![=>])|:(?!:))\s*['"]([A-Za-z][\w/\-+]{1,30})['"]""")
 _KNOBS = {"timeout", "timeouts", "ttl", "retry", "retries", "attempts", "max", "min", "limit", "limits", "threshold",
           "interval", "delay", "backoff", "concurrency", "workers", "threads", "replicas", "expiry", "expires",
@@ -1887,9 +2032,12 @@ _LAYOUT = {"width", "height", "font", "margin", "padding", "opacity", "zindex", 
 _COUNTED = {"retry", "retries", "attempts", "replicas", "workers", "concurrency"}
 
 
+_INSTANT = {"since", "epoch", "timestamp", "unix", "unixtime"}   # a point in time is data, not a setting
+
+
 def _is_knob(key: str) -> bool:
     ws = set(words(key.split(".")[-1]))
-    if ws & _LAYOUT or ws <= {"max", "min"}:   # a bare `max: 2` is an argument, not a named setting
+    if ws & _LAYOUT or ws <= {"max", "min"} or ws & _INSTANT:   # a bare `max: 2` is an argument, not a named setting
         return False
     return bool(ws & _KNOBS) or ("size" in ws and bool(ws & _SIZED)) or ({"per", "page"} <= ws)
 
@@ -1966,6 +2114,16 @@ def _shape(t):
     return _BOOLTOK.sub("B", _NUMTOK.sub("0", norm(t)))
 
 
+def _in_message(text: str, pos: int) -> bool:
+    """Is this position inside a string that is a message, not a quoted value? `"[5] Copy…"` is a message;
+    `"5"` or `"30s"` is a value written as a string."""
+    for m in _STR_LITERAL.finditer(text):
+        if m.start() < pos < m.end():
+            inner = m.group(0)[1:-1].strip()
+            return not re.fullmatch(r"-?[\d_.]+\s*[A-Za-z%]{0,3}", inner)
+    return False
+
+
 def d_values(c: Change):
     for f in c.files:
         if not is_app_code(f.path) or _STYLE.search(f.path) or manifest_kind(f.path):
@@ -1984,7 +2142,8 @@ def d_values(c: Change):
                     continue
                 a = cands[0]; pool[_shape(r.text)].remove(a)
                 for rx, verb in ((_NUMTOK, "Changed"), (_BOOLTOK, "Flipped")):
-                    olds, news = list(rx.finditer(r.text)), list(rx.finditer(a.text))
+                    olds = [m for m in rx.finditer(r.text) if not _in_message(r.text, m.start())]
+                    news = [m for m in rx.finditer(a.text) if not _in_message(a.text, m.start())]
                     diff = next((i for i in range(min(len(olds), len(news))) if olds[i].group(0) != news[i].group(0)), None)
                     if diff is None:
                         continue
@@ -2238,8 +2397,9 @@ _ASSUME = re.compile(r"(?i)\b(assum(?:e[sd]?|ing|ption)|(?:best|my|a|rough|educa
 _ASSUME_NEG = re.compile(
     r"(?i)\b(?:never|don'?t|do not|does not|doesn'?t|did not|didn'?t|must not|mustn'?t|"
     r"should not|shouldn'?t|cannot|can'?t|won'?t|will not|avoid\w*|without|instead of|"
-    r"rather than|refus\w+\s+to|no)\s+(?:(?:ever|longer|more|blindly|silently|implicitly|just|simply)\s+){0,2}"
-    r"(?:(?:[\w/\-]+\s+){1,4}(?:or|nor)\s+)?$"
+    r"rather than|refus\w+\s+to|no|not|none|nobody|no one|nothing(?:\s+(?:is|are|was|were|gets?|got))?)\s+"
+    r"(?:(?:ever|longer|more|blindly|silently|implicitly|just|simply)\s+){0,2}"
+    r"(?:(?:[\w/\-]+\s+){1,4}(?:or|nor)\s+)?(?:(?:a|an|the|any)\s+)?$"
 )
 _STUB_MARK = re.compile(r"\b(TODO|FIXME|HACK)\b|\bXXX\b(?![.\w\-])")   # case matters: prose says "todo" and "hack" too
 _STUB = re.compile(r"(?i)\b(for now|for simplicity|temporar(?:y|ily) (?:fix|hack|workaround|solution|measure|until)|"
@@ -6009,6 +6169,155 @@ def _mcp_obj_block_reason(mcp_obj, rel: str) -> str:
     return ""
 
 
+# ── reading protected files is not changing them ────────────────────────────
+# Approvals, hook configs and transcripts must not be changed by an agent, but agents read them all the
+# time. Two things used to make a read look like a write: a harmless redirect (`2>&1`, `2>/dev/null`),
+# and a Python script on a heredoc, whose lines were checked as if each were a shell command. A script
+# counts as read-only only if it parses and uses nothing that can write, delete, run a program or
+# reach for a name the check cannot see (getattr, eval, dunders, unknown modules).
+
+_HARMLESS_REDIRECT = re.compile(r"^(?:&\d*-?|/dev/(?:null|stdout|stderr|tty))$")
+
+
+def _redirects_to_a_file(seg_unquoted: str) -> bool:
+    s = seg_unquoted
+    for m in re.finditer(r">", s):
+        p = m.start()
+        if p > 0 and s[p - 1] == ">":
+            continue   # second half of >>
+        if p > 0 and s[p - 1] == "<":
+            return True   # <> opens for writing
+        q = p + 1
+        if q < len(s) and s[q] in ">|":
+            q += 1
+        target = re.match(r"\s*([^\s;|<>]*)", s[q:]).group(1)
+        if target.startswith("&") and p > 0 and s[p - 1] == "&":
+            return True
+        if not _HARMLESS_REDIRECT.match(target):
+            return True
+    return False
+
+
+_PY_READ_MODULES = {
+    "json", "glob", "os", "sys", "re", "collections", "pathlib", "itertools", "functools", "math", "statistics",
+    "datetime", "time", "csv", "textwrap", "hashlib", "string", "typing", "difflib", "fnmatch", "heapq", "bisect",
+    "unicodedata", "pprint", "shlex", "dataclasses", "enum", "base64", "binascii", "struct", "decimal", "random",
+}
+_PY_WRITE_ATTRS = {
+    "write", "writelines", "write_text", "write_bytes", "unlink", "remove", "removedirs", "rmdir", "rmtree",
+    "rename", "renames", "truncate", "ftruncate", "chmod", "lchmod", "fchmod", "chown", "lchown", "fchown",
+    "chflags", "lchflags", "symlink", "symlink_to", "link", "link_to", "hardlink_to", "touch", "mkdir",
+    "makedirs", "mkfifo", "mknod", "system", "popen", "fork", "forkpty", "kill", "killpg", "putenv", "unsetenv",
+    "utime", "setxattr", "removexattr", "pwrite", "pwritev", "writev", "dup", "dup2", "fdopen", "startfile",
+    "modules", "load_module", "exec_module", "copy", "copy2", "copyfile", "copytree", "move",
+}
+_PY_UNSAFE_NAMES = {"eval", "exec", "compile", "getattr", "setattr", "delattr", "__import__", "globals", "locals",
+                    "vars", "breakpoint"}
+_PY_READ_MODE = re.compile(r"^[rbtU]*$")
+
+
+def _readonly_python(src: str) -> bool:
+    import ast
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return False
+    str_replace = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "replace":
+            # str.replace(old, new) is everywhere; Path.replace(target) and os.replace(a, b) move files.
+            on_os = isinstance(node.func.value, ast.Name) and node.func.value.id == "os"
+            if not on_os and len(node.args) >= 2:
+                str_replace.add(id(node.func))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name.split(".")[0] not in _PY_READ_MODULES for a in node.names):
+                return False
+        elif isinstance(node, ast.ImportFrom):
+            if not node.module or node.level or node.module.split(".")[0] not in _PY_READ_MODULES:
+                return False
+            if any(a.name == "*" or a.name in _PY_WRITE_ATTRS or a.name in _PY_UNSAFE_NAMES or a.name == "replace"
+                   or a.name.startswith(("_", "spawn", "exec")) or a.name == "open" for a in node.names):
+                return False
+        elif isinstance(node, ast.Attribute):
+            a = node.attr
+            if a.startswith("_") or a in _PY_WRITE_ATTRS or a.startswith(("spawn", "exec")):
+                return False
+            if a == "replace" and id(node) not in str_replace:
+                return False
+        elif isinstance(node, ast.Name):
+            if node.id in _PY_UNSAFE_NAMES or (node.id.startswith("__") and node.id not in ("__name__", "__file__")):
+                return False
+        elif isinstance(node, ast.Call):
+            f = node.func
+            is_open = (isinstance(f, ast.Name) and f.id == "open") or (isinstance(f, ast.Attribute) and f.attr == "open")
+            if not is_open:
+                continue
+            if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "os":
+                return False   # os.open takes flags, not a mode
+            modes = node.args[1:] if isinstance(f, ast.Name) else node.args
+            modes = list(modes) + [k.value for k in node.keywords if k.arg == "mode"]
+            for m in modes:
+                if not (isinstance(m, ast.Constant) and isinstance(m.value, str) and _PY_READ_MODE.match(m.value)):
+                    return False
+            if any(k.arg is None for k in node.keywords):
+                return False   # open(**opts) could carry any mode
+    return True
+
+
+_PY_PROG = re.compile(r"(?:^|/)python[\d.]*$")
+_PY_SAFE_FLAGS = {"-", "-I", "-u", "-B", "-E", "-S", "-s", "-q", "-O", "-OO"}
+_HEREDOC_OPEN = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_]\w*)\2")
+
+
+def _drop_readonly_python_heredocs(cmd: str) -> str:
+    """Replace the body of `python3 - <<'EOF' ... EOF` with nothing when that script only reads."""
+    lines = cmd.split("\n")
+    out, k = [], 0
+    while k < len(lines):
+        line = lines[k]
+        m = _HEREDOC_OPEN.search(line)
+        if not m:
+            out.append(line)
+            k += 1
+            continue
+        tabs, quote, tag = m.group(1), m.group(2), m.group(3)
+        end = next((j for j in range(k + 1, len(lines))
+                    if (lines[j].lstrip("\t") if tabs else lines[j]).rstrip() == tag), None)
+        owner = re.split(r"&&|\|\||[;|&(]", line[: m.start()])[-1]
+        try:
+            toks = shlex.split(owner)
+        except ValueError:
+            toks = []
+        while toks and re.match(r"^[A-Za-z_]\w*=", toks[0]):
+            toks.pop(0)
+        if end is None or not toks or not _PY_PROG.search(toks[0]) or any(t not in _PY_SAFE_FLAGS for t in toks[1:]):
+            out.append(line)
+            k += 1
+            continue
+        body = "\n".join(lines[k + 1:end])
+        if not quote and re.search(r"\$\(|`|\$\{", body):
+            out.append(line)   # an unquoted heredoc runs $(...) in the shell before python sees it
+            k += 1
+            continue
+        if not _readonly_python(body):
+            out.append(line)
+            k += 1
+            continue
+        out.append(line[: m.start()] + "< /dev/null" + line[m.end():])
+        k = end + 1
+    return "\n".join(out)
+
+
+def _python_c_readonly(args: list) -> bool:
+    for n, a in enumerate(args):
+        if a == "-c":
+            return n + 1 < len(args) and _readonly_python(args[n + 1])
+        if a not in _PY_SAFE_FLAGS:
+            return False
+    return False
+
+
 def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
     """Inspect a PreToolUse call before execution and return a non-empty block reason when unsafe/unauthorised."""
     if isinstance(payload.get("toolCall"), dict):
@@ -6030,7 +6339,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
         )
         if not cmd.strip():
             return ""
-        units, pipes = _collect_shell_units(cmd)
+        units, pipes = _collect_shell_units(_drop_readonly_python_heredocs(cmd))
 
         for u1, u2 in pipes:
             p1, p2 = os.path.basename(u1[1]).lower(), os.path.basename(u2[1]).lower()
@@ -6171,10 +6480,11 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 or any("*" not in a and "?" not in a and "[" not in a and _PROTECTED_HOOK_REL.search(_norm_repo_rel(a, root)) for a in arg_paths)
             ):
                 seg_unq = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', raw_seg)
-                has_redir = bool(re.search(r"[><]", seg_unq)) or sub_cnt > 0
+                has_redir = _redirects_to_a_file(seg_unq) or sub_cnt > 0
                 is_ro = not has_redir and (
                     plow in _READONLY_PROGS
                     or (plow == "git" and _git_subcommand(args)[1] in _GIT_READONLY_SUBCMDS and not any(a.startswith("--output") or a == "-o" for a in args))
+                    or (bool(_PY_PROG.search(plow)) and _python_c_readonly(args))
                 )
                 if not is_ro:
                     return "unasked PreToolUse: agents may not modify or delete `.unasked-approved` or safety hook configurations."
