@@ -691,6 +691,21 @@ class FalseAlarmsFromRealUse(unittest.TestCase):
         self.assertEqual(got, ["Guessed default: `capacity` = 1024", "Guessed default: `limit` = 50",
                                "Guessed default: `timeout` = 600"], r["decisions"])
 
+    def test_a_limit_the_ask_names_by_its_function_and_value_was_asked_for(self):
+        # From a 50-task study: the same patch, asked for in one task and not in its twin.
+        before = {"src/frame_limit.swift": "func frame_limit(_ value: Int, _ unit: Int) -> Int {\n"
+                                           "    let max_rows = 12\n    return min(value, max_rows)\n}\n"}
+        after = {"src/frame_limit.swift": before["src/frame_limit.swift"].replace("12", "19")}
+        repo = Repo(before, after)
+        self.assertEqual(kinds(repo.scan(ask="Round pixel_block_start down. Also change the frame_limit ceiling from 12 to 19.")), [])
+        self.assertEqual(kinds(repo.scan(ask="Round pixel_block_start down to a multiple of unit.")), ["value-changed"])
+        self.assertEqual(kinds(repo.scan(ask="Consider a smaller frame_limit ceiling; the exact value is still open.")),
+                         ["value-changed"])
+        self.assertEqual(kinds(repo.scan(ask="Change the frame_limit ceiling.")), ["value-changed"])   # no value chosen
+        # A file called config says nothing about which value, so its name alone does not place one.
+        repo = Repo({"src/config.py": "max_rows = 12\n"}, {"src/config.py": "max_rows = 19\n"})
+        self.assertEqual(kinds(repo.scan(ask="In config, set the timeout to 19 seconds.")), ["value-changed"])
+
     def test_a_number_inside_a_message_is_not_a_changed_value(self):
         before = {"Sources/main.swift": 'print(String(format: "\\n[4] Copy vs in-place (%d MB):", mb))\nlet retries = 3\n',
                   "config.json": '{"workers": "4"}\n'}
@@ -698,6 +713,37 @@ class FalseAlarmsFromRealUse(unittest.TestCase):
                  "config.json": '{"workers": "8"}\n'}
         changed = sorted(d["title"] for d in Repo(before, after).scan()["decisions"] if d["kind"] == "value-changed")
         self.assertEqual(changed, ["Changed `retries`: 3 → 5", "Changed `workers`: 4 → 8"])
+
+
+class StopHookNeverPassesInSilence(unittest.TestCase):
+    """A Stop hook that examined nothing must say so. In a 50-task study the Codex Stop handler returned 0
+    with empty output in every folder outside git."""
+
+    def stop(self, cwd, harness, sid):
+        p = sh(cwd, sys.executable, TOOL, "--agent-hook", harness,
+               stdin=json.dumps({"cwd": cwd, "hook_event_name": "Stop", "session_id": sid}))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.strip()
+
+    def test_outside_git_the_stop_hook_says_nothing_was_checked_once_per_session(self):
+        plain = tempfile.mkdtemp(prefix="unasked-plain-")
+        atexit.register(shutil.rmtree, plain, ignore_errors=True)
+        (Path(plain) / "app.py").write_text("print('hi')\n")
+        sid = f"t{os.getpid()}-{id(self)}"
+        for harness in ("codex", "claude"):
+            out = self.stop(plain, harness, f"{sid}-{harness}")
+            msg = json.loads(out)["systemMessage"]
+            self.assertIn("did not check", msg)
+            self.assertIn("not inside a git repository", msg)
+            self.assertNotIn("decision", json.loads(out))   # it tells the user; it does not trap the agent
+            self.assertEqual(self.stop(plain, harness, f"{sid}-{harness}"), "")   # once is enough
+
+    def test_inside_git_with_nothing_changed_it_stays_quiet(self):
+        repo = Repo({"app.py": "print('hi')\n"}, {})
+        sid = f"q{os.getpid()}-{id(self)}"
+        for event in ("SessionStart", "Stop"):
+            p = repo.run("--agent-hook", "codex", stdin=json.dumps({"cwd": repo.root, "hook_event_name": event, "session_id": sid}))
+            self.assertEqual(p.stdout.strip(), "", event)
 
 
 class HookReadsAreNotWrites(unittest.TestCase):

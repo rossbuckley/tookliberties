@@ -2049,6 +2049,38 @@ def _knob_subjects(key):
     return (leaf,)
 
 
+_GENERIC_STEMS = {"config", "configs", "settings", "constants", "consts", "defaults", "default", "main", "index", "app",
+                  "utils", "util", "helpers", "helper", "common", "lib", "core", "mod", "init", "server", "client",
+                  "base", "types", "models", "api", "routes", "views", "handlers", "env", "setup"}
+
+
+def _place_subjects(f: FileDiff, line) -> tuple:
+    """Names that place a value: the function it sits in, and the file when its name says something.
+    They count only together with the value itself, as in "change the preview_limit ceiling from 8 to 15"
+    for `max_rows = 15` inside preview_limit()."""
+    out = []
+    for h in f.hunks:
+        idx = next((n for n, x in enumerate(h) if x is line), None)
+        if idx is None:
+            continue
+        ind = _indent(line.text)
+        for j in range(idx - 1, -1, -1):
+            x = h[j]
+            if x.sign == "-" or not x.text.strip() or _indent(x.text) >= ind:
+                continue
+            m = _NAMED_DEF.search(_bare_code(x.text))
+            name = m and next((g for g in m.groups() if g), None)
+            if name:
+                out.append(name)
+                break
+            ind = _indent(x.text)   # an inner block: keep climbing
+        break
+    stem = re.sub(r"\.[^.]*$", "", base(f.path))
+    if stem.lower() not in _GENERIC_STEMS and len(words(stem)) >= 2:
+        out.append(stem)
+    return tuple(dict.fromkeys(out))
+
+
 _CFG_CONTAINER = re.compile(r"(?i)\b(?:default\w*|config\w*|setting\w*|option\w*|opts?\b|pref\w*|fallback\w*|constants?\b)")
 _ROW_FIELD_KEY = re.compile(
     r"""['"]?\b(?:id|uuid|email|name|title|customer\w*|user_?id|org_?id|workspace_?id|tenant_?id|"""
@@ -2086,7 +2118,8 @@ def d_defaults(c: Change):
                 if val in ("0", "-1") or (val == "1" and not (set(words(leaf)) & _COUNTED)):
                     continue   # initialisers, not choices
                 yield Finding("default-guessed", f"Guessed default: `{leaf}` = {val}", f.path, l.new, l.text,
-                              short=f"`{leaf}` = {val}", subjects=_knob_subjects(key), value=val.strip("'\""))
+                              short=f"`{leaf}` = {val}", subjects=_knob_subjects(key) + _place_subjects(f, l),
+                              value=val.strip("'\""))
             for m in _STR_DEFAULT.finditer(l.text):
                 leaf = m.group(1).split(".")[-1]
                 if leaf in old_keys:
@@ -2102,7 +2135,7 @@ def d_defaults(c: Change):
                         if _ROW_FIELD_KEY.search(win_text) or _RESPONSE_WRAP.search(head_line) or (quoted_key and not const_dict):
                             continue
                 yield Finding("default-guessed", f"Guessed default: `{leaf}` = '{m.group(2)}'", f.path, l.new, l.text,
-                              short=f"`{leaf}` = '{m.group(2)}'", subjects=(leaf,), value=m.group(2))
+                              short=f"`{leaf}` = '{m.group(2)}'", subjects=(leaf,) + _place_subjects(f, l), value=m.group(2))
 
 
 _NUMTOK = re.compile(r"(?<![\w.#])-?\d[\d_]*(?:\.\d+)?(?![\w.])")
@@ -2160,7 +2193,7 @@ def d_values(c: Change):
                         continue
                     found.append(Finding("value-changed", f"{verb} `{key}`: {olds[diff].group(0)} → {news[diff].group(0)}",
                                          f.path, a.new, a.text, short=f"`{key}` {olds[diff].group(0)} → {news[diff].group(0)}",
-                                         subjects=(key,), value=news[diff].group(0)))
+                                         subjects=(key,) + _place_subjects(f, a), value=news[diff].group(0)))
                     break
         if len(found) > 5:   # a table of data was edited; one row is enough
             yield Finding("value-changed", f"{len(found)} values changed in {base(f.path)}", f.path, found[0].line,
@@ -7456,6 +7489,26 @@ def run_agent_hook(mode: str = "auto") -> int:
     raw_sid = str(payload.get("session_id") or payload.get("conversationId") or "default")
     sid = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_sid)[:80]
 
+    def unchecked(why: str) -> int:
+        """A completion gate that examined nothing must say so instead of passing in silence. It tells the
+        user once per session and never blocks: the agent cannot fix a missing repository by retrying."""
+        if is_agy or event != "Stop":
+            if is_agy:
+                sys.stdout.write(agy_ok)
+            return 0
+        import hashlib
+        where = hashlib.sha256(cwd_hint.encode("utf-8", "replace")).hexdigest()[:12]
+        mark = Path(tempfile.gettempdir()) / "unasked-unchecked" / f"{sid}-{where}"
+        try:
+            if mark.exists():
+                return 0
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.touch()
+        except OSError:
+            pass
+        sys.stdout.write(json.dumps({"systemMessage": f"unasked did not check this session's changes: {why}"}) + "\n")
+        return 0
+
     if event == "PreToolUse":
         if root:
             try:
@@ -7502,9 +7555,8 @@ def run_agent_hook(mode: str = "auto") -> int:
         return 0   # never trap the agent in a second stop loop or non-normal termination
 
     if not root:
-        if is_agy:
-            sys.stdout.write(agy_ok)
-        return 0
+        return unchecked(f"{cwd_hint} is not inside a git repository. Run `git init` there to have changes "
+                         "checked, or pipe a diff to `unasked -`.")
 
     try:
         store = Path(git("rev-parse", "--absolute-git-dir", cwd=root).strip()) / "unasked"
@@ -7555,10 +7607,8 @@ def run_agent_hook(mode: str = "auto") -> int:
             return 0
         state["seen"] = sorted(seen | {x.fid for x in blockers})
         state_file.write_text(json.dumps(state), encoding="utf-8")
-    except (Fail, OSError):
-        if is_agy:
-            sys.stdout.write(agy_ok)
-        return 0
+    except (Fail, OSError) as err:
+        return unchecked(f"the scan failed ({clip(str(err), 160)}).")
 
     rows = rows_of(blockers)
     bullets = "\n".join(f"- [{tier(it[0].score)[1]}] {row_title(it)} ({it[0].file}:{it[0].line})" for it in rows[:8])
