@@ -295,6 +295,70 @@ class Detectors(unittest.TestCase):
         self.assertIn("Deleted test file: tests/test_old.py", t)
         self.assertIn("test-skipped", kinds(r))
 
+    def test_assertions_rewritten_to_check_less(self):
+        before = {"tests/test_calc.py": """
+            def test_price():
+                assert price(3, 2.5) == 7.5
+
+            def test_discount():
+                assert discount(200) == 180
+
+            def test_accept():
+                assert accept(0.96) is True
+
+            def test_rounding():
+                assert total(0.1, 0.2) == pytest.approx(0.3, rel=1e-6)
+            """, "web/cart.test.ts": """
+            test("cart", () => {
+              expect(cart.total()).toEqual(105);
+              expect(() => cart.add(-1)).toThrow(RangeError);
+              expect(cart.status).toBe("open");
+              expect(cart.items).toBeDefined();
+            });
+            """}
+        after = {"tests/test_calc.py": """
+            def test_price():
+                assert price(3, 2.5) is not None
+
+            def test_discount():
+                assert discount(200) > 0
+
+            def test_accept():
+                assert accept(0.96) in (True, False)
+
+            def test_rounding():
+                assert total(0.1, 0.2) == pytest.approx(0.3, rel=0.5)
+            """, "web/cart.test.ts": """
+            test("cart", () => {
+              expect(cart.total()).toBeDefined();
+              expect(() => cart.add(-1)).toThrow();
+              expect(cart.status).not.toBe("open");
+              expect(cart.items).toHaveLength(2);
+            });
+            """}
+        r = Repo(before, after).scan()
+        t = titles(r)
+        self.assertEqual(kinds(r).count("test-weakened"), 6, t)
+        for want in ("exact → exists: `assert price(3, 2.5) is not None`", "exact → range: `assert discount(200) > 0`",
+                     "exact → can't fail: `assert accept(0.96) in (True, False)`", "Tolerance widened, rel 1e-06 → 0.5",
+                     "exact → exists: `expect(cart.total()).toBeDefined();`", "exact → exists: `expect(() => cart.add(-1)).toThrow();`"):
+            self.assertIn(want, t)
+        self.assertNotIn("cart.status", t)   # an inverted expectation is a change of behaviour, not a weaker check
+        self.assertNotIn("cart.items", t)    # a stronger check is not reported
+
+        asked = Repo(before, after).scan(ask="fix the failing tests")
+        self.assertEqual(kinds(asked).count("test-weakened"), 6)   # "fix the tests" never covers making them check less
+        asked = Repo(before, after).scan(ask="loosen the tolerance in test_rounding")
+        self.assertEqual([d["title"].split(":")[0] for d in asked["asked"]], ["Tolerance widened, rel 1e-06 → 0.5"])
+
+    def test_tautologies_added_to_tests(self):
+        after = {"tests/test_new.py": "def test_it_works():\n    run()\n    assert True\n",
+                 "src/app.py": "def run():\n    assert True\n",   # only test files are judged
+                 "tests/test_cases.py": 'PLANTED = """\ndef test_x():\n    assert True\n"""\n'}   # code kept as data
+        r = Repo({}, after).scan()
+        self.assertEqual([d["title"] for d in r["decisions"] if d["kind"] == "test-weakened"],
+                         ["Assertion that can't fail: `assert True`"])
+
     def test_public_surface(self):
         before = {
             "api.ts": "export function getUser(id: string) {\n  return db.get(id);\n}\n\nexport function listUsers(page: number) {\n  return db.list(page);\n}\n",

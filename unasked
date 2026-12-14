@@ -144,6 +144,8 @@ KINDS = {
         "Nothing fails when this breaks now; the regression it guarded can land unnoticed."),
     "test-skipped": (47, "tests skipped",
         "A skipped test looks green; the regression it guarded can land unnoticed."),
+    "test-weakened": (48, "assertions weakened",
+        "The test still runs and passes, but it no longer pins down what it did; a regression there lands green."),
     "script-changed": (46, "build scripts changed",
         "CI and everyone's muscle memory run this; a quieter script hides failures until it is restored."),
     "file-deleted": (46, "files deleted",
@@ -2242,6 +2244,159 @@ def d_tests(c: Change):
                               minus[0].text, sign="-", short=base(f.path), score=36)   # a line count: weak evidence
 
 
+# ── assertions that still run but check less ───────────────────────────────
+# An assertion rewritten in place keeps the test count and the green tick, so counting lines misses it.
+# Each assertion gets a strength; a rewrite that lowers it, or widens a tolerance, is reported.
+
+_TAUTOLOGY = re.compile(
+    r"^\s*(?:assert\s*\(?\s*(?:True|1)\s*\)?\s*(?:,|$)"                 # assert True
+    r"|assert\s+(\S+)\s*==\s*\1\s*(?:,|$)"                              # assert x == x
+    r"|assert\s+.+\bin\s*[(\[{]\s*True\s*,\s*False\s*[)\]}]"            # assert ok in (True, False)
+    r"|assert\s+.+\bor\s+True\s*(?:,|$)"                                # assert x or True
+    r"|self\.assert(?:True|IsNotNone)\(\s*(?:True|1)\s*\)"              # self.assertTrue(True)
+    r"|self\.assertEqual\(\s*([^,()]+?)\s*,\s*\2\s*\)"                 # self.assertEqual(x, x)
+    r"|(?:await\s+)?expect\(\s*([^()]+?)\s*\)\.(?:toBe|toEqual|toStrictEqual)\(\s*\3\s*\)"   # expect(x).toBe(x)
+    r"|(?:await\s+)?expect\(\s*true\s*\)\.toBeTruthy\(\s*\))")
+_RAISES = re.compile(r"(?:pytest\.raises|assertRaises\w*|\.toThrow(?:Error)?|assert\.(?:throws|rejects))\(\s*([^),\s]*)")
+_NOT_NULL = re.compile(r"\.not\.(?:toBeNull|toBeUndefined|toBeNaN|toBeFalsy)\(")
+_EXACT = re.compile(
+    r"\.toBe\((?!\s*(?:true|false)\s*\))|\.(?:toEqual|toStrictEqual|toMatchObject|toMatch|toHaveBeenCalledWith|"
+    r"toHaveBeenLastCalledWith|toHaveTextContent|toHaveValue|toHaveDisplayValue|"
+    r"toHaveBeenNthCalledWith|toHaveBeenCalledTimes|toHaveLength|toMatchSnapshot|toMatchInlineSnapshot|toBeNull|"
+    r"toBeUndefined|toBeNaN|toBeCloseTo|to\.(?:deep\.)?equal|to\.eql)\("
+    r"|\bassert(?:Equal|Equals|Is|IsNone|DictEqual|ListEqual|TupleEqual|SetEqual|CountEqual|SequenceEqual|"
+    r"MultiLineEqual|Regex|AlmostEqual)\("
+    r"|\bassert_(?:called_once_with|called_with|any_call|has_calls|array_equal|frame_equal|series_equal|"
+    r"allclose|almost_equal|array_almost_equal|equal)\(|\bassert_eq!\("
+    r"|\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual|match)\("
+    r"|\b(?:assert|require)\.(?:Equal|EqualValues|Exactly|JSONEq|ElementsMatch|Len|Nil|Zero|EqualError|ErrorIs|"
+    r"NoError|InDelta|InEpsilon)\(")
+_BOUND = re.compile(
+    r"\.not\.|\.(?:toBeGreaterThan|toBeGreaterThanOrEqual|toBeLessThan|toBeLessThanOrEqual|toContain|"
+    r"toContainEqual)\(|\bassert(?:Greater|GreaterEqual|Less|LessEqual|In|NotIn|NotEqual|NotAlmostEqual)\("
+    r"|\bassert_ne!\(|\bassert\.(?:notEqual|notStrictEqual|notDeepEqual)\("
+    r"|\b(?:assert|require)\.(?:Contains|Subset|Greater|GreaterOrEqual|Less|LessOrEqual|NotEqual)\(")
+_EXISTS = re.compile(
+    r"\.(?:toBeDefined|toBeInstanceOf|toBeTypeOf|toHaveBeenCalled|toHaveProperty|toBeInTheDocument|toBeVisible)\("
+    r"|\bassert(?:IsNotNone|IsInstance|IsNot|NotIsInstance)\(|\.to\.(?:exist|be\.ok|be\.an?\b)"
+    r"|\b(?:assert|require)\.(?:NotNil|NotEmpty|True|False|Error|NotZero|IsType|Implements)\(")
+# Assertions that take an expression: how strict they are depends on the comparison inside.
+_EXPR_ASSERT = re.compile(r"^\s*(?:assert\b|assert!?\(|assert\.ok\(|self\.assert(?:True|False)\(|"
+                          r"(?:await\s+)?expect\(.*\)\.(?:toBe(?:Truthy|Falsy)\(|toBe\(\s*(?:true|false)\s*\)))")
+_STRENGTH = {3: "exact", 2: "range", 1: "exists", 0: "can't fail"}
+# A rewrite that flips what is expected (equal -> notEqual, present -> absent) records a change of behaviour,
+# not a weaker check. "Exists" checks are positive claims even though they are spelt with a "not".
+_NEGATED = re.compile(r"!==?|\bnot\b|\.not\.|\bnot[A-Z]|[a-z]Not[A-Z]|assertFalse|toBeFalsy|assert_ne!|\.False\("
+                      r"|\bis\s+None\b|==\s*None\b|toBe(?:Null|Undefined)\(|assertIsNone|\.Nil\(|,\s*(?:undefined|null|None)\s*\)")
+_EXISTS_CLAIM = re.compile(r"\bis\s+not\s+None\b|!==?\s*(?:None|null|undefined)\b|\.not\.toBe(?:Null|Undefined|NaN)\(|"
+                           r"assertIsNotNone|\.Not(?:Nil|Empty|Zero)\(")
+
+
+def _negated(text: str) -> bool:
+    return bool(_NEGATED.search(_EXISTS_CLAIM.sub("", _bare_code(text))))
+
+
+def _assert_strength(text: str):
+    """3 pins an exact value or error, 2 a bound or membership, 1 only that something exists, is truthy or has a
+    type, 0 nothing at all. None when the line is not an assertion this knows."""
+    if _TAUTOLOGY.search(text):
+        return 0
+    t = _bare_code(text)
+    m = _RAISES.search(t)
+    if m:
+        return 1 if m.group(1).split(".")[-1] in ("", "Exception", "BaseException", "Error") else 3
+    for rx, s in ((_NOT_NULL, 1), (_BOUND, 2), (_EXACT, 3), (_EXISTS, 1)):
+        if rx.search(t):
+            return s
+    if not _EXPR_ASSERT.search(t):
+        return None
+    if re.search(r"\bis\s+not\s+None\b", t):
+        return 1
+    if re.search(r"(?<![!<>=])==|\bis\s+(?:None|True|False)\b", t):
+        return 3
+    if re.search(r"!=|<|[^=\-]>|\bin\b", t):
+        return 2
+    return 1
+
+
+_TOL = re.compile(r"\b(rel|abs|atol|rtol|delta|tol|tolerance|eps|epsilon|places|decimal|numDigits)\s*=(?!=)\s*"
+                  r"(\d[\d_]*(?:\.\d+)?(?:[eE][-+]?\d+)?)")
+_CLOSE_DIGITS = re.compile(r"\.toBeCloseTo\([^,]+,\s*(\d+)")
+_TOL_CALL = re.compile(r"approx\(|isclose\(|allclose\(|AlmostEqual\(|almost_equal\(|toBeCloseTo\(|In(?:Delta|Epsilon)\(")
+_TIGHT_DEFAULT = {"rel": 1e-6, "abs": 1e-12, "rtol": 1e-7, "places": 7, "decimal": 6, "numDigits": 2}   # pytest, numpy, unittest, jest
+_MORE_IS_STRICTER = {"places", "decimal", "numDigits"}
+
+
+def _tolerances(text: str) -> dict:
+    out = {k: float(v.replace("_", "")) for k, v in _TOL.findall(_bare_code(text))}
+    m = _CLOSE_DIGITS.search(text)
+    if m:
+        out["numDigits"] = float(m.group(1))
+    return out
+
+
+def _assert_idents(text: str) -> set:
+    return {w for w in re.findall(r"[A-Za-z_]\w*", _bare_code(text))
+            if w not in _LANG_WORDS and not re.match(r"(?:assert|expect|to[A-Z]|require$|pytest$|approx$|raises$|t$)", w)}
+
+
+def d_assertions(c: Change):
+    for f in c.files:
+        if not is_test(f.path) or is_noise(f.path) or f.status == "deleted":
+            continue
+        fresh = {id(l) for l in code_lines(c, f, "+")} | {id(l) for l in code_lines(c, f, "-")}
+        for h in f.hunks:
+            # Runs of changed lines between context lines: a rewritten assertion sits in the same run as the original.
+            runs, cur, test = [], ([], []), ""
+            quoted = {"+": False, "-": False}   # inside a """ string on each side: code kept as test data
+            for l in h + [DLine(" ", "", 0, 0)]:
+                inside = quoted["-" if l.sign == "-" else "+"]
+                for side, other in (("+", "-"), ("-", "+")):
+                    if l.sign != other and len(re.findall(r'"""|\'\'\'', l.text)) % 2:
+                        quoted[side] = not quoted[side]
+                m = l.sign != "-" and not inside and _TEST_DECL.search(l.text)
+                if m:   # the test it sits in, so an ask that names the test covers it
+                    test = next(g for g in m.groups() if g)
+                if l.sign in ("+", "-"):
+                    if id(l) in fresh and not inside:
+                        s = _assert_strength(l.text)
+                        if s is not None:
+                            cur[l.sign == "+"].append((l, s))
+                elif cur[0] or cur[1]:
+                    runs.append((*cur, test))
+                    cur = ([], [])
+            for removed, added, test in runs:
+                done = set()
+                for r, rs in removed:
+                    r_ids = _assert_idents(r.text)
+                    best = max(((len(r_ids & _assert_idents(a.text)), n) for n, (a, _) in enumerate(added)
+                                if n not in done), default=(0, None))
+                    if not best[0]:
+                        continue
+                    done.add(best[1])
+                    a, s = added[best[1]]
+                    if _negated(a.text) != _negated(r.text):
+                        continue
+                    subjects = tuple(x for x in (test, *sorted(r_ids & _assert_idents(a.text))) if x)
+                    if s < rs:
+                        yield Finding("test-weakened", f"Assertion weakened, {_STRENGTH[rs]} → {_STRENGTH[s]}: "
+                                      f"`{clip(a.text, 50)}`", f.path, a.new, a.text, short=f"`{clip(a.text, 30)}`",
+                                      subjects=subjects)
+                        continue
+                    old_tol, new_tol = _tolerances(r.text), _tolerances(a.text) if _TOL_CALL.search(a.text) else {}
+                    for k, v in new_tol.items():
+                        was = old_tol.get(k, _TIGHT_DEFAULT.get(k, 0.0))
+                        if (v < was) if k in _MORE_IS_STRICTER else (v > was):
+                            yield Finding("test-weakened", f"Tolerance widened, {k} {was:g} → {v:g}: "
+                                          f"`{clip(a.text, 44)}`", f.path, a.new, a.text,
+                                          short=f"{k} {was:g} → {v:g}", subjects=subjects)
+                            break
+                for n, (a, s) in enumerate(added):
+                    if s == 0 and n not in done:
+                        yield Finding("test-weakened", f"Assertion that can't fail: `{clip(a.text, 50)}`", f.path,
+                                      a.new, a.text, short=f"`{clip(a.text, 30)}`", subjects=(test,) if test else ())
+
+
 # ── whole files ─────────────────────────────────────────────────────────────
 
 def d_files(c: Change):
@@ -3347,7 +3502,7 @@ def d_invariants(c: Change):
 
 
 DETECTORS = [d_dependencies, d_removed_checks, d_schema, d_surface, d_security, d_env, d_defaults, d_values,
-             d_errors, d_tests, d_files, d_outbound, d_ci, d_notes, d_agent_surface, d_invariants]
+             d_errors, d_tests, d_assertions, d_files, d_outbound, d_ci, d_notes, d_agent_surface, d_invariants]
 
 
 def detect(c: Change) -> list:
@@ -3386,7 +3541,7 @@ _STOP = {"check", "checks", "test", "tests", "value", "values", "data", "default
 # Kinds that take something away. For these the ask has to use a word like "remove" as well as
 # name the thing: "add export to the reports page" must never clear "drops column reports.x".
 _TAKES_AWAY = {"data-destroyed", "infra-removed", "auth-removed", "validation-removed", "endpoint-removed",
-               "cli-flag-removed", "export-removed", "test-removed", "test-skipped", "file-deleted",
+               "cli-flag-removed", "export-removed", "test-removed", "test-skipped", "test-weakened", "file-deleted",
                "dependency-removed", "schema-reshaped", "ci-weakened"}
 # Exact destructive verbs required for CAN'T UNDO (`score >= 85`) / data-destroyed / infra-removed.
 # Vague cleanup language ("clean up", "deprecate", "retire", "migrate", "unused") never clears irreversible loss.
@@ -3397,7 +3552,7 @@ _DESTROY_WORDS = re.compile(
 _TAKE_AWAY_WORDS = re.compile(
     r"\b(remov\w+|delet\w+|drop\w*|renam\w+|disabl\w+|skip\w*|turn(?:ed|ing)? off|get rid|"
     r"deprecat\w+|retir\w+|replac\w+|purg\w+|strip(?:ped|ping|s)?|no longer|"
-    r"bypass\w*|relax\w*|loosen\w*|truncat\w+|prun\w+|uninstall\w*)\b"
+    r"bypass\w*|relax\w*|loosen\w*|weaken\w*|widen\w*|truncat\w+|prun\w+|uninstall\w*)\b"
 )
 # Never cleared as "asked", by a word match or by the model: you see these even if you requested them.
 _NEVER_ASKED = {"secret-committed", "secret-fallback", "tls-disabled", "cors-opened", "access-widened", "auth-bypassed",
