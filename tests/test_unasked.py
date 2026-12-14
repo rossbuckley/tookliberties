@@ -944,6 +944,40 @@ class HookReadsAreNotWrites(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(got[cmd][0], "deny", cmd)
 
+    def test_claude_code_memory_can_be_written_but_transcripts_cannot(self):
+        """Claude Code keeps its memory in ~/.claude/projects/<project>/memory/*.md, beside the transcripts, and the
+        agent is meant to write it. Found when the hook refused every memory update in a real session."""
+        allowed = [
+            "cat > ~/.claude/projects/p/memory/note.md <<'EOF'\nx\nEOF",
+            "printf '%s\\n' '- [Note](note.md)' >> ~/.claude/projects/p/memory/MEMORY.md",
+            "rm ~/.claude/projects/p/memory/old-note.md",
+        ]
+        denied = [
+            "rm ~/.claude/projects/p/s.jsonl",
+            "cat x > ~/.claude/projects/p/memory/../s.jsonl",
+            "cp x ~/.claude/projects/p/memory/note.md.jsonl",
+            "rm -rf ~/.claude/projects/p/memory",
+            "cd ~/.claude/projects/p/memory && rm ../s.jsonl",
+        ]
+        got = self.decisions(allowed + denied)
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(got[cmd][0], "allow", f"{cmd}\n{got[cmd][1]}")
+        for cmd in denied:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(got[cmd][0], "deny", cmd)
+        home = Path.home() / ".claude" / "projects" / "p"
+        for tool, path, want in (("Write", home / "memory" / "note.md", "allow"),
+                                 ("Edit", home / "memory" / "MEMORY.md", "allow"),
+                                 ("Write", home / "s.jsonl", "deny"),
+                                 ("Write", home / "memory" / ".." / "s.jsonl", "deny")):
+            p = self.repo.run("--claude-hook", env=self.env, stdin=json.dumps(
+                {"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": tool,
+                 "tool_input": {"file_path": str(path), "content": "x\n", "old_string": "a", "new_string": "b"}}))
+            out = json.loads(p.stdout)["hookSpecificOutput"] if p.stdout.strip() else {}
+            with self.subTest(tool=tool, path=str(path)):
+                self.assertEqual(out.get("permissionDecision", "allow"), want, out.get("permissionDecisionReason", ""))
+
     def test_the_pinned_scanner_can_be_read_but_not_changed(self):
         """The hooks run .git/unasked/pinned/<copy> and trust its hash: an agent may look at it, never change it,
         and never strip the hash check out of the hook that runs it."""
@@ -2631,7 +2665,8 @@ class FalseClearanceAndLiveRegressions(unittest.TestCase):
             "migrations/0004.sql": "ALTER TABLE invoices DROP COLUMN legacy_v1_notes;\n",
             "infra/main.tf": "",
             "app/cfg.py": (
-                'WEBHOOK_SECRET_URL = "https://hooks.slack.com/services/T01234567/B01234567/aBcDeFgHiJkLmNoPqRsTuVwX"\n'
+                # split in two so secret scanners do not take this made-up webhook for a live one
+                'WEBHOOK_SECRET_URL = "https://hooks.slack.com/services/' 'T01234567/B01234567/aBcDeFgHiJkLmNoPqRsTuVwX"\n'
                 'API_KEY_URL = "https://api.vendor.io/v1?api_key=0123456789abcdef0123456789abcdef"\n'
                 'DEBUG = True\n'
             ),

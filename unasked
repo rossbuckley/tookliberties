@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 _SCANNER: dict = {}
 
 
@@ -5791,9 +5791,11 @@ def _forget_old_sessions(store: Path, days: int = 14):
         shutil.rmtree(store / "objects", ignore_errors=True)
 
 
+# Claude Code keeps its memory beside the transcripts (projects/<project>/memory/*.md) and the agent is meant to
+# write it; the transcripts are what the ask is read from, so they stay protected.
 _PROTECTED_HOOK_REL = re.compile(
     r"(?:^|/)(?:\.unasked-approved$|"
-    r"\.claude/(?:settings[^/]*\.json$|hooks(?:/|$)|projects(?:/|$))|"
+    r"\.claude/(?:settings[^/]*\.json$|hooks(?:/|$)|projects(?!/[^/]+/memory/[^/]+\.md$)(?:/|$))|"
     r"\.gemini/(?:settings[^/]*\.json$|hooks(?:/|$)|antigravity(?:/|$))|"
     r"\.codex/(?:hooks[^/]*\.json$|config\.toml$|sessions(?:/|$))|"
     r"[._]agents?/(?:hooks[^/]*\.json$|hooks(?:/|$))|"
@@ -5805,7 +5807,8 @@ _GLOB_TAIL = r"[\w*?\[\].-]*"
 _PROTECTED_SHELL_PATH = re.compile(
     rf"(?:^|[\s\"'=/(\[{{:])(?:\.unasked-approv{_GLOB_TAIL}|"
     rf"\.unask[\w*?\[\]-]*approved{_GLOB_TAIL}|"
-    rf"\.claude[\w*?\[\]-]*/(?:set{_GLOB_TAIL}|h[\w*?\[\]-]*ks{_GLOB_TAIL}|proj{_GLOB_TAIL})|"
+    rf"\.claude[\w*?\[\]-]*/(?:set{_GLOB_TAIL}|h[\w*?\[\]-]*ks{_GLOB_TAIL}|"
+    rf"proj{_GLOB_TAIL}(?![\w*?\[\].-])(?!/[^/\s\"'*?\[\]$`]+/memory/[\w.-]+\.md(?![^\s\"';|&)<>])))|"
     rf"\.gemini[\w*?\[\]-]*/(?:set{_GLOB_TAIL}|h[\w*?\[\]-]*ks{_GLOB_TAIL}|antigrav{_GLOB_TAIL})|"
     rf"\.codex[\w*?\[\]-]*/(?:h[\w*?\[\]-]*ks{_GLOB_TAIL}|conf{_GLOB_TAIL}|sess{_GLOB_TAIL})|"
     rf"[._]agents?[\w*?\[\]-]*/h[\w*?\[\]-]*ks{_GLOB_TAIL}|"

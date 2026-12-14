@@ -1,8 +1,10 @@
 # unasked
 
+[![tests](https://github.com/rossbuckley1990-hash/unasked/actions/workflows/tests.yml/badge.svg)](https://github.com/rossbuckley1990-hash/unasked/actions/workflows/tests.yml) [![release](https://img.shields.io/github/v/release/rossbuckley1990-hash/unasked)](https://github.com/rossbuckley1990-hash/unasked/releases/latest) ![python](https://img.shields.io/badge/python-3.9%2B-blue) [![license](https://img.shields.io/github/license/rossbuckley1990-hash/unasked)](LICENSE)
+
 Run one command on a change and get the short list of decisions nobody asked for, ranked by how hard each is to undo.
 
-An agent hands back 2,000 changed lines. Buried in them are choices nobody made on purpose: a new dependency, a removed check, a guessed default. `unasked` reads the diff, compares it with what you asked for, and lists what is left over.
+An agent hands back 2,000 changed lines. Buried in them are choices nobody made on purpose: a new dependency, a removed check, a test rewritten to check less, a guessed default. `unasked` reads the diff, compares it with what you asked for, and lists what is left over.
 
 ```
 $ unasked --ask "Add CSV export to the reports page"
@@ -24,7 +26,13 @@ HARD TO UNDO
 
 ## Use
 
-One file, Python 3.9+, no dependencies. Put `unasked` on your PATH.
+One file, Python 3.9+, no dependencies. Install the latest release into `~/.local/bin`:
+
+```
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/latest/download/unasked -o ~/.local/bin/unasked && chmod +x ~/.local/bin/unasked
+```
+
+Or download `unasked` from the [latest release](https://github.com/rossbuckley1990-hash/unasked/releases/latest) and put it anywhere on your PATH. `unasked --version` says which one you have.
 
 | Command | What it reads |
 | --- | --- |
@@ -101,6 +109,7 @@ Patterns cannot see that totals are now rounded to two decimals, or that paginat
 - It raises false alarms. On 200 real Homebrew commits it had never been run on, it stayed silent on 185 and reported 23 findings on the rest; by the author's reading 2 were wrong, 8 were worth a reviewer's glance and 13 were true but minor (mostly "fewer assertions" in a rewritten test).
 - The checks added in 0.2 (agent files, hidden Unicode, MCP servers, missing sibling guards, defeated Python guards) were run on 715 further real commits: 400 from Homebrew and 315 from a Python project. They added five findings, all "agent instructions changed" and all true; three were cleared by the commit message. Those commits contain none of the attacks these checks exist for, so the run shows they stay quiet on ordinary work. That they catch the real thing rests on the planted cases in the tests.
 - Routes that exist to be public (login, sign-up, password reset, OAuth callbacks, webhooks, `/public/…`) are not held to their siblings' guard, and an early return that refuses, redirects or answers a CORS preflight is not a bypass. Any other new route without the guard, or query without its table's tenant filter, is listed as hard to undo unless the ask names it and says it is public or spans tenants.
+- The weakened-test check (0.3) was run on 567 real commits that touched tests (1,180 test-file changes): 3 findings, all real weakenings (`== 2` → `>= 1` and the like). It does not see a changed expected value (`== 105` → `== 104`), an assertion split over several lines, an `abs(a - b) < tol` bound, or a rewrite separated from the original by unchanged lines.
 - The note on a removed or changed export ("still named in 3 files this change does not touch") is a name match. It cannot tell a caller from a namesake.
 - A check that moves is reported as removed from where it was. That is deliberate: "still called somewhere" is not "still applied here".
 - Credentials are found by pattern, so some are missed. `python3 tests/bench_credentials.py` runs a pinned copy over synthetic cases written to get past the patterns, and lists what it missed and what it flagged by mistake. It misses: webhook URLs and database URLs with a password, unless the variable's name says secret; a key in a code comment; unquoted values in `.env` files and Dockerfile `ENV` lines without a provider prefix; base64 values in Kubernetes Secrets; keys split across string literals or encoded; keys in test files, fixtures and Markdown; `Authorization: Basic` in logs; and an unquoted `Authorization: Bearer` outside logs. A credential it does not recognise is not redacted either.
@@ -109,7 +118,7 @@ Patterns cannot see that totals are now rounded to two decimals, or that paginat
 - Logs and data dumps (`.jsonl`, `.ndjson`, `.log`, `.csv`, `.tsv`) are read only for leaked keys. In `.json` and `.xml` data, a URL counts as an outbound host only under a key that names an endpoint.
 - A diff piped in on stdin has three lines of context, so a dependency far below its `"devDependencies": {` line is reported as a runtime dependency. Run it inside the repo to avoid that.
 - The Claude Code hook compares what git would track. Ignored files are outside it, and if it is installed in the middle of a session, that session's first stop becomes its starting point. It has been run in real sessions: it handed a removed admin check back to the agent once, and stayed quiet when the request named that removal.
-- `PreToolUse` lets a shell command name an approval file, hook config or agent transcript when it can see the command only reads it: redirects that write elsewhere, readers such as `cat`, `grep`, `jq`, `find`, `sed -n` and `git show` (with options that do not write), and Python on the command line that only reads. Other interpreters' code is not read, so `node -e`, `perl` or `ruby` naming such a path is refused. It follows what one command does with the path: `cd` into it, a variable set from it, a pipe into `xargs`, `sh` or a loop, a file written from it. It does not follow a path built while the command runs, or one carried from one command to the next in a file.
+- `PreToolUse` lets a shell command name an approval file, hook config or agent transcript when it can see the command only reads it: redirects that write elsewhere, readers such as `cat`, `grep`, `jq`, `find`, `sed -n` and `git show` (with options that do not write), and Python on the command line that only reads. Other interpreters' code is not read, so `node -e`, `perl` or `ruby` naming such a path is refused. It follows what one command does with the path: `cd` into it, a variable set from it, a pipe into `xargs`, `sh` or a loop, a file written from it. It does not follow a path built while the command runs, or one carried from one command to the next in a file. Claude Code's memory files (`~/.claude/projects/<project>/memory/*.md`) sit beside the transcripts and stay writable: the agent is meant to keep them.
 - `--deep` through the `claude` CLI has been run for real. The direct Anthropic `--api` call has been run against the live API too. The OpenAI and Gemini calls are tested only against a local stand-in. Their default model names were checked against each provider's own pages on 14 November 2026 and will go stale: pass `--model` when one is rejected.
 - "Asked" is matched on words. An ask of "clean up the auth module" will not clear individual removals; they are listed and you decide.
 - Line numbers on removed lines (marked `−`) refer to the file before the change.
