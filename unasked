@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 _SCANNER: dict = {}
 
 
@@ -5792,11 +5792,12 @@ def _forget_old_sessions(store: Path, days: int = 14):
 
 
 # Claude Code keeps its memory beside the transcripts (projects/<project>/memory/*.md) and the agent is meant to
-# write it; the transcripts are what the ask is read from, so they stay protected.
+# write it; the transcripts are what the ask is read from, so they stay protected. Antigravity keeps the projects it
+# works on in antigravity/scratch/, beside its own logs: those are the user's code, not transcripts.
 _PROTECTED_HOOK_REL = re.compile(
     r"(?:^|/)(?:\.unasked-approved$|"
     r"\.claude/(?:settings[^/]*\.json$|hooks(?:/|$)|projects(?!/[^/]+/memory/[^/]+\.md$)(?:/|$))|"
-    r"\.gemini/(?:settings[^/]*\.json$|hooks(?:/|$)|antigravity(?:/|$))|"
+    r"\.gemini/(?:settings[^/]*\.json$|hooks(?:/|$)|antigravity(?!/scratch/)(?:/|$))|"
     r"\.codex/(?:hooks[^/]*\.json$|config\.toml$|sessions(?:/|$))|"
     r"[._]agents?/(?:hooks[^/]*\.json$|hooks(?:/|$))|"
     r"\.git/(?:hooks(?:/|$)|config$|unasked(?:/|$))|"
@@ -5809,7 +5810,8 @@ _PROTECTED_SHELL_PATH = re.compile(
     rf"\.unask[\w*?\[\]-]*approved{_GLOB_TAIL}|"
     rf"\.claude[\w*?\[\]-]*/(?:set{_GLOB_TAIL}|h[\w*?\[\]-]*ks{_GLOB_TAIL}|"
     rf"proj{_GLOB_TAIL}(?![\w*?\[\].-])(?!/[^/\s\"'*?\[\]$`]+/memory/[\w.-]+\.md(?![^\s\"';|&)<>])))|"
-    rf"\.gemini[\w*?\[\]-]*/(?:set{_GLOB_TAIL}|h[\w*?\[\]-]*ks{_GLOB_TAIL}|antigrav{_GLOB_TAIL})|"
+    rf"\.gemini[\w*?\[\]-]*/(?:set{_GLOB_TAIL}|h[\w*?\[\]-]*ks{_GLOB_TAIL}|"
+    rf"antigrav{_GLOB_TAIL}(?![\w*?\[\].-])(?!/scratch/))|"
     rf"\.codex[\w*?\[\]-]*/(?:h[\w*?\[\]-]*ks{_GLOB_TAIL}|conf{_GLOB_TAIL}|sess{_GLOB_TAIL})|"
     rf"[._]agents?[\w*?\[\]-]*/h[\w*?\[\]-]*ks{_GLOB_TAIL}|"
     rf"\.git[\w*?\[\]-]*/(?:\*+|h[\w*?\[\]-]*ks{_GLOB_TAIL}|conf{_GLOB_TAIL}|unask{_GLOB_TAIL})|"
@@ -6981,6 +6983,39 @@ def _drop_inert_heredocs(cmd: str) -> tuple:
     return "\n".join(out), forged
 
 
+_CLAUDE_MEMORY_DIR = re.compile(r"(?:^|/)\.claude/projects/[^/]+/memory$")
+
+
+def _copy_destination(args: list) -> str:
+    """Where `cp` writes: its -t directory, or else its last operand ('' with fewer than two operands)."""
+    ops, after = [], False
+    for i, a in enumerate(args):
+        if after or a == "-" or not a.startswith("-"):
+            ops.append(a)
+        elif a == "--":
+            after = True
+        elif a in ("-t", "--target-directory"):
+            return args[i + 1] if i + 1 < len(args) else ""
+        elif a.startswith("--target-directory="):
+            return a.split("=", 1)[1]
+    return ops[-1] if len(ops) >= 2 else ""
+
+
+def _program_given(prog: str, args: list) -> bool:
+    """`curl … | python3 -c '…'`, `| node -e '…'`, `| python3 tool.py`: the code is on the command line or in a file,
+    so what is piped in is data. A shell, `python3 -` or a bare `python3` runs what it is given."""
+    if prog in _SHELL_INTERPS or prog in ("source", "."):
+        return False
+    for a in args:
+        if a == "-":
+            return False
+        if a in ("-c", "-e", "-E", "-m", "-p", "--eval", "--print") or (prog.startswith("python") and re.fullmatch(r"-[A-Za-z]*c", a)):
+            return True
+        if not a.startswith("-"):
+            return bool(re.search(r"\.(?:py|js|mjs|cjs|pl|rb)$", a))   # a script file; anything else may be an option's value
+    return False
+
+
 def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
     """Inspect a PreToolUse call before execution and return a non-empty block reason when unsafe/unauthorised."""
     if isinstance(payload.get("toolCall"), dict):
@@ -7011,13 +7046,15 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
         for u1, u2 in pipes:
             piped_to.setdefault(id(u1), []).append(u2)
         inside = ""     # a protected directory this command has cd'd into, where short paths name protected files
+        mem_dir = ""    # Claude Code's memory folder, once cd'd into: short paths are judged as files in it
         named_by = {}   # variables set from something that named a protected path -> that path
         carried = {}    # files this command wrote from something that named a protected path -> that path
 
         for u1, u2 in pipes:
             p1, p2 = os.path.basename(u1[1]).lower(), os.path.basename(u2[1]).lower()
             is_b64_dec = p1 == "base64" and any(a in ("-d", "--decode", "-D") for a in u1[2])
-            if (p1 in ("curl", "wget") or is_b64_dec) and p2 in (*_SHELL_INTERPS, "source", ".", "python", "python3", "node", "perl", "ruby"):
+            if (p1 in ("curl", "wget") or is_b64_dec) and p2 in (*_SHELL_INTERPS, "source", ".", "python", "python3", "node", "perl", "ruby") \
+                    and not _program_given(p2, u2[2]):
                 return "unasked PreToolUse: piping remote or encoded content directly into a shell/interpreter is blocked."
 
         has_db_cli = False
@@ -7147,20 +7184,25 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
 
             # Protected files: a write to one is a no; naming one is fine when the command can be seen only to read.
             words, redirs, dyn = _shell_words(raw_seg, known)
+            base = mem_dir or root
             for op, t, d in redirs:
                 if not d and _writes(op, t, d) and (
-                        _names_protected(t, root) or (inside and not os.path.isabs(t))):
+                        _names_protected(t, base) or (inside and not os.path.isabs(t))):
                     return f"unasked PreToolUse: agents may not modify or delete `{clip(t, 80)}`; {_PROTECTED_WHAT}."
             touched = {_norm_repo_rel(w, root) for w in words + [t for op, t, d in redirs if not _writes(op, t, d)]
                        if w and not w.startswith("-") and "\0" not in w} if carried else set()
             seen = (
-                _protected_mention(seg_check_str, seg_check_str.split() if plow == "git" else args, root)
+                _protected_mention(seg_check_str, seg_check_str.split() if plow == "git" else args, base)
                 or inside
                 or next((origin for name, origin in named_by.items()
                          if name in words or re.search(r"\$\{?" + re.escape(name) + r"\b", raw_seg)), "")
                 or next((origin for p, (origin, writer, t) in carried.items() if writer is not unit and (
                     p in touched or any(re.search(r"(?<![\w.-])" + re.escape(t) + r"(?![\w.-])", w) for w in words))), "")
             )
+            if seen and plow == "cp" and not inside and not dyn and not _has_option(args, ("--link", "--symbolic-link"), "ls"):
+                dest = _copy_destination(args)
+                if dest and not _names_protected(dest, base):
+                    seen = ""   # copying out of a protected place only reads it (a link would not be a copy)
             if seen:
                 blk, sets = _protected_segment_block(words, redirs, dyn, seen)
                 if blk:
@@ -7186,7 +7228,11 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                         carried[_norm_repo_rel(t, root)] = (seen, nxt, t)
             if plow in ("cd", "pushd"):
                 to = next((a for a in args if not a.startswith("-")), "")
-                if seen or (to and not re.search(r"[$`*?\[]", to) and _protected_place(to, root)):
+                if mem_dir:   # moving on from the memory folder: short paths are protected again
+                    inside, mem_dir = inside or mem_dir, ""
+                elif to and not re.search(r"[$`*?\[]", to) and _CLAUDE_MEMORY_DIR.search(os.path.expanduser(to).rstrip("/")):
+                    mem_dir = os.path.expanduser(to).rstrip("/")
+                elif seen or (to and not re.search(r"[$`*?\[]", to) and _protected_place(to, root)):
                     inside = seen or to
 
             if plow == "rm":
