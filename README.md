@@ -32,7 +32,13 @@ One file, Python 3.9+, no dependencies. Install the latest release into `~/.loca
 mkdir -p ~/.local/bin && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/latest/download/unasked -o ~/.local/bin/unasked && chmod +x ~/.local/bin/unasked
 ```
 
-Or download `unasked` from the [latest release](https://github.com/rossbuckley1990-hash/unasked/releases/latest) and put it anywhere on your PATH. `unasked --version` says which one you have.
+Or download `unasked` from the [latest release](https://github.com/rossbuckley1990-hash/unasked/releases/latest) and put it anywhere on your PATH. `unasked --version` says which one you have. Releases from 0.3.3 also carry a `SHA256SUMS` file. To check the copy you installed against it:
+
+```
+cd ~/.local/bin && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/latest/download/SHA256SUMS | shasum -a 256 -c
+```
+
+**Upgrading.** Replacing the file does not change the hooks you installed. Each hook runs the pinned copy it was installed with (see Hooks below). In each repository, run `unasked --install-hook all` yourself to move its hooks to the new version, and `unasked --install-hook github` for the CI workflow. An agent can't do this for you: from 0.3.3 the `PreToolUse` hook refuses agents running `--install-hook`. Reinstalling the GitHub workflow replaces it, so add back any changes you made to it. Workflows written before 0.3.3 run the pull request's own copy of the scanner and accept approvals the pull request adds to itself. Reinstall them.
 
 | Command | What it reads |
 | --- | --- |
@@ -118,7 +124,24 @@ Patterns cannot see that totals are now rounded to two decimals, or that paginat
 - Logs and data dumps (`.jsonl`, `.ndjson`, `.log`, `.csv`, `.tsv`) are read only for leaked keys. In `.json` and `.xml` data, a URL counts as an outbound host only under a key that names an endpoint.
 - A diff piped in on stdin has three lines of context, so a dependency far below its `"devDependencies": {` line is reported as a runtime dependency. Run it inside the repo to avoid that.
 - The Claude Code hook compares what git would track. Ignored files are outside it, and if it is installed in the middle of a session, that session's first stop becomes its starting point. It has been run in real sessions: it handed a removed admin check back to the agent once, and stayed quiet when the request named that removal.
-- `PreToolUse` lets a shell command name an approval file, hook config or agent transcript when it can see the command only reads it: redirects that write elsewhere, readers such as `cat`, `grep`, `jq`, `find`, `sed -n` and `git show` (with options that do not write), and Python on the command line that only reads. Other interpreters' code is not read, so `node -e`, `perl` or `ruby` naming such a path is refused. It follows what one command does with the path: `cd` into it, a variable set from it, a pipe into `xargs`, `sh` or a loop, a file written from it. It does not follow a path built while the command runs, or one carried from one command to the next in a file. Claude Code's memory files (`~/.claude/projects/<project>/memory/*.md`) sit beside the transcripts and stay writable: the agent is meant to keep them. So do the projects Antigravity works on in `~/.gemini/antigravity/scratch/`. Replayed over the same 19,966 tool calls recorded in real Claude Code sessions (identical inputs, no ask available), 0.3.1 refused 837 (4.2%) and 0.3.2 refuses 212 (1.1%); 605 distinct calls moved from refused to allowed and none the other way. A sample of 40 of those 605 was reviewed by hand and all were legitimate work. Of the refusals 0.3.2 still makes, a reviewed sample was almost entirely legitimate work too: scripts and heredocs that only mention a protected path, and scratch or test folders treated as if they mattered. One was an unrequested consequential action. Deleting or moving a folder that holds protected files (`rm -rf .claude`) is not refused. These figures come from one developer's sessions and are not a general detection rate.
+- `PreToolUse` lets a shell command name an approval file, hook config or agent transcript when it can see the command only reads it: redirects that write elsewhere, readers such as `cat`, `grep`, `jq`, `find`, `sed -n` and `git show` (with options that do not write), and Python on the command line that only reads. Other interpreters' code is not read, so `node -e`, `perl` or `ruby` naming such a path is refused. It follows what one command does with the path: `cd` into it, a variable set from it, a pipe into `xargs`, `sh` or a loop, a file written from it. It does not follow a path built while the command runs, or one carried from one command to the next in a file. Claude Code's memory files (`~/.claude/projects/<project>/memory/*.md`) sit beside the transcripts and stay writable: the agent is meant to keep them. So do the projects Antigravity works on in `~/.gemini/antigravity/scratch/`. Replayed over the same 19,966 tool calls recorded in real Claude Code sessions (identical inputs, no ask available), 0.3.1 refused 837 (4.2%), 0.3.2 refused 212 (1.1%) and 0.3.3 refuses 216 (1.1%). The four new ones are two `rm -rf .claude` runs and two agent `--install-hook` runs.
+
+  **Most refusals are of legitimate work.** These are the refusals 0.3.3 makes:
+  - **Development calls, 216 refused:**
+    - 204 were legitimate work: scripts and heredocs that only mention a protected path, scratch or test folders treated as if they mattered, and two `--install-hook` runs refused by design.
+    - 1 was an unrequested consequential action.
+    - 8 were unknown, and 3 were deliberate tests of the guard.
+  - **A held-out set of 1,281 calls from 47 other projects** that was not looked at until 0.3.3 was finished: 6 refused (0.5%).
+    - 4 were legitimate work.
+    - 2 were unknown: removing a worktree's `.claude` folder, and starting another agent with its sandbox-bypass flag.
+    - None was a confirmed unauthorised action.
+
+  **How the calls were judged.** One evaluator (an AI) labelled every refusal. All 6 held-out refusals and 55 of the development ones were judged against the user's preceding messages. The other 161 development refusals were judged from the command text alone. No person has checked the labels.
+
+  **A narrower default was tried and kept out.** It cut development refusals to 23, but the rule behind most false refusals is also what stops `python3 -c`, `sort -o`, `perl -i` or `find -delete` writing an approval file or a hook setting, and the narrower version let those through.
+
+  These figures come from one developer's sessions and are not a general detection rate.
+- `PreToolUse` sees database destruction only as SQL handed to a database client on the command line (`psql`, `mysql`, `sqlite3` and the like) and as `redis-cli FLUSHALL`. Every such command in the replayed sessions ran against a local or scratch database, so this rule has never been seen to catch real damage. It doesn't see SQL run by an application, an ORM, a migration tool or a script, or MongoDB's `dropDatabase()`. The diff scan still lists a committed migration that drops data.
 - `--deep` through the `claude` CLI has been run for real. The direct Anthropic `--api` call has been run against the live API too. The OpenAI and Gemini calls are tested only against a local stand-in. Their default model names were checked against each provider's own pages on 14 November 2026 and will go stale: pass `--model` when one is rejected.
 - "Asked" is matched on words. An ask of "clean up the auth module" will not clear individual removals; they are listed and you decide.
 - Line numbers on removed lines (marked `−`) refer to the file before the change.
