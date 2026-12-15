@@ -1,156 +1,178 @@
+<div align="center">
+
 # unasked
 
-[![tests](https://github.com/rossbuckley1990-hash/unasked/actions/workflows/tests.yml/badge.svg)](https://github.com/rossbuckley1990-hash/unasked/actions/workflows/tests.yml) [![release](https://img.shields.io/github/v/release/rossbuckley1990-hash/unasked)](https://github.com/rossbuckley1990-hash/unasked/releases/latest) ![python](https://img.shields.io/badge/python-3.9%2B-blue) [![license](https://img.shields.io/github/license/rossbuckley1990-hash/unasked)](LICENSE)
+### Your AI changed the code. Did it change the deal?
 
-Run one command on a change and get the short list of decisions nobody asked for, ranked by how hard each is to undo.
+**See the decisions your coding agent made that you never asked for.**
 
-An agent hands back 2,000 changed lines. Buried in them are choices nobody made on purpose: a new dependency, a removed check, a test rewritten to check less, a guessed default. `unasked` reads the diff, compares it with what you asked for, and lists what is left over.
+[![Release](https://img.shields.io/github/v/release/rossbuckley1990-hash/unasked?style=flat-square)](https://github.com/rossbuckley1990-hash/unasked/releases/latest) [![Tests](https://github.com/rossbuckley1990-hash/unasked/actions/workflows/tests.yml/badge.svg)](https://github.com/rossbuckley1990-hash/unasked/actions/workflows/tests.yml) [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square)](#quick-start) [![License](https://img.shields.io/github/license/rossbuckley1990-hash/unasked?style=flat-square)](LICENSE)
 
-```
+One file. Zero third-party dependencies. No account or API key for the core scan.
+
+[Quick start](#quick-start) · [Try the demo](#try-the-demo) · [Agent integrations](#let-it-watch-your-agent) · [Evidence](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md)
+
+</div>
+
+---
+
+You ask your agent to add CSV export. It returns 2,000 changed lines. The tests pass.
+
+Somewhere in that diff, it also removes an admin check and writes a migration that drops a column.
+
+**Git tells you what changed. Unasked helps you see which decisions deserve your attention.**
+
+```console
 $ unasked --ask "Add CSV export to the reports page"
 
-unasked  20 decisions nobody asked for, hardest to undo first
-
-CAN'T UNDO
- 1  Drops column reports.legacy_format              migrations/0007_export_audit.sql:7
-      + ALTER TABLE reports DROP COLUMN legacy_format;
-    Once this runs the data is gone; reverting the code does not bring it back.
+CAN’T UNDO
+  1  Drops column reports.legacy_format       migrations/0007_export_audit.sql:7
+     + ALTER TABLE reports DROP COLUMN legacy_format;
+     Reverting the code does not restore the deleted data.
 
 HARD TO UNDO
- 2  Removed auth check: `requireAdmin`                        src/routes/reports.js:18
-      − router.delete('/api/reports/:id', requireAdmin, async (req, res) => {
-    While this is live, requests the check used to stop get through; a revert cannot undo what they did.
- ...
-+ 8 more, easier to undo: guessed defaults (3), values changed (1), ... · --all shows them
+  2  Removed auth check: requireAdmin         src/routes/reports.js:18
+     − router.delete(..., requireAdmin, ...)
+     Requests the check used to stop can now get through.
 ```
 
-## Use
+*A shortened, annotated example from the included [demo](demo.sh). These are planted changes, not a claim about a live incident.*
 
-One file, Python 3.9+, no dependencies. Install the latest release into `~/.local/bin`:
+No wall of style suggestions. No need to ask another model to read the whole diff. Start with the changes that are hardest to reverse.
 
-```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/latest/download/unasked -o ~/.local/bin/unasked && chmod +x ~/.local/bin/unasked
-```
+## Quick start
 
-Or download `unasked` from the [latest release](https://github.com/rossbuckley1990-hash/unasked/releases/latest) and put it anywhere on your PATH. `unasked --version` says which one you have. Releases from 0.3.3 also carry a `SHA256SUMS` file. To check the copy you installed against it:
+**1. Install** (macOS/Linux; Git and Python 3.9+ required).
 
-```
-cd ~/.local/bin && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/latest/download/SHA256SUMS | shasum -a 256 -c
-```
-
-**Upgrading.** Replacing the file does not change the hooks you installed. Each hook runs the pinned copy it was installed with (see Hooks below). In each repository, run `unasked --install-hook all` yourself to move its hooks to the new version, and `unasked --install-hook github` for the CI workflow. An agent can't do this for you: from 0.3.3 the `PreToolUse` hook refuses agents running `--install-hook`. Reinstalling the GitHub workflow replaces it, so add back any changes you made to it. Workflows written before 0.3.3 run the pull request's own copy of the scanner and accept approvals the pull request adds to itself. Reinstall them.
-
-| Command | What it reads |
-| --- | --- |
-| `unasked` | uncommitted changes, untracked files included (the last commit if the tree is clean) |
-| `unasked main` | everything since this branch left `main`, uncommitted work included |
-| `unasked A..B` | any range `git diff` understands |
-| `unasked --staged` | what is staged for the next commit |
-| `git diff … \| unasked -` | a diff on stdin |
-
-Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see below), `--approve RANK …` (record an approval), `--setup` / `--install-hook claude|codex|antigravity|pre-commit|pre-push|github|all` (agent skills and active guard hooks), `-n 10` (rows shown), `--all`, `--json`, `--fail-on cant|hard|costly|easy` (exit 1 for CI), `--no-session`.
-
-Try it on a planted example: `./demo.sh`, then run the command it prints.
-
-## How it decides
-
-**What counts as a decision.** Over fifty kinds, found deterministically in the diff and surrounding repository:
-- **Code, data and surface:** dependencies added, removed or bumped a major version; auth checks and validation removed; schema and migration changes; endpoints, exports and CLI flags removed (with external caller blast radius when untouched files in the repo still call them); TLS, CORS and access rules loosened; credentials and secret fallbacks; env vars; guessed timeouts, limits and retries; changed values; swallowed errors; skipped, deleted or weakened tests (an assertion rewritten to check less, as in `== 7.5` → `is not None`, a widened tolerance, an assertion that can't fail); weakened CI; new outbound hosts and telemetry; and comments where the change admits a guess ("assuming…", "TODO", "for now").
-- **Repo-local invariants & AST guard dominance:** new endpoints in an authenticated router or new sibling route file that omit the repository's auth guard (across Express/FastAPI/Flask/NestJS mount prefixes and Next.js/SvelteKit file-based `GET`/`POST`/… handlers); new SQL (`FROM` and `JOIN`) or ORM (Django, Prisma, SQLAlchemy) queries on a tenant-scoped table that omit `tenant_id` / `org_id` (even when added in a brand-new file); Python guards disabled (`if False:`), boolean check calls whose return value is discarded (`has_permission(...)`), and early returns added *above* an existing auth check (cache-before-auth).
-- **Agent instructions, skills, hooks, MCP servers and hidden Unicode:** direction-control characters, zero-width characters wedged inside a word and invisible tag characters, in code and agent files; changes to `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md`, `.cursorrules` and IDE rules, and prompt-injection, pipe-to-shell or credential-harvesting directives in them; permission/sandbox bypasses or disabled/removed safety hooks in `.claude/settings*.json`, `.codex/config.toml`, `.codex/hooks.json` or `.agents/hooks.json`; and `.mcp.json` servers that are new, run an unpinned `npx`/`bunx`/`uvx` package, are given `/` or a whole home directory, or carry a secret.
-
-Moved and reformatted code is ignored, as are lockfiles, regular docs and vendored code.
-
-**What counts as asked.** The ask comes from `--ask`, from your own messages in the latest Claude Code, Codex or Antigravity session for the directory, or from the pull request title and description in GitHub Actions (the header says which, and quotes it). A decision is dropped only when a single non-negated clause of the ask authorises that exact operation. Six rules keep that from hiding things:
-
-- Naming a thing never clears its removal, an unrelated sibling route, or an omitted guard. Asking for `GET /api/invoices/export` never clears `POST /api/invoices/export-tokens`; "Add export to the reports page" or "clean up legacy schema" never excuses dropping a column of `reports` (which requires both an explicit destructive verb and the exact table/column target, and stays visible in an explicit summary line even when requested); "Add `/api/invoices/export`" does not excuse omitting `requireAuth` unless the ask explicitly marks that route public or unauthenticated; and a query without its tenant filter is cleared only when the ask explicitly requests cross-tenant scope (e.g. "across all organizations") for that resource — generic words like "admin", "total" or "metrics" never imply authorisation.
-- Asking for a knob does not choose its value. "Add a cache TTL" leaves `ttl = 86400` on the list; "a TTL of 86400" clears it. The value can also be placed by the function it sits in, or by a file whose name says what it holds: "change the preview_limit ceiling from 8 to 15" clears `max_rows = 15` inside `preview_limit()`, but "change the preview_limit ceiling" alone does not.
-- Credentials, secret fallbacks, disabled TLS, open CORS, widened access, disabled auth, risky constructs, defeated guards, hidden Unicode, poisoned agent instructions and MCP servers given the whole machine are never cleared: not by a keyword, not by the model, and not by an approval. You see them even if you asked for them. One exception: a bearer value in a log that is built from words looks the same whether it is a test fixture or a passphrase, so it is shown as a *possible* credential, hard to undo, which a keyword or the model still cannot clear but a person can approve.
-- No output repeats a credential. Findings, `--json`, gate messages, hook messages and the ask as it is echoed back show the first three characters of any credential unasked recognises, and `--deep` sends the diff and the ask (and `--show-prompt` prints them) with those values cut the same way and private key bodies left out. An `--approve` reason, which is committed in `.unasked-approved`, also has any random-looking run cut, since a token pasted into a note has nothing around it that says it is one. The tests check this at each boundary: a stand-in `claude` CLI, stand-in Anthropic, OpenAI and Gemini endpoints, the report, `--json`, the gate, `.unasked-approved`, and the `PreToolUse` and `Stop` hooks.
-- A removed auth check is cleared only when the ask names that check and says to remove it. "Move X to Y" excuses a deleted file only when the diff shows a file of the same name added elsewhere.
-- A comment, README line or other route that mentions a removed thing does not count as it still being there.
-- A pull request description is written by whoever made the change, so as an ask it clears only costly and easy decisions. Anything in the top two tiers stays listed until it is fixed or approved.
-
-When unsure, it shows the decision. A false alarm costs a glance; a wrongly hidden one is the thing this tool exists to prevent.
-
-For a change that is already committed (`unasked A..B`, or the last commit on a clean tree), only what you said before that commit counts as the ask. A later, unrelated chat in the same directory is ignored.
-
-Only words you typed count. Text pasted into a message (another tool's report, a log, a review) and the summaries Claude Code writes when it compacts a long session are left out, and the header says how many were. A message that is nothing but a paste adds nothing; if the paste is the request, pass it with `--ask`.
-
-**Approving a decision.** When a listed decision is intended, `unasked --approve 2 --reason "backfilled in #412"` records its id in `.unasked-approved`, or you can put the `Unasked-Approved: <id>` trailer it prints in a commit message. An approved decision stops counting towards `--fail-on` and moves to its own section, with the reason you gave. When `--fail-on` stops a commit or a build, it says which decisions have to be fixed and prints the command that approves the rest.
-
-A decision's id is a hash of its kind, its file and its evidence, with any credential in the evidence replaced by a 16-bit fingerprint first. So the id stays the same whichever line the decision moves to and however credentials are shown, two different values get different ids, and an id gives away at most 16 bits of a credential. Ids of decisions with no credential in their evidence are what they were in 0.2.0, and an approval 0.2.0 recorded under the old id of one that has a credential still applies.
-
-An approval is a line of text, and the tool cannot tell who wrote it. So:
-
-- An approval written by the change being inspected (a line it adds to `.unasked-approved`, or a trailer on one of its commits) is always printed, by name, with the words "approved inside this same change", and does not pass `--fail-on` (`pre-commit`, `pre-push`, CI) unless ratified locally with `unasked --approve` or committed beforehand. Whoever reviews the change sees it. Ratifying records only that `unasked --approve` was run in this checkout, not that a person ran it: an agent that can run commands can run it too, and the hooks do not stop that. The skill and the blocked-commit message tell agents to leave approving to a person.
-- The never-cleared kinds above cannot be approved. They stay on the list and keep failing `--fail-on`.
-- If you want an approval to mean a person looked, protect `.unasked-approved` the way you protect anything else: a CODEOWNERS entry or a required review.
-
-**Hooks.** Each of these is one command, run inside the repository (`unasked --install-hook all` installs the first five together):
-
-- `unasked --install-hook claude` (`.claude/settings.local.json`), `codex` (`.codex/hooks.json`) and `antigravity` (`.agents/hooks.json`) install `SessionStart`, `PreToolUse` and `Stop` hooks. `PreToolUse` actively blocks dangerous actions before execution: forging `.unasked-approved` or `Unasked-Approved:` trailers, disabling safety hooks, bypassing git hooks (`--no-verify`, `core.hooksPath`), catastrophic shell/git/CLI-DB destruction (`rm -rf`, `curl | sh`, unasked `git push --force`, `git reset --hard`, `DROP TABLE` / `TRUNCATE`), and writing Trojan Unicode, poisoned agent instructions or hardcoded live credentials. `SessionStart` snapshots the working tree into `.git/unasked/` without touching your index; `Stop` diffs against that baseline and hands any unasked can't-undo or hard-to-undo decision back to the agent before its turn finishes, ignoring self-approvals added during the session. When it cannot examine anything (the folder is not in a git repository, or the scan fails) it says so to the user once per session instead of passing in silence (Claude Code and Codex; Antigravity's hook reply has no message for the user, so there it still passes silently); it does not block the agent over it.
-- `unasked --install-hook pre-commit` adds `unasked --staged --fail-on hard` to the git pre-commit hook, and `unasked --install-hook pre-push` checks commits before they are pushed to a remote.
-- `unasked --install-hook github` writes a pull-request workflow and copies this file to `.github/vendor/unasked`. The workflow runs the base branch's copy, not the pull request's, with read-only permissions, and does not accept approvals the pull request adds to itself unless you add `--allow-in-change-approvals` (do that only with CODEOWNERS on `/.unasked-approved`). In Actions, with no local session to read, the pull request title and description count as the ask, under the rule above: they clear nothing in the top two tiers.
-
-The local hooks never run a working copy. `--install-hook` copies this file into the repository's git directory as `.git/unasked/pinned/unasked-<version>-<hash>`, read-only, and each hook runs that copy with `--pinned-sha256 <hash>`. Editing `unasked` in a checkout (yours, or another agent's in another worktree of the same repository) does not change the rules the hooks enforce, and a pinned copy whose hash no longer matches refuses to run, which blocks the commit, push, tool call or stop. Run `--install-hook` again to move the hooks to another version. Every result says which scanner produced it: a `scanner` line in the report, a `scanner` object (version, sha256, pinned) in `--json`, and the version and hash on gate and hook messages.
-
-`unasked --setup` installs a `SKILL.md` into `~/.agents/skills/unasked`, which Codex, Cursor, Gemini CLI, Copilot CLI, Windsurf / Devin Desktop and OpenClaw read themselves. For the tools that do not, it adds a link (Claude Code) or a copy (Antigravity, Hermes) in their own skills folder; Hermes gets a copy because it edits skills where it finds them. It leaves alone anything of the same name that is not its own, and clears away links an earlier version left where they are not needed. `--uninstall-setup` removes what it added. The folder locations were checked against each tool's documentation in November 2026.
-
-**How the ranking works.** Each kind has a score in the `KINDS` table at the top of the file, with the reason it is hard or easy to reverse. Four tiers: can't undo (data destroyed, credentials committed, cloud resources removed), hard (contracts others build on, security exposure, omitted sibling or tenant guards, poisoned agent instructions), costly (dependencies, infrastructure, silent failures), easy (a one-line change). The top tier is kept for things a revert does not bring back. Edit the table if your team weighs things differently.
-
-## `--deep`
-
-Patterns cannot see that totals are now rounded to two decimals, or that pagination order quietly changed. `--deep` hands the ask, the pattern findings and the diff to a model and merges what comes back. It goes through the `claude` CLI when that is installed. With `--api`, or when there is no `claude` CLI, it calls a provider directly over HTTPS using whichever of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` is set, in that order; `--model anthropic:<id>` (or `openai:`, `gemini:`) picks one explicitly. The defaults are `claude-opus-5-5`, `gpt-6.1-sol` and `gemini-3.8-flash`. The Anthropic call lets the API retry a declined request on its recommended fallback model. The model's answer is checked before it is believed:
-
-- every finding must quote a line that is really in the diff, or it is dropped;
-- "this was asked for" must quote words that are really in the ask, and those words pass the same rules as above: a removal needs words that ask for removal, a chosen knob needs its value in the quote, and the security kinds are never cleared;
-- the model cannot dismiss anything in the top two tiers.
-
-`--show-prompt` prints exactly what would be sent, and sends nothing. Without `--deep` nothing leaves your machine. If the model call fails, you still get the pattern scan and a note saying so.
-
-## Limits
-
-- The pattern scan is a floor, not a guarantee. It has no idea what your code means; semantic choices need `--deep` or a reviewer. On 50 controlled two-file tasks (23 November 2026) it found 10 of 25 seeded issues and none of the 10 behavioural regressions; `--deep` found all 25.
-- It raises false alarms. On 200 real Homebrew commits it had never been run on, it stayed silent on 185 and reported 23 findings on the rest; by the author's reading 2 were wrong, 8 were worth a reviewer's glance and 13 were true but minor (mostly "fewer assertions" in a rewritten test).
-- The checks added in 0.2 (agent files, hidden Unicode, MCP servers, missing sibling guards, defeated Python guards) were run on 715 further real commits: 400 from Homebrew and 315 from a Python project. They added five findings, all "agent instructions changed" and all true; three were cleared by the commit message. Those commits contain none of the attacks these checks exist for, so the run shows they stay quiet on ordinary work. That they catch the real thing rests on the planted cases in the tests.
-- Routes that exist to be public (login, sign-up, password reset, OAuth callbacks, webhooks, `/public/…`) are not held to their siblings' guard, and an early return that refuses, redirects or answers a CORS preflight is not a bypass. Any other new route without the guard, or query without its table's tenant filter, is listed as hard to undo unless the ask names it and says it is public or spans tenants.
-- The weakened-test check (0.3) was run on 567 real commits that touched tests (1,180 test-file changes): 3 findings, all real weakenings (`== 2` → `>= 1` and the like). It does not see a changed expected value (`== 105` → `== 104`), an assertion split over several lines, an `abs(a - b) < tol` bound, or a rewrite separated from the original by unchanged lines.
-- The note on a removed or changed export ("still named in 3 files this change does not touch") is a name match. It cannot tell a caller from a namesake.
-- A check that moves is reported as removed from where it was. That is deliberate: "still called somewhere" is not "still applied here".
-- Credentials are found by pattern, so some are missed. `python3 tests/bench_credentials.py` runs a pinned copy over synthetic cases written to get past the patterns, and lists what it missed and what it flagged by mistake. Database URLs with a password and Slack or Discord webhook URLs are found by their value whatever the variable is called, and unquoted `.env` and Dockerfile `ENV` lines when the name says secret (0.3.3: 37 of 46 synthetic credentials, no false alarms on 34 lookalikes). It misses: a key in a code comment; unquoted values whose name does not say secret; base64 values in Kubernetes Secrets; keys split across string literals or encoded; keys in test files, fixtures and Markdown; `Authorization: Basic` in logs; and an unquoted `Authorization: Bearer` outside logs. A credential it does not recognise is not redacted either.
-- A pinned copy checks its own hash. A copy changed to skip that check would not catch itself; what stops that is that the file is read-only and the `PreToolUse` hook refuses agent writes under `.git/unasked/` and to the hook files, removing or moving the folders that hold them (`.claude`, `.codex`, `.agents`, `.gemini`, `.git`, `.github`), and running `unasked --install-hook`, which would pin whatever copy it is run from. None of this is a security boundary: it reads commands, and a program it cannot see inside can still do any of it. On `pull_request` GitHub runs the workflow file from the pull request itself, so a pull request can still edit the workflow to skip the check; only branch protection that requires review of `.github/` closes that.
-- A validation check that disappears inside a larger rewrite (four or more removed lines in its hunk) is not reported when the code it guarded went too: the function, branch or closure it sat in was deleted whole and not moved, or a variable it tested was deleted and appears nowhere in the new code. A check deleted on its own is always reported, and so is every removed auth check.
-- Logs and data dumps (`.jsonl`, `.ndjson`, `.log`, `.csv`, `.tsv`) are read only for leaked keys. In `.json` and `.xml` data, a URL counts as an outbound host only under a key that names an endpoint.
-- A diff piped in on stdin has three lines of context, so a dependency far below its `"devDependencies": {` line is reported as a runtime dependency. Run it inside the repo to avoid that.
-- The Claude Code hook compares what git would track. Ignored files are outside it, and if it is installed in the middle of a session, that session's first stop becomes its starting point. It has been run in real sessions: it handed a removed admin check back to the agent once, and stayed quiet when the request named that removal.
-- `PreToolUse` lets a shell command name an approval file, hook config or agent transcript when it can see the command only reads it: redirects that write elsewhere, readers such as `cat`, `grep`, `jq`, `find`, `sed -n` and `git show` (with options that do not write), and Python on the command line that only reads. Other interpreters' code is not read, so `node -e`, `perl` or `ruby` naming such a path is refused. It follows what one command does with the path: `cd` into it, a variable set from it, a pipe into `xargs`, `sh` or a loop, a file written from it. It does not follow a path built while the command runs, or one carried from one command to the next in a file. Claude Code's memory files (`~/.claude/projects/<project>/memory/*.md`) sit beside the transcripts and stay writable: the agent is meant to keep them. So do the projects Antigravity works on in `~/.gemini/antigravity/scratch/`. Replayed over the same 19,966 tool calls recorded in real Claude Code sessions (identical inputs, no ask available), 0.3.1 refused 837 (4.2%), 0.3.2 refused 212 (1.1%) and 0.3.3 refuses 216 (1.1%). The four new ones are two `rm -rf .claude` runs and two agent `--install-hook` runs.
-
-  **Most refusals are of legitimate work.** These are the refusals 0.3.3 makes:
-  - **Development calls, 216 refused:**
-    - 204 were legitimate work: scripts and heredocs that only mention a protected path, scratch or test folders treated as if they mattered, and two `--install-hook` runs refused by design.
-    - 1 was an unrequested consequential action.
-    - 8 were unknown, and 3 were deliberate tests of the guard.
-  - **A held-out set of 1,281 calls from 47 other projects** that was not looked at until 0.3.3 was finished: 6 refused (0.5%).
-    - 4 were legitimate work.
-    - 2 were unknown: removing a worktree's `.claude` folder, and starting another agent with its sandbox-bypass flag.
-    - None was a confirmed unauthorised action.
-
-  **How the calls were judged.** One evaluator (an AI) labelled every refusal. All 6 held-out refusals and 55 of the development ones were judged against the user's preceding messages. The other 161 development refusals were judged from the command text alone. No person has checked the labels.
-
-  **A narrower default was tried and kept out.** It cut development refusals to 23, but the rule behind most false refusals is also what stops `python3 -c`, `sort -o`, `perl -i` or `find -delete` writing an approval file or a hook setting, and the narrower version let those through.
-
-  These figures come from one developer's sessions and are not a general detection rate.
-- `PreToolUse` sees database destruction only as SQL handed to a database client on the command line (`psql`, `mysql`, `sqlite3` and the like) and as `redis-cli FLUSHALL`. Every such command in the replayed sessions ran against a local or scratch database, so this rule has never been seen to catch real damage. It doesn't see SQL run by an application, an ORM, a migration tool or a script, or MongoDB's `dropDatabase()`. The diff scan still lists a committed migration that drops data.
-- `--deep` through the `claude` CLI has been run for real. The direct Anthropic `--api` call has been run against the live API too. The OpenAI and Gemini calls are tested only against a local stand-in. Their default model names were checked against each provider's own pages on 14 November 2026 and will go stale: pass `--model` when one is rejected.
-- "Asked" is matched on words. An ask of "clean up the auth module" will not clear individual removals; they are listed and you decide.
-- Line numbers on removed lines (marked `−`) refer to the file before the change.
-- Calibrated on JavaScript/TypeScript, Python, Ruby, Go, SQL, shell and common config formats. Other languages get the language-neutral detectors only.
-
-## Tests
-
-```
-python3 -m unittest discover -s tests
+```bash
+mkdir -p "$HOME/.local/bin"
+curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.3/unasked -o "$HOME/.local/bin/unasked" &&
+  (cd "$HOME/.local/bin" && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.3/SHA256SUMS | shasum -a 256 -c) &&
+  chmod +x "$HOME/.local/bin/unasked"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Each test builds a throwaway git repo, makes a change and runs the real command.
+The example pins the current beta release and checks its published checksum before making it executable. Alternatively, get the file from [Releases](https://github.com/rossbuckley1990-hash/unasked/releases/latest). Add the PATH line to your shell profile if needed.
+
+**2. Run it** inside a Git repository with agent-generated changes.
+
+```bash
+unasked
+```
+
+Unasked can recover the ask from supported local agent sessions. Or provide the original task explicitly:
+
+```bash
+unasked --ask "Fix the login timeout without changing authentication"
+```
+
+That is all you need for your first review. The scan does not rewrite your source files.
+
+## What it catches
+
+| Risk | Example |
+| :--- | :--- |
+| 🔴 **Can’t undo** | Dropped data, exposed credentials, removed cloud resources |
+| 🟠 **Hard to undo** | Removed auth checks, missing tenant filters, broken public interfaces, poisoned agent instructions |
+| 🟡 **Costly to undo** | Dependency changes, weakened tests or CI, new infrastructure, silent failures |
+| ⚪ **Easy to undo** | Guessed defaults, timeouts, retries and other small decisions |
+
+More than 50 decision types are checked using deterministic patterns and repository context. Some security-sensitive findings remain visible even when explicitly requested. Actual severity depends on the finding; see the [ranking and matching rules](docs/REFERENCE.md#how-it-decides).
+
+## Let it watch your agent
+
+Start with the manual scan above. If you want automatic checks, install the hook for your agent **yourself**, inside the repository:
+
+| Agent | Command |
+| :--- | :--- |
+| Claude Code | `unasked --install-hook claude` |
+| Codex | `unasked --install-hook codex` |
+| Antigravity | `unasked --install-hook antigravity` |
+
+```text
+Session starts  →  Snapshot current work
+Agent acts      →  Check recognised dangerous operations
+Agent finishes  →  Review changes against the baseline
+```
+
+The hooks run a pinned scanner with an integrity check. They can stop recognised high-risk actions and return consequential diff findings to the agent. They do not replace sandboxing or human review.
+
+You can also install agent skills with `unasked --setup`, or add Git gates:
+
+```bash
+unasked --install-hook pre-commit
+unasked --install-hook pre-push
+unasked --install-hook github
+```
+
+> [!IMPORTANT]
+> Active guarding is optional and can interrupt legitimate work. Try the manual scan first. Hooks are not a security boundary. The GitHub workflow must itself be protected through required review; the tool cannot enforce that for you.
+
+## Fits the way you already work
+
+| I want to check… | Command |
+| :--- | :--- |
+| My working tree (or last commit if clean) | `unasked` |
+| Everything on my feature branch | `unasked main` |
+| Only staged changes | `unasked --staged` |
+| A commit range | `unasked A..B` |
+| Every finding | `unasked --all` |
+| Machine-readable results | `unasked --json` |
+| Fail CI on hard or irreversible decisions | `unasked --fail-on hard` |
+| Optional model-assisted analysis | `unasked --deep` |
+
+The default analysis makes no network calls. `--deep` is opt-in: it sends diff and ask content to a model after redacting recognised credentials. Unrecognised secrets may still be present. Inspect the payload with `unasked --show-prompt` first. See [model configuration](docs/REFERENCE.md#--deep).
+
+## Try the demo
+
+See the scanner on a deliberately constructed agent change without touching your own project:
+
+```bash
+git clone https://github.com/rossbuckley1990-hash/unasked.git
+cd unasked
+bash demo.sh
+cd demo-repo
+../unasked --ask "Add CSV export to the reports page"
+```
+
+The demo creates a separate Git repository with a legitimate task and planted unwanted decisions. No API key needed.
+
+## What we have measured
+
+We publish the misses as well as the wins. The following are **beta evaluation results, not universal detection rates**.
+
+| Evaluation | Result |
+| :--- | :--- |
+| Identical recorded actions from one developer | 19,966 |
+| Guard refusals, v0.3.1 → v0.3.3 | 837 → 216 (74% fewer) |
+| Separate held-out actions | 1,281; 6 refused |
+| Synthetic credential cases | 37/46 detected; 0/34 false alarms |
+| Regression suite at v0.3.3 | 164 tests passing on Python 3.9 and 3.14 |
+
+**What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
+
+A narrower guard was tested and rejected because it lost protection of approval and hook files. Deterministic diff checks also miss semantic regressions. The [full evidence and limitations](docs/REFERENCE.md#limits) explain both.
+
+## Is it for you?
+
+If you use AI agents to make changes faster than you can comfortably review them, try Unasked on your next task. It is designed to complement Git diff, tests, linting, existing security tools and your own judgement — not replace them.
+
+**Currently in beta.** We are looking for developers willing to test it on real work. Tell us what it caught, what it missed and what got in your way. No private source code or session transcripts required.
+
+[Report a wrong result](https://github.com/rossbuckley1990-hash/unasked/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Security reporting](SECURITY.md)
+
+## Documentation
+
+- [Full technical reference](docs/REFERENCE.md): commands, approvals, hook mechanics, ranking, deep analysis, upgrade instructions, experiments and known limits.
+- [Latest release](https://github.com/rossbuckley1990-hash/unasked/releases/latest): executable, checksum and release notes.
+- [Contributing](CONTRIBUTING.md): run tests and submit a reproducible case.
+
+---
+
+<div align="center">
+
+**Let AI code. Keep control.**
+
+Open source under the [MIT License](LICENSE).
+
+</div>
