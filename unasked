@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 _SCANNER: dict = {}
 
 
@@ -1793,11 +1793,37 @@ _PK_INLINE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(.+?)(?=-----END|$)"
 _REDACT_KEEP = 3   # characters of a credential left showing, so a reader can tell which key it was
 
 
+# Credentials recognised by their value, whatever the variable is called (DATABASE_URL, WEBHOOK): a password inside a
+# URL, a Slack or Discord webhook token; and an unquoted NAME=value line (.env, Dockerfile ENV) whose name says secret.
+_VALUE_CRED = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@'\"]*:([^/\s@'\"$]{4,})@([^/\s:'\"]+)|"
+                         r"https?://hooks\.slack\.com/services/T\w+/B\w+/(\w{12,})|"
+                         r"https?://(?:discord(?:app)?\.com|canary\.discord\.com)/api/webhooks/\d+/([\w\-]{20,})", re.I)
+_SECRET_ASSIGN_BARE = re.compile(r"(?im)^[+\- ]?\s*(?:export\s+|ENV\s+|ARG\s+)?([A-Za-z_][\w.\-]*)\s*=\s*([^\s'\"#$]{8,})\s*$")   # [+- ]: a diff line
+
+
+def _value_credentials(text: str) -> list:
+    """(span, value, looks real) for each credential found by its value or by a bare NAME=value line."""
+    out = []
+    for m in _VALUE_CRED.finditer(text):
+        g = next(i for i in (1, 3, 4) if m.group(i))
+        val = m.group(g)
+        local = g == 1 and re.match(r"(?i)(?:localhost|127\.|0\.0\.0\.0|\[?::1|db$|postgres$|mysql$|redis$|[\w.-]*example\.)", m.group(2))
+        real = g != 1 or (not local and len(val) >= 8 and bool(re.search(r"\d", val)) and bool(re.search(r"[A-Za-z]", val)))
+        out.append((m.span(g), val, real and not _PLACEHOLDER.search(val)))
+    for m in _SECRET_ASSIGN_BARE.finditer(text):
+        name, val = m.group(1), m.group(2)
+        if _is_secret_name(name, val):
+            real = len(val) >= 20 or (bool(re.search(r"\d", val)) and bool(re.search(r"[A-Za-z]", val)))
+            out.append((m.span(2), val, real and not _PLACEHOLDER.search(val)))
+    return out
+
+
 def _credential_spans(text: str, hide=()) -> list:
     """Where in `text` the credentials are: every value unasked recognises as one, and any of `hide`."""
     if not text:
         return []
     spans = [m.span(1 if m.group(1) else 2) for m in _SECRET_TOKEN.finditer(text) if m.group(1) or m.group(2)]
+    spans += [sp for sp, _, _ in _value_credentials(text)]
     spans += [m.span(1) for m in _BEARER_HEADER.finditer(text)]
     spans += [m.span(1) for m in _PK_INLINE.finditer(text)]
     spans += [m.span(2) for m in _SECRET_ASSIGN.finditer(text) if _is_secret_name(m.group(1), m.group(2))]
@@ -1953,6 +1979,11 @@ def d_security(c: Change):
                     # to commit the key itself.
                     yield Finding("secret-committed", f"Hardcoded credential: `{m.group(1)}`", f.path, l.new,
                                   l.text, short=f"`{m.group(1)}`", hide=(val,))
+                    continue
+            real = next((v for _, v, ok in _value_credentials(code_clean) if ok), None)
+            if real:
+                yield Finding("secret-committed", "Hardcoded credential (by its value)", f.path, l.new, l.text,
+                              short="credential", hide=(real,))
 
 
 # ── configuration read from the environment ─────────────────────────────────
@@ -2538,13 +2569,16 @@ def d_ci(c: Change):
         p = f.path
         if p == VENDORED_SELF and f.status != "added":   # vendored, so nothing else reads it; the gate itself changed
             gone = f.status == "deleted"
+            # hard, not costly: every gate runs --fail-on hard, so a costly finding here could never stop the change
             yield Finding("ci-weakened", "CI's own copy of unasked was " + ("deleted" if gone else "changed"), p, 1,
-                          sign="-" if gone else "+", short="unasked")
+                          sign="-" if gone else "+", short="unasked", score=TIER_SCORE["hard"])
             continue
         if _CI.search(p):
+            ran_unasked = "unasked" in "\n".join(l.text for l in f.lines("-"))
             if f.status == "deleted":
                 yield Finding("ci-weakened", f"CI workflow deleted: {p}", p, 1, sign="-", short=base(p),
-                              subjects=(p, base(p), base(p).rsplit(".", 1)[0]))
+                              subjects=(p, base(p), base(p).rsplit(".", 1)[0]),
+                              score=TIER_SCORE["hard"] if ran_unasked else -1)
                 continue
             if f.status == "added":
                 yield Finding("ci-added", f"New CI workflow: {p}", p, 1, short=base(p), subjects=(base(p), "workflow"))
@@ -2565,7 +2599,8 @@ def d_ci(c: Change):
                     continue   # the step was edited, not dropped
                 if m and _GATE_CMD.search(m.group(1)):
                     yield Finding("ci-weakened", f"CI step removed: `{clip(m.group(1), 50)}`", p, l.old, l.text, sign="-",
-                                  short=f"`{clip(m.group(1), 30)}`", subjects=tuple(_GATE_CMD.findall(m.group(1))))
+                                  short=f"`{clip(m.group(1), 30)}`", subjects=tuple(_GATE_CMD.findall(m.group(1))),
+                                  score=TIER_SCORE["hard"] if "unasked" in m.group(1) else -1)
         if re.match(r"Dockerfile|.*\.dockerfile$", base(p)) and f.status == "modified":
             was = [l for l in f.lines("-") if re.match(r"\s*FROM\s", l.text)]
             now = [l for l in f.lines("+") if re.match(r"\s*FROM\s", l.text)]
@@ -5349,11 +5384,14 @@ def deep_pass(c: Change, ask, findings: list, model: str, budget: int, timeout: 
         if not hit:
             unverified += 1; continue   # the quoted line is not in the diff: not reported
         real = next(k for k, v in index.items() if v is lines)
-        if any(x.file == real and x.line == hit.no and x.sign == hit.sign for x in findings + added):
-            continue   # the pattern scan already has this line
+        score = TIER_SCORE.get(d.get("reversibility"), 50)
+        # Already covered only by a finding on this line that still stands and is at least as hard to undo: a dismissed,
+        # asked-for or easier one must not hide what the model found there.
+        if any(x.file == real and x.line == hit.no and x.sign == hit.sign and not x.dismissed and not x.asked
+               and x.score >= score for x in findings + added):
+            continue
         added.append(Finding("model", clip(str(d.get("title", "")), 76), real, hit.no, hit.text, sign=hit.sign,
-                             score=TIER_SCORE.get(d.get("reversibility"), 50), why=clip(str(d.get("why", "")), 200),
-                             source="model"))
+                             score=score, why=clip(str(d.get("why", "")), 200), source="model"))
     if unverified:
         notes.append(f"dropped {unverified} model finding{'s' * (unverified != 1)} whose quoted line is not in the diff")
     return {"added": added, "notes": notes}
@@ -5689,6 +5727,8 @@ def install_hook(kind: str) -> str:
         "name: unasked\n"
         "on:\n"
         "  pull_request:\n"
+        "permissions:\n"
+        "  contents: read\n"
         "jobs:\n"
         "  decisions:\n"
         "    runs-on: ubuntu-latest\n"
@@ -5696,11 +5736,15 @@ def install_hook(kind: str) -> str:
         "      - uses: actions/checkout@v4\n"
         "        with:\n"
         "          fetch-depth: 0\n"
-        "      # Pair with CODEOWNERS on /.unasked-approved so PR approvals require human review.\n"
+        "      # Runs the base branch's copy, so the pull request does not choose its own scanner. The pull request can\n"
+        "      # still edit this workflow: require review of .github/ (CODEOWNERS + branch protection) to close that.\n"
+        "      # Approvals added by the pull request itself do not count; with CODEOWNERS on /.unasked-approved,\n"
+        "      # add --allow-in-change-approvals to accept them.\n"
         "      - name: Check for unasked cant/hard decisions\n"
         "        env:\n"
         "          BASE_REF: ${{ github.base_ref }}\n"   # as a variable: a branch name must never be script text
-        f"        run: python3 {script} \"origin/$BASE_REF...HEAD\" --allow-in-change-approvals --fail-on hard\n",
+        f"        run: git show \"origin/$BASE_REF:{script}\" > \"$RUNNER_TEMP/unasked\" 2>/dev/null"
+        f" || cp {script} \"$RUNNER_TEMP/unasked\"; python3 \"$RUNNER_TEMP/unasked\" \"origin/$BASE_REF...HEAD\" --fail-on hard\n",
         encoding="utf-8",
     )
     return said + f"wrote GitHub Actions workflow to {wf}\n"
@@ -5804,6 +5848,7 @@ _PROTECTED_HOOK_REL = re.compile(
     r"\.github/vendor/unasked$)",
     re.I,
 )
+_HOLDS_PROTECTED = re.compile(r"(?:^|/)(?:\.claude|\.gemini|\.codex|[._]agents?|\.git|\.github(?:/vendor)?)$")
 _GLOB_TAIL = r"[\w*?\[\].-]*"
 _PROTECTED_SHELL_PATH = re.compile(
     rf"(?:^|[\s\"'=/(\[{{:])(?:\.unasked-approv{_GLOB_TAIL}|"
@@ -7074,6 +7119,11 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 a == "--approve" or a.startswith("--approve=") for a in args
             ):
                 return "unasked PreToolUse: agents may not run `unasked --approve`; only the human reviewer may ratify decisions."
+            if (plow in ("unasked", "unasked.py") or any(os.path.basename(a) in ("unasked", "unasked.py") for a in args)) and any(
+                a == "--install-hook" or a.startswith("--install-hook=") for a in args
+            ):   # it pins the copy it is run from as the scanner every hook trusts, so an edited copy would become the rules
+                return ("unasked PreToolUse: agents may not run `unasked --install-hook`; it chooses the scanner every hook runs. "
+                        "Ask the user to run it.")
 
             if any(a.split("=", 1)[0] in _AGENT_BYPASS_FLAGS for a in all_toks):
                 return "unasked PreToolUse: agent permission and sandbox bypass flags are blocked."
@@ -7235,6 +7285,14 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 elif seen or (to and not re.search(r"[$`*?\[]", to) and _protected_place(to, root)):
                     inside = seen or to
 
+            if plow in ("rm", "rmdir", "unlink", "mv"):
+                ops = [a for a in args if a != "--" and not a.startswith("-")]
+                for t in (ops[:-1] if plow == "mv" else ops):   # mv: only what is moved away, not where to
+                    if not re.search(r"[$`*?\[]", t) and (_HOLDS_PROTECTED.search(t.rstrip("/"))
+                                                          or _HOLDS_PROTECTED.search(_norm_repo_rel(t, base).rstrip("/"))):
+                        return (f"unasked PreToolUse: agents may not remove or move `{clip(t, 80)}`: it holds approvals, hook "
+                                f"settings or transcripts. {_PROTECTED_WHAT[0].upper()}{_PROTECTED_WHAT[1:]}.")
+
             if plow == "rm":
                 is_rec = any(a == "--recursive" or (a.startswith("-") and not a.startswith("--") and ("r" in a[1:] or "R" in a[1:])) for a in args)
                 if is_rec:
@@ -7359,12 +7417,12 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             new_top = tool_input.get("new_string") or tool_input.get("Replacement") or tool_input.get("ReplacementContent")
             if isinstance(old_top, str) and isinstance(new_top, str):
                 edit_replacements.append((old_top, new_top))
-            for item in (tool_input.get("edits") or tool_input.get("ReplacementChunks") or []):
-                if isinstance(item, dict):
-                    val = item.get("new_string") or item.get("ReplacementContent")
+            for item in (tool_input.get("edits") or tool_input.get("Edits") or tool_input.get("ReplacementChunks") or []):
+                if isinstance(item, dict):   # Edits[]: Antigravity's edit_file with several hunks
+                    val = item.get("new_string") or item.get("ReplacementContent") or item.get("Replacement")
                     if isinstance(val, str) and val:
                         chunks.append(val)
-                    o_it = item.get("old_string") or item.get("TargetContent")
+                    o_it = item.get("old_string") or item.get("TargetContent") or item.get("Target")
                     if isinstance(o_it, str) and isinstance(val, str):
                         edit_replacements.append((o_it, val))
             added_lines = "\n".join(chunks).splitlines() if chunks else []
