@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 _SCANNER: dict = {}
 
 
@@ -407,6 +407,7 @@ class Change:
     repo_grep: object = None  # (terms, pathspec=".") -> [(path, line_text)] in basis tree (git only)
     read_basis: object = None # path -> [lines] from basis tree (git only)
     list_basis_dir: object = None # dir_path -> [paths] in basis tree (git only)
+    skipped: list = field(default_factory=list)  # untracked paths omitted during collection, with reasons
 
     def log_text(self) -> str:
         """Commit messages, for Unasked-Approved trailers. Fetched on first use: most changes have nothing to
@@ -1928,9 +1929,16 @@ def d_security(c: Change):
             continue
         next_code = {}
         for h in f.hunks:
-            seq = [x for x in h if x.sign != "-"]
-            for idx, x in enumerate(seq):
-                next_code[id(x)] = next((y.text.strip() for y in seq[idx + 1:] if y.text.strip() and not is_comment(y.text)), "")
+            # Keep lookahead within this hunk. Scanning a fresh suffix per line
+            # made staged migrations with large comment blocks quadratic.
+            following = ""
+            for x in reversed(h):
+                if x.sign == "-":
+                    continue
+                next_code[id(x)] = following
+                stripped = x.text.strip()
+                if stripped and not is_comment(x.text):
+                    following = stripped
         for l in code_lines(c, f, "+", comments=True):
             commented = is_comment(l.text)
             code_clean = "" if commented else _strip_regex_lits(l.text)
@@ -4733,17 +4741,28 @@ def git_ok(*args, cwd=None) -> bool:
     return subprocess.run([*_GIT, *args], cwd=cwd, capture_output=True).returncode == 0
 
 
-def _untracked_diff(root: str, name: str) -> str:
+def _untracked_diff(root: str, name: str, skipped: list) -> str:
     """A new-file diff for an untracked file, built here: one git process per file is what made large
     untracked trees slow. Same shape as `git diff --no-index /dev/null name`."""
     p = Path(root) / name
+
+    def omit(reason):
+        skipped.append({"path": name, "reason": reason})
+        return ""
+
     try:
-        if "\n" in name or not p.is_file() or p.is_symlink() or p.stat().st_size > 1_000_000:
-            return ""
+        if "\n" in name or "\r" in name:
+            return omit("unsupported path")
+        if p.is_symlink():
+            return omit("symbolic link")
+        if not p.is_file():
+            return omit("not a regular file or unavailable")
+        if p.stat().st_size > 1_000_000:
+            return omit("larger than 1,000,000 bytes")
         data = p.read_bytes()
         mode = "100755" if p.stat().st_mode & 0o111 else "100644"
     except OSError:
-        return ""
+        return omit("could not read file")
     head = f"diff --git a/{name} b/{name}\nnew file mode {mode}\n"
     if b"\0" in data[:8000]:
         return head + f"Binary files /dev/null and b/{name} differ\n"
@@ -4774,12 +4793,14 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
         basis = "HEAD" if has_head else _EMPTY_TREE
         args, label, worktree = ["--cached", basis], "staged changes", False
     elif rev and ".." in rev:
-        for x in parts:
+        left, tip = (part or "HEAD" for part in re.split(r"\.{2,3}", rev, maxsplit=1))
+        # A first push compares the root commit with an empty tree. Git's A..B syntax
+        # requires commits, so supply the two endpoints separately in that case.
+        initial = left == _EMPTY_TREE and "..." not in rev
+        for x in ([tip] if initial else [left, tip]):
             if not git_ok("rev-parse", "--verify", "-q", x + "^{commit}", cwd=root):
                 raise Fail(f"unknown revision: {x}")
-        args, label, worktree = [rev], rev, False
-        left = re.split(r"\.{2,3}", rev)[0] or "HEAD"
-        tip = re.split(r"\.{2,3}", rev)[1] or "HEAD"
+        args, label, worktree = ([left, tip] if initial else [rev]), rev, False
         basis = git("merge-base", left, tip, cwd=root).strip() if "..." in rev else left
     elif rev:
         if not git_ok("rev-parse", "--verify", "-q", rev + "^{commit}", cwd=root):
@@ -4790,11 +4811,12 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
         basis = "HEAD" if has_head else _EMPTY_TREE
         args, label = [basis], "uncommitted changes"
     text = git("diff", *_DIFF_OPTS, *args, cwd=root)
+    skipped = []
     if worktree:
         for name in git("ls-files", "--others", "--exclude-standard", "-z", cwd=root).split("\0"):
             if name:
-                text += _untracked_diff(root, name)
-    if not rev and not text.strip() and has_head and not staged and not trees:
+                text += _untracked_diff(root, name, skipped)
+    if not rev and not skipped and not text.strip() and has_head and not staged and not trees:
         parent = "HEAD~1" if git_ok("rev-parse", "--verify", "-q", "HEAD~1", cwd=root) else _EMPTY_TREE
         args, basis, label, tip = [parent, "HEAD"], parent, "the last commit (nothing uncommitted)", "HEAD"
         text = git("diff", *_DIFF_OPTS, *args, cwd=root)
@@ -4921,7 +4943,7 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
                     basis_dir_cache[dir_path] = []
         return basis_dir_cache[dir_path]
 
-    return Change(parse_diff(text), label, refetch, existed, until, callers, commit_log, prefetch, repo_grep, read_basis, list_basis_dir), root
+    return Change(parse_diff(text), label, refetch, existed, until, callers, commit_log, prefetch, repo_grep, read_basis, list_basis_dir, skipped), root
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5016,16 +5038,28 @@ def _load_ratified(root: str) -> dict:
     return {str(k).lower(): str(v) for k, v in rat.items()} if isinstance(rat, dict) else {}
 
 
-def approve_ranks(root: str, rows: list, ranks: list, reason: str = "") -> str:
+def approve_decisions(root: str, rows: list, pending: list, selectors: list, reason: str = "") -> str:
     if not root:
         raise Fail("cannot write .unasked-approved without a repository (use a git worktree)")
-    if not rows:
-        raise Fail("no unasked decisions to approve")
+    # Numeric ranks select the displayed row. Exact IDs also allow a second checkout
+    # to ratify an existing receipt without changing the commit under review.
+    by_id = {x.fid: x for row in rows for x in row}
+    by_id.update((x.fid, x) for x in pending)
     chosen = []
-    for r in ranks:
+    for selector in selectors:
+        if selector.startswith("id:"):
+            item = by_id.get(selector[3:])
+            if item is None:
+                raise Fail("finding ID no longer available; rescan before approving")
+            chosen.append(item)
+            continue
+        if not re.fullmatch(r"[0-9]{1,10}", selector):
+            raise Fail("expected a row number or id:<finding-id>")
+        r = int(selector)
         if not 1 <= r <= len(rows):
             raise Fail(f"no decision #{r} (there {'is' if len(rows) == 1 else 'are'} {len(rows)})")
         chosen.extend(rows[r - 1])
+    chosen = list({x.fid: x for x in chosen}.values())
     refused = [x for x in chosen if x.kind in _NEVER_ASKED]
     chosen = [x for x in chosen if x.kind not in _NEVER_ASKED]
     if refused and not chosen:
@@ -5044,34 +5078,36 @@ def approve_ranks(root: str, rows: list, ranks: list, reason: str = "") -> str:
                           "# so review changes to it like any other change (CODEOWNERS is a good fit)."]
     added = []
     for x in chosen:
-        if x.fid not in existing_ids:
+        if not x.approved_in_change and x.fid not in existing_ids:
             existing_ids.add(x.fid)
             tail = f" — {_redact_note(norm(reason))}" if reason.strip() else ""
             existing_lines.append(f"{x.fid}  {x.kind}  {x.file}:{x.line}  # {clip(x.title, 56)}{tail}")
             added.append(x)
-    ap_file.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
-    shown = added or chosen
+    if added:
+        ap_file.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
     rp_str = _ratified_path(root)
-    if rp_str:
-        rp = Path(rp_str)
-        try:
-            rp.parent.mkdir(parents=True, exist_ok=True)
-            cur_rat = _load_ratified(root)
-            note_val = norm(reason) if reason.strip() else datetime.now().isoformat(timespec="seconds")
-            for x in shown:
-                cur_rat[x.fid] = note_val
-            rp.write_text(json.dumps({"ratified": cur_rat}, indent=2) + "\n", encoding="utf-8")
-        except OSError as err:
-            sys.stderr.write(f"unasked: could not record local ratification in {rp}: {err}\n")
-    lines = [f"approved {len(shown)} decision{'s' * (len(shown) != 1)} in .unasked-approved:"]
-    for x in shown:
+    if not rp_str:
+        raise Fail("could not locate the local ratification store")
+    rp = Path(rp_str)
+    try:
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        cur_rat = _load_ratified(root)
+        note_val = _redact_note(norm(reason)) if reason.strip() else datetime.now().isoformat(timespec="seconds")
+        for x in chosen:
+            cur_rat[x.fid] = note_val
+        rp.write_text(json.dumps({"ratified": cur_rat}, indent=2) + "\n", encoding="utf-8")
+    except OSError as err:
+        raise Fail(f"could not record local ratification in {rp}: {err}") from err
+    lines = [f"locally approved {len(chosen)} decision{'s' * (len(chosen) != 1)}:"]
+    for x in chosen:
         lines.append(f"  {x.fid}  {x.title} ({x.file}:{x.line})")
     lines.append("commit trailer equivalent:")
-    for x in shown:
+    for x in chosen:
         lines.append(f"  Unasked-Approved: {x.fid}")
     for x in refused:
         lines.append(f"not approved, this kind is always shown: {x.title} ({x.file}:{x.line})")
-    lines.append(f"next: git add {ap_file.name}, so the approval goes in with the change it approves")
+    if added:
+        lines.append(f"next: git add {ap_file.name}, so the approval goes in with the change it approves")
     return "\n".join(lines) + "\n"
 
 
@@ -7859,26 +7895,34 @@ def approval_reason(x) -> str:
 def blocked_hint(r: dict, args, floor: int) -> str:
     """What to do next when --fail-on stops a commit or a build; the list on its own does not say."""
     over = [(i, items) for i, items in enumerate(rows_of(r["unasked"]), 1) if items[0].score >= floor]
-    if not over:
-        return ""   # only same-change approvals nobody ratified, and the output already says what to do about those
+    pending = r["blocking_in_change"]
+    if not over and not pending:
+        return ""
     key, label = tier(floor)
-    n = len(over)
-    what = "that cannot be undone" if key == "cant" else f"that are at least {label.lower()}"
+    n = len(over) + len(pending)
+    what = "that cannot be undone" if key == "cant" else f"that {'is' if n == 1 else 'are'} at least {label.lower()}"
     out = [f"unasked: stopped by --fail-on {args.fail_on}: {n} decision{'s' * (n != 1)} {what}."]
     must_fix = [(i, items) for i, items in over if items[0].kind in _NEVER_ASKED]
-    approvable = [i for i, items in over if items[0].kind not in _NEVER_ASKED]
+    approvable = [x for _, items in over for x in items if x.kind not in _NEVER_ASKED and x.score >= floor]
+    approvable.extend(pending)
     if must_fix:
         out.append("  These have to be fixed; they cannot be approved:")
         out += [f"    #{i}  {row_title(items)} ({items[0].file}:{items[0].line})" for i, items in must_fix]
+    if any(x.source == "model" for x in approvable):
+        out.append("  Recheck model findings with --deep before approving them.")
+        approvable = [x for x in approvable if x.source != "model"]
     if approvable:
         out.append(f"  {'The rest' if must_fix else 'Each one'}: undo it, or, if a person has decided it is intended, "
                    "they can approve it with")
         if args.rev == "-":
-            out.append("    unasked --approve <rank>, run inside the repository the diff came from")
-        else:
-            cmd = ["unasked", *([args.rev] if args.rev else []), *(["--staged"] if args.staged else []),
-                   "--approve", *map(str, approvable), "--reason", "why it is intended"]
-            out.append("    " + shlex.join(cmd))
+            out.append("    Run inside the repository the diff came from after checking the IDs.")
+        # The ask and session can change row numbers. Never echo private ask text
+        # or reselect by rank when the reviewer runs this command later.
+        scope = [args.rev] if args.rev and args.rev != "-" else []
+        ids = list(dict.fromkeys("id:" + x.fid for x in approvable))
+        cmd = ["unasked", *scope, *(["--staged"] if args.staged else []),
+               "--approve", *ids, "--no-session", "--reason", "why it is intended"]
+        out.append("    " + shlex.join(cmd))
         out.append("  An agent should not approve its own change: name the decision in its reply and leave approving to a person.")
     if not args.all and any(i > args.top for i, _ in over):
         out.append(f"  Some of these are below the first {args.top} rows printed; --all shows every row.")
@@ -7911,7 +7955,11 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
             if n_blk else "no unasked decisions found"
         )
     )
+    if r["change"].skipped:
+        head = "INCOMPLETE SCAN · " + (head if n or n_blk else "no findings in the files scanned")
     out.append(paint("1", "unasked") + "  " + head)
+    for item in r["change"].skipped:
+        out.append(f"skipped  {item['path']!r} ({item['reason']})")
     out.append(paint("2", f"change   {r['change'].label} · {files} file{'s' * (files != 1)} · +{plus:,} −{minus:,}"))
     out.append(paint("2", f"scanner  {scanner_stamp()}"))
     if r["ask"]:
@@ -8016,7 +8064,7 @@ def _wrap(text: str, width: int) -> list:
 
 def as_json(r: dict) -> str:
     files, plus, minus = r["change"].stats
-    ranked = [x for items in rows_of(r["unasked"]) for x in items]
+    rows = rows_of(r["unasked"])
     return json.dumps({
         "version": VERSION,
         "scanner": scanner(),
@@ -8024,7 +8072,8 @@ def as_json(r: dict) -> str:
         "ask": {"text": _redact(r["ask"].text), "source": r["ask"].source, "by_author": r["ask"].by_author,
                 "left_out": r["ask"].left_out} if r["ask"] else None,
         "deep": r["deep"],
-        "decisions": [x.as_dict(i) for i, x in enumerate(ranked, 1)],
+        "skipped": r["change"].skipped,
+        "decisions": [x.as_dict(i) for i, items in enumerate(rows, 1) for x in items],
         "asked": [x.as_dict() for x in r["asked"]],
         "approved": [x.as_dict() for x in r.get("approved", [])],
         "dismissed": [x.as_dict() for x in r["dismissed"]],
@@ -8064,8 +8113,8 @@ def main(argv=None) -> int:
     ap.add_argument("--fail-on", choices=["cant", "hard", "costly", "easy"], metavar="TIER",
                     help="exit 1 if any unasked decision is at least this hard to undo (cant|hard|costly|easy)")
     ap.add_argument("--staged", action="store_true", help="read what is staged for the next commit (what a pre-commit hook wants)")
-    ap.add_argument("--approve", nargs="+", type=int, metavar="RANK",
-                    help="record an approval in .unasked-approved for ranked row(s)")
+    ap.add_argument("--approve", nargs="+", metavar="RANK|id:ID",
+                    help="approve whole rows by rank or individual findings by exact id:ID")
     ap.add_argument("--reason", default="", metavar="TEXT", help="note saved alongside --approve")
     ap.add_argument("--setup", action="store_true", help="install the unasked SKILL.md into detected coding agents")
     ap.add_argument("--uninstall-setup", action="store_true", help="remove agent skill links installed by --setup")
@@ -8129,6 +8178,8 @@ def main(argv=None) -> int:
                 x.asked = ask.covers(x)
         notes, deep_added, deep_ran = [], [], False
         open_ones = [x for x in findings if not x.asked]
+        if change.skipped and (args.approve or args.show_prompt):
+            raise Fail(f"incomplete scan: {len(change.skipped)} untracked file(s) skipped; run a normal scan for details")
         if args.show_prompt:
             payload, _ = deep_payload(change, ask, open_ones, args.deep_max_chars)
             sys.stdout.write(f"──── instructions ────\n{DEEP_SYSTEM}\n\n──── input ────\n{payload}")
@@ -8192,7 +8243,9 @@ def main(argv=None) -> int:
             "dismissed": [x for x in findings if x.dismissed and not x.asked],
         }
         if args.approve:
-            sys.stdout.write(approve_ranks(root, rows_of(result["unasked"]), args.approve, args.reason))
+            local = _load_ratified(root)
+            pending = [x for x in approved_list if x.approved_in_change and not approval_for(x, local)]
+            sys.stdout.write(approve_decisions(root, rows_of(unasked_list), pending, args.approve, args.reason))
             return 0
     except Fail as e:
         print(f"unasked: {e}", file=sys.stderr)
@@ -8206,6 +8259,9 @@ def main(argv=None) -> int:
     else:
         color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
         sys.stdout.write(render(result, max(1, args.top), args.all, color))
+    if change.skipped:
+        sys.stderr.write(f"unasked: incomplete scan, skipped {len(change.skipped)} untracked file(s)\n")
+        return 2
     if args.fail_on:
         floor = next(f for f, key, _ in TIERS if key == args.fail_on)
         if any(x.score >= floor for x in result["unasked"]) or result["blocking_in_change"]:
