@@ -1929,9 +1929,16 @@ def d_security(c: Change):
             continue
         next_code = {}
         for h in f.hunks:
-            seq = [x for x in h if x.sign != "-"]
-            for idx, x in enumerate(seq):
-                next_code[id(x)] = next((y.text.strip() for y in seq[idx + 1:] if y.text.strip() and not is_comment(y.text)), "")
+            # Keep lookahead within this hunk. Scanning a fresh suffix per line
+            # made staged migrations with large comment blocks quadratic.
+            following = ""
+            for x in reversed(h):
+                if x.sign == "-":
+                    continue
+                next_code[id(x)] = following
+                stripped = x.text.strip()
+                if stripped and not is_comment(x.text):
+                    following = stripped
         for l in code_lines(c, f, "+", comments=True):
             commented = is_comment(l.text)
             code_clean = "" if commented else _strip_regex_lits(l.text)
