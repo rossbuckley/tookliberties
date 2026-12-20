@@ -2,11 +2,11 @@
 
 [← Back to the quick start](../README.md)
 
-Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.3.4 beta. The default scan is local; optional model-assisted analysis is described below.
+Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.3.5 beta. The default scan is local; optional model-assisted analysis is described below.
 
 ## Use
 
-One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.3.4 executable and its checksum.
+One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.3.5 executable and its checksum.
 
 **Upgrading local hooks.** Reinstall each hook you use, then run `unasked --doctor`. Git hooks use Git’s effective hooks path. An inactive result can mean the file is missing or lacks execute permission. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager. Hooks in a worktree may contain machine-specific paths. Keep these local.
 
