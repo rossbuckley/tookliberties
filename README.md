@@ -73,7 +73,12 @@ Unasked can recover the ask from supported local agent sessions. Or provide the 
 unasked --ask "Fix the login timeout without changing authentication"
 ```
 
-That is all you need for your first review. The scan does not rewrite your source files.
+The scanner looks for explicit instructions. “Install lodash” requests that package. “Explain lodash” leaves the decision open. Use `--all` to see requested and previously approved items.
+
+**No open findings?** Calculations, boundary conditions and other behaviour can still change. Review the full diff and run tests.
+
+> [!IMPORTANT]
+> In the development build, approvals include the surrounding code. Decisions approved with 0.3.4 or earlier need a fresh review. See [how approval IDs work](docs/REFERENCE.md#how-it-decides).
 
 ## What it catches
 

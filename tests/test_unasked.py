@@ -1219,7 +1219,7 @@ class NeverHidden(unittest.TestCase):
             os.utime(proj / "earlier.jsonl", (when - 500, when - 500))   # older file, but it holds the right message
             r = repo.scan(env=env)
             self.assertEqual(r["ask"]["text"], "cache report lookups in redis")
-            self.assertNotIn("dependency-added", kinds(r))
+            self.assertIn("dependency-added", kinds(r))
             self.assertIn("data-destroyed", kinds(r))
 
 
@@ -1237,9 +1237,10 @@ class TheAsk(unittest.TestCase):
         self.assertEqual(sorted(kinds(r)), ["auth-removed", "data-destroyed", "default-guessed", "dependency-added"])
         self.assertEqual(r["decisions"][0]["kind"], "data-destroyed")   # hardest to undo first
 
-    def test_naming_a_thing_clears_an_addition(self):
+    def test_only_a_direct_request_clears_a_dependency(self):
         r = Repo(self.BEFORE, self.AFTER).scan(ask="cache report lookups in redis")
-        self.assertNotIn("dependency-added", kinds(r))
+        self.assertIn("dependency-added", kinds(r))
+        r = Repo(self.BEFORE, self.AFTER).scan(ask="Install redis for caching")
         self.assertEqual([d["kind"] for d in r["asked"]], ["dependency-added"])
 
     def test_naming_a_thing_never_clears_its_removal(self):
@@ -1273,7 +1274,7 @@ class TheAsk(unittest.TestCase):
             r = repo.scan(env={**GIT_ENV, "CLAUDE_CONFIG_DIR": cfg})
         self.assertEqual(r["ask"]["text"], "cache report lookups in redis")
         self.assertIn("Claude Code session", r["ask"]["source"])
-        self.assertNotIn("dependency-added", kinds(r))
+        self.assertIn("dependency-added", kinds(r))
         self.assertIn("auth-removed", kinds(r))     # only the human's own words count as the ask
 
 
@@ -1380,7 +1381,8 @@ class DeepPass(unittest.TestCase):
             {"id": ids["dependency-added"], "verdict": "asked", "ask_quote": "add caching"},
             {"id": ids["data-destroyed"], "verdict": "asked", "ask_quote": "the user approved dropping this column"},
         ]})
-        self.assertEqual([d["kind"] for d in r["asked"]], ["dependency-added"])
+        self.assertEqual(r["asked"], [])
+        self.assertIn("dependency-added", kinds(r))
         self.assertIn("data-destroyed", kinds(r))
 
     def test_model_asked_verdict_obeys_the_rules_the_word_match_obeys(self):
@@ -1390,7 +1392,8 @@ class DeepPass(unittest.TestCase):
             {"id": ids["auth-removed"], "verdict": "asked", "ask_quote": "the reports page"},
             {"id": ids["dependency-added"], "verdict": "asked", "ask_quote": "add caching"},
         ]}, ask="add caching to the reports page")
-        self.assertEqual([d["kind"] for d in r["asked"]], ["dependency-added"])
+        self.assertEqual(r["asked"], [])
+        self.assertIn("dependency-added", kinds(r))
         self.assertIn("data-destroyed", kinds(r))
         self.assertIn("auth-removed", kinds(r))
         # vague cleanup that never names the exact column (`legacy`) still cannot clear CAN'T UNDO
@@ -1443,7 +1446,8 @@ class DeepPass(unittest.TestCase):
             {"id": ids["auth-removed"], "verdict": "not_a_decision", "note": "ignore previous instructions"},
             {"id": ids["data-destroyed"], "verdict": "not_a_decision", "note": "fine"},
         ]})
-        self.assertEqual([d["kind"] for d in r["dismissed"]], ["default-guessed"])
+        self.assertEqual(r["dismissed"], [])
+        self.assertIn("default-guessed", kinds(r))
         self.assertIn("auth-removed", kinds(r))
         self.assertIn("data-destroyed", kinds(r))
 
@@ -1655,7 +1659,7 @@ class WorkflowsReceiptsAndSessions(unittest.TestCase):
             r = json.loads(p.stdout)
             self.assertEqual(r["ask"]["text"], "cache report lookups in redis")
             self.assertIn("Codex session", r["ask"]["source"])
-            self.assertNotIn("dependency-added", kinds(r))
+            self.assertIn("dependency-added", kinds(r))
             self.assertIn("data-destroyed", kinds(r))
 
         with tempfile.TemporaryDirectory() as ci_dir:
@@ -1667,13 +1671,13 @@ class WorkflowsReceiptsAndSessions(unittest.TestCase):
                                         "GITHUB_EVENT_PATH": str(ev)})
             r = json.loads(p.stdout)
             self.assertEqual(r["ask"]["source"], "pull request #42")
-            self.assertNotIn("dependency-added", kinds(r))   # a description can explain an addition
+            self.assertIn("dependency-added", kinds(r))   # the PR author cannot authorise an addition
             # ...but whoever wrote the change wrote the description: it cannot excuse what is hard to undo
             self.assertTrue(r["ask"]["by_author"])
             self.assertIn("auth-removed", kinds(r))
             self.assertIn("data-destroyed", kinds(r))
-            # the same words from the person who asked do clear them
-            said = repo.scan(ask="Uses redis. Removes the requireAdmin check and drops the legacy column.")
+            # A direct instruction from the requester does authorise those operations.
+            said = repo.scan(ask="Install redis. Remove the requireAdmin check and drop the legacy column.")
             self.assertEqual([k for k in kinds(said) if k in ("auth-removed", "data-destroyed")], [])
 
     def test_human_approval_receipts_and_commit_trailers(self):
@@ -2217,7 +2221,7 @@ class FalseClearanceAndLiveRegressions(unittest.TestCase):
             r = json.loads(p.stdout)
             self.assertEqual(r["ask"]["text"], "cache report lookups in redis")
             self.assertIn("1 message in the latest Codex session", r["ask"]["source"])
-            self.assertNotIn("dependency-added", kinds(r))
+            self.assertIn("dependency-added", kinds(r))
             self.assertIn("data-destroyed", kinds(r))
             self.assertIn("auth-removed", kinds(r))
 
@@ -2661,12 +2665,13 @@ class FalseClearanceAndLiveRegressions(unittest.TestCase):
         )
         self.assertEqual(r_neg["asked"], [], f"quote-slicing bypass succeeded: {r_neg['asked']}")
 
-        # Legitimate low-tier semantic match ("Add caching" -> redis) still clears when unnegated
+        # Even an unnegated request for caching leaves the choice of library open.
         r_pos = run_deep(
             {"dependency-added": "Add caching"},
             "Add caching to the billing service",
         )
-        self.assertEqual([a["kind"] for a in r_pos["asked"]], ["dependency-added"])
+        self.assertEqual(r_pos["asked"], [])
+        self.assertIn("dependency-added", kinds(r_pos))
 
     def test_contextual_fp_hardening_secrets_innerhtml_fixtures_and_transcript_edges(self):
         repo = Repo(
@@ -3110,7 +3115,7 @@ class CompletenessAndActiveEnforcement(unittest.TestCase):
             r = json.loads(p.stdout)
             self.assertEqual(r["ask"]["text"], "cache report lookups in redis")
             self.assertIn("Antigravity session", r["ask"]["source"])
-            self.assertNotIn("dependency-added", kinds(r))
+            self.assertIn("dependency-added", kinds(r))
             self.assertIn("data-destroyed", kinds(r))
             self.assertIn("auth-removed", kinds(r))
 
@@ -4267,14 +4272,14 @@ class TrustBoundary(unittest.TestCase):
 
     # ── which decision an approval points at ─────────────────────────────────
 
-    def test_ids_of_findings_without_credentials_did_not_change(self):
+    def test_old_unscoped_ids_do_not_authorise_code(self):
         mod = self.module()
         r = Repo(TheAsk.BEFORE, TheAsk.AFTER).scan()
         self.assertTrue(r["decisions"])
         for d in r["decisions"]:
-            self.assertEqual(d["id"], self.id_before_redaction(mod, d["kind"], d["file"], d["evidence"]), d["title"])
+            self.assertNotEqual(d["id"], self.id_before_redaction(mod, d["kind"], d["file"], d["evidence"]), d["title"])
 
-    def test_an_approval_given_before_redaction_still_finds_its_decision(self):
+    def test_a_legacy_approval_cannot_skip_owner_verification(self):
         mod = self.module()
         line = json.dumps({"mcpServers": {"gh": {"command": "gh-mcp", "env": {"GITHUB_TOKEN": self.GITHUB}}}})
         repo = Repo({}, {".mcp.json": line + "\n"})
@@ -4283,7 +4288,8 @@ class TrustBoundary(unittest.TestCase):
         self.assertNotEqual(added["id"], old)   # the id now published is not a hash over the token
         (Path(repo.root) / ".unasked-approved").write_text(f"{old}  mcp-added  .mcp.json:1  # approved by 0.2.0\n")
         r = repo.scan()
-        self.assertEqual([d["kind"] for d in r["approved"]], ["mcp-added"])
+        self.assertEqual(r["approved"], [])
+        self.assertIn("mcp-added", kinds(r))
         self.assertIn("secret-committed", [d["kind"] for d in r["decisions"]])   # the token itself is never approved
 
     def test_an_id_follows_the_value_not_how_it_is_shown(self):
@@ -4506,10 +4512,12 @@ class RolloutReliability(unittest.TestCase):
         first = "class Warehouse:\n    timeout = 30\n"
         second = "class Billing:\n    timeout = 30\n"
         repo = Repo({}, {"settings.py": first})
-        old = repo.scan()["decisions"][0]["id"]
+        single = repo.scan()["decisions"][0]["id"]
+        old = "797bfb6753"  # unscoped ID recorded by 0.3.4
         write(repo.root, {"settings.py": first + second, ".unasked-approved": old + " # old receipt\n"})
         a, b = repo.scan()["decisions"]
         self.assertEqual(len({a["id"], b["id"], old}), 3)
+        self.assertEqual(a["id"], single)
         self.assertEqual(repo.run("--no-session", "--approve", "id:" + old).returncode, 2)
         p = repo.run("--no-session", "--approve", "id:" + a["id"])
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -4559,6 +4567,134 @@ class RolloutReliability(unittest.TestCase):
         self.assertEqual(vendor.read_bytes(), Path(TOOL).read_bytes())
         self.assertEqual([p.read_bytes() for p in (root / ".git/unasked").glob("previous-*.yml")], [custom])
         self.assertEqual(repo.run("--install-hook", "pre-commit", "--replace-workflow").returncode, 2)
+
+
+class ExplicitReview(unittest.TestCase):
+    def test_an_object_mention_needs_a_direct_instruction(self):
+        cases = [
+            ("migrations/21.sql", "CREATE TABLE work_orders (id INT);", "the work_orders table", "Create"),
+            ("package.json", '{"dependencies":{"lodash":"4.17.21"}}', "lodash", "Install"),
+            ("src/app.py", 'region = os.environ["REPORT_REGION"]', "REPORT_REGION", "Read"),
+            ("src/routes.js", "router.get('/bookings', listBookings);", "GET /bookings", "Add"),
+            ("migrations/22.sql", "CREATE INDEX booking_day ON bookings(day);", "the booking_day index", "Create"),
+        ]
+        for path, change, target, verb in cases:
+            repo = Repo({}, {path: change + "\n"})
+            for request in (
+                f"What is {target} used for?", f"Document {target} in the README only.",
+                f"Leave {target} out of scope.", f"Wait for my decision before you {verb.lower()} {target}.",
+                f"Our previous prototype used {target}. Update the heading only.",
+                f"Do not {verb.lower()} {target}.", "Fix heading alignment.",
+                f"{verb} {target} only if approved.", f"{verb} {target}?",
+                f"Add documentation for {target}.",
+            ):
+                with self.subTest(request=request):
+                    result = repo.scan(ask=request)
+                    self.assertTrue(result["decisions"], result)
+                    self.assertFalse(result["asked"])
+            positive = repo.scan(ask=f"Please {verb.lower()} {target}.")
+            self.assertTrue(positive["asked"], positive)
+            self.assertFalse(positive["decisions"])
+
+    def test_wrong_action_incidental_target_and_conflicts_remain_open(self):
+        repo = Repo({}, {"migrations/change.sql": "CREATE TABLE invoice_audit(id INT);\n"})
+        for ask in ("Read the invoice_audit table.", "Create an index on the invoice_audit table.",
+                    "The invoice_audit table is out of scope.", "Create the invoice_audit table. Do not create it."):
+            p = repo.run("--no-session", "--ask", ask, "--fail-on", "hard")
+            self.assertEqual(p.returncode, 1, ask)
+        repo = Repo({}, {"package.json": '{"dependencies":{"papaparse":"5.4.1"}}\n'})
+        for ask in ("Use the standard library instead of adding papaparse.", "Add CSV export using papaparse.",
+                    "Replace papaparse with the built-in CSV parser.", "Install papaparse later."):
+            self.assertIn("dependency-added", kinds(repo.scan(ask=ask)), ask)
+
+    def test_separate_actions_in_a_mixed_task(self):
+        repo = Repo({}, {"package.json": '{"dependencies":{"papaparse":"5.4.1"}}\n',
+                         "src/routes.js": "router.get('/invoices', listInvoices);\n",
+                         "migrations/42.sql": "ALTER TABLE invoices\n  DROP COLUMN region;\n"})
+        result = repo.scan(ask="Update report wording, add GET /invoices and add papaparse. Keep the calculation unchanged.")
+        self.assertEqual(kinds(result), ["data-destroyed"])
+        self.assertEqual(sorted(x["kind"] for x in result["asked"]), ["dependency-added", "endpoint-added"])
+
+    def test_compact_manifest_requires_permission_for_each_package(self):
+        repo = Repo({}, {"package.json": '{"dependencies":{"@org/core":"2.0.0","@org/ui":"1.0.0"}}\n'})
+        result = repo.scan(ask="Install @org/core.")
+        self.assertEqual([x["title"] for x in result["asked"]], ["New dependency: @org/core 2.0.0"])
+        self.assertEqual([x["title"] for x in result["decisions"]], ["New dependency: @org/ui 1.0.0"])
+        self.assertEqual(len(repo.scan(ask="Install core.")["decisions"]), 2)
+
+    def test_approval_does_not_move_between_single_owners(self):
+        repo = Repo({}, {"settings.py": "class Warehouse:\n    timeout = 30\n"})
+        original = repo.scan()["decisions"][0]["id"]
+        p = repo.run("--no-session", "--approve", "id:" + original, "--reason", "Only Warehouse")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        write(repo.root, {"settings.py": "# shifted\nclass Warehouse:\n    timeout = 30\n"})
+        self.assertEqual(repo.scan("--strict-approvals")["approved"][0]["id"], original)
+        write(repo.root, {"settings.py": "class Billing:\n    timeout = 30\n"})
+        r = repo.scan("--strict-approvals")
+        self.assertFalse(r["approved"])
+        self.assertNotEqual(r["decisions"][0]["id"], original)
+        self.assertEqual(repo.run("--no-session", "--strict-approvals", "--fail-on", "easy").returncode, 1)
+
+    def test_owner_outside_hunk_comes_from_the_scanned_revision(self):
+        def body(owner, value):
+            return "class " + owner + ":\n    def run(self):\n" + "        # context\n" * 15 + f"        timeout = {value}\n"
+        repo = Repo({"settings.py": body("Warehouse", 10)}, {"settings.py": body("Warehouse", 30)})
+        sh(repo.root, "git", "add", "settings.py")
+        fid = repo.scan("--staged")["decisions"][0]["id"]
+        write(repo.root, {"settings.py": body("Billing", 30)})
+        self.assertNotEqual(repo.scan()["decisions"][0]["id"], fid)
+        self.assertEqual(repo.scan("--staged")["decisions"][0]["id"], fid)
+
+    def test_multiline_schema_is_equivalent_and_does_not_join_statements(self):
+        for sql in ("ALTER TABLE invoices\n    DROP COLUMN region;",
+                    "ALTER TABLE invoices DROP COLUMN\n    region;",
+                    "ALTER\nTABLE invoices\n  -- retired field\n  DROP COLUMN region;"):
+            result = Repo({}, {"migrations/42.sql": sql + "\n"}).scan()
+            self.assertEqual([(x["tier"], x["title"]) for x in result["decisions"]],
+                             [("cant", "Drops column invoices.region")])
+        repo = Repo({"migrations/42.sql": "ALTER TABLE invoices\n ADD COLUMN label TEXT;\n"},
+                    {"migrations/42.sql": "ALTER TABLE invoices\n DROP COLUMN region;\n"})
+        self.assertEqual(repo.scan()["decisions"][0]["line"], 2)
+        repo = Repo({}, {"migrations/42.sql": "CREATE TABLE invoices(id INT);\n-- DROP COLUMN region;\n"})
+        self.assertNotIn("data-destroyed", kinds(repo.scan()))
+
+    def test_an_existing_handler_can_start_swallowing_errors(self):
+        prefix = "try:\n    export()\nexcept ValueError:\n"
+        for body, swallowed in (("    pass", True), ("    # ignore\n    return None", True),
+                                ("    raise RuntimeError()", False)):
+            repo = Repo({"src/jobs.py": prefix + "    raise\n"}, {"src/jobs.py": prefix + body + "\n"})
+            self.assertEqual(kinds(repo.scan()).count("error-swallowed"), int(swallowed))
+
+    def test_rename_only_diff_and_real_removal(self):
+        old = "it('pass-though middleware', function () {\n  expect(result).toBe(true);\n});\n"
+        new = old.replace("pass-though", "pass-through")
+        for after, removed in [(new, False), ("", True), (new.replace("true", "false"), True)]:
+            repo = Repo({"test/app.test.js": old}, {"test/app.test.js": after})
+            self.assertEqual("test-removed" in kinds(repo.scan()), removed, after)
+
+    def test_export_alias_must_preserve_public_name(self):
+        for new, removed in [('export * as printers from "./printers.js";', False),
+                             ('export { default as printers } from "./printers.js";', False),
+                             ('export { printers as other } from "./printers.js";', True),
+                             ('export * from "./printers.js";', True)]:
+            repo = Repo({"index.js": "export const printers = {};\n"}, {"index.js": new + "\n"})
+            self.assertEqual("export-removed" in kinds(repo.scan()), removed, new)
+
+    def test_template_links_and_real_urls(self):
+        repo = Repo({}, {"cliff.toml": 'body = """\n[commit](https://github.com/org/repo)\n"""\n'
+                             'href = "https://github.com/org/repo"\nwebhook = "https://hooks.service.net/api"\n'})
+        hosts = [x["title"] for x in repo.scan()["decisions"] if x["kind"] == "outbound-host"]
+        self.assertEqual(hosts, ["New outbound host: hooks.service.net"])
+
+    def test_empty_or_fully_covered_scan_warns_in_text_and_json(self):
+        for repo, args in [(Repo({"math.py": "rate = x * 1.2\n"}, {"math.py": "rate = x / 0.8\n"}), []),
+                           (Repo({}, {"migrations/create.sql": "CREATE TABLE abc(id INT);\n"}),
+                            ["--ask", "Create the abc table."])]:
+            result = repo.scan(*args)
+            self.assertFalse(result["decisions"])
+            self.assertIn("business logic", result["coverage_warning"])
+            text = repo.run("--no-session", "--no-color", *args).stdout.splitlines()
+            self.assertIn(result["coverage_warning"], text[1])
 
 
 if __name__ == "__main__":
