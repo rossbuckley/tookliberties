@@ -20,6 +20,8 @@ from pathlib import Path
 TOOL = str(Path(__file__).resolve().parent.parent / "unasked")
 GIT_ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull}
+# Throwaway repos must not inherit the PR running this suite. PR tests supply their own event.
+GIT_ENV.pop("GITHUB_EVENT_PATH", None)
 
 
 def sh(cwd, *args, env=None, stdin=None):
