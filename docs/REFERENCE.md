@@ -2,7 +2,7 @@
 
 [← Back to the quick start](../README.md)
 
-Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.3.3 beta. The default scan is local; optional model-assisted analysis is described below.
+Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.3.4 beta. The default scan is local; optional model-assisted analysis is described below.
 
 ## Use
 
@@ -28,7 +28,9 @@ cd ~/.local/bin && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/re
 | `unasked --staged` | what is staged for the next commit |
 | `git diff … \| unasked -` | a diff on stdin |
 
-Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see below), `--approve RANK …` (record an approval), `--setup` / `--install-hook claude|codex|antigravity|pre-commit|pre-push|github|all` (agent skills and active guard hooks), `-n 10` (rows shown), `--all`, `--json`, `--fail-on cant|hard|costly|easy` (exit 1 for CI), `--no-session`.
+Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see below), `--approve RANK|id:ID …` (record an approval), `--setup` / `--install-hook claude|codex|antigravity|pre-commit|pre-push|github|all` (agent skills and active guard hooks), `-n 10` (rows shown), `--all`, `--json`, `--fail-on cant|hard|costly|easy` (exit 1 for CI), `--no-session`.
+
+**Incomplete scans.** If Unasked skips untracked files (over 1,000,000 bytes, symbolic links, unsupported paths or read errors), it lists the paths and reasons, retains other results and exits 2. JSON includes a `skipped` array. A skipped file prevents fallback to the last commit and prevents approval. A large file you intend to commit can be staged and reviewed with `unasked --staged`.
 
 Try it on a planted example: `./demo.sh`, then run the command it prints.
 
@@ -57,7 +59,9 @@ For a change that is already committed (`unasked A..B`, or the last commit on a 
 
 For automatically recovered session asks, only words you typed count. Text pasted into a message (another tool's report, a log, a review) and the summaries Claude Code writes when it compacts a long session are left out, and the header says how many were. A message that is nothing but a paste adds nothing; if the paste is the request, pass it with `--ask`.
 
-**Approving a decision.** When a listed decision is intended, `unasked --approve 2 --reason "backfilled in #412"` records its id in `.unasked-approved`, or you can put the `Unasked-Approved: <id>` trailer it prints in a commit message. An approved decision stops counting towards `--fail-on` and moves to its own section, with the reason you gave. When `--fail-on` stops a commit or a build, it says which decisions have to be fixed and prints the command that approves the rest.
+**Approving a decision.** Use `unasked --approve 2 --reason "backfilled in #412"` to approve a whole row. Use the same scan options when selecting by rank. Each finding in a grouped row shares the row's JSON `rank`. To select one finding, use its full JSON `id` with the `id:` prefix, for example `unasked --approve id:0123456789 --reason "backfilled in #412"`. This records the approval in `.unasked-approved` and prints the equivalent commit trailer.
+
+When `--fail-on` blocks a change, its suggested command selects exact IDs and preserves the revision or staging scope. If any selected finding disappears, the command stops before recording approvals. Review the findings again. In a fresh checkout, the same command can ratify existing approvals from files or commit trailers locally without editing tracked files. Model findings require a separate review with `--deep`.
 
 A decision's id is a hash of its kind, its file and its evidence, with any credential in the evidence replaced by a 16-bit fingerprint first. So the id stays the same whichever line the decision moves to and however credentials are shown, two different values get different ids, and an id gives away at most 16 bits of a credential. Ids of decisions with no credential in their evidence are what they were in 0.2.0, and an approval 0.2.0 recorded under the old id of one that has a credential still applies.
 

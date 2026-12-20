@@ -3906,12 +3906,13 @@ class FoundByUsingIt(unittest.TestCase):
         self.assertIn("stopped by --fail-on hard: 2 decisions that are at least hard to undo", p.stderr)
         self.assertRegex(p.stderr, r"cannot be approved:\n\s+#1 +Hardcoded credential")          # the key has to be fixed
         cmd = re.search(r"^\s*(unasked .*--approve .*)$", p.stderr, re.M).group(1)
-        self.assertEqual(shlex.split(cmd)[:4], ["unasked", "--staged", "--approve", "2"])          # the auth check, by rank
+        fid = next(x["id"] for x in repo.scan("--staged")["decisions"] if x["kind"] == "auth-removed")
+        self.assertEqual(shlex.split(cmd)[:4], ["unasked", "--staged", "--approve", "id:" + fid])
 
         # what --json prints is untouched; the hint goes to stderr
         j = repo.run("--staged", "--no-session", "--json", "--fail-on", "hard")
         self.assertEqual(json.loads(j.stdout)["decisions"][0]["kind"], "secret-committed")
-        self.assertIn("--approve 2", j.stderr)
+        self.assertIn("--approve id:" + fid, j.stderr)
 
         # run what it suggested, with a real reason
         argv = shlex.split(cmd)[1:]
@@ -4355,6 +4356,105 @@ class OutsideReviewDefects(unittest.TestCase):
         prompt = repo.run("--no-session", "--deep", "--show-prompt").stdout
         self.assertNotIn(pw, prompt)
         self.assertNotIn(hook.rsplit("/", 1)[1], prompt)
+
+
+class ReviewReliability(unittest.TestCase):
+    path = "migrations/007_export.sql"
+    drop = "ALTER TABLE reports DROP COLUMN legacy_format;\n"
+    table = "CREATE TABLE export_audit (id INT);\n"
+
+    def hint(self, proc):
+        import shlex
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        cmd = next(line.strip() for line in proc.stderr.splitlines() if line.strip().startswith("unasked "))
+        return shlex.split(cmd)[1:]
+
+    def test_json_rank_is_the_displayed_row_and_id_selects_one_member(self):
+        sql = self.drop + self.drop.replace("format", "name") + self.table
+        repo = Repo({}, {self.path: sql})
+        items = repo.scan()["decisions"]
+        self.assertEqual([x["rank"] for x in items], [1, 1, 2])
+        self.assertIn("New table", items[2]["title"])
+        p = repo.run("--no-session", "--approve", "id:" + items[1]["id"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([x["id"] for x in repo.scan()["approved"]], [items[1]["id"]])
+        other = Repo({}, {self.path: sql})
+        self.assertEqual(other.run("--no-session", "--approve", "1").returncode, 0)
+        self.assertEqual([x["id"] for x in other.scan()["decisions"]], [items[2]["id"]])
+
+    def test_approval_hint_survives_a_changed_ask_without_repeating_it(self):
+        repo = Repo({}, {self.path: self.drop + self.table})
+        ask = "Drop the legacy_format column from reports"
+        proc = repo.run("--ask", ask, "--fail-on", "hard")
+        cmd = self.hint(proc)
+        self.assertNotIn(ask, proc.stderr)
+        ap = repo.run(*cmd)
+        self.assertEqual(ap.returncode, 0, ap.stderr)
+        result = repo.scan()
+        self.assertEqual(kinds(result), ["data-destroyed"])
+        self.assertIn("New table", result["approved"][0]["title"])
+
+    def test_stale_multi_id_approval_writes_nothing(self):
+        repo = Repo({}, {self.path: self.drop + self.table})
+        cmd = self.hint(repo.run("--no-session", "--fail-on", "hard"))
+        write(repo.root, {self.path: self.drop + self.table.replace("export_audit", "archive")})
+        self.assertEqual(repo.run(*cmd).returncode, 2)
+        self.assertFalse((Path(repo.root) / ".unasked-approved").exists())
+        self.assertFalse((Path(repo.root) / ".git/unasked/ratified.json").exists())
+
+    def test_skipped_untracked_file_never_reports_clean_or_falls_back_to_head(self):
+        repo = Repo({}, {self.path: self.drop + ("-- " + "x" * 96 + "\n") * 10000})
+        p = repo.run("--no-session", "--fail-on", "hard")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("INCOMPLETE SCAN", p.stdout)
+        self.assertIn(self.path, p.stdout)
+        self.assertNotIn("nothing uncommitted", p.stdout)
+        self.assertNotIn("no unasked decisions found", p.stdout)
+        write(repo.root, {"migrations/008.sql": self.table})
+        p = repo.run("--no-session", "--json")
+        self.assertEqual(p.returncode, 2)
+        result = json.loads(p.stdout)
+        self.assertEqual(result["skipped"][0]["path"], self.path)
+        self.assertIn("New table", titles(result))
+        self.assertEqual(repo.run("--no-session", "--approve", "1").returncode, 2)
+        sh(repo.root, "git", "add", self.path)
+        self.assertEqual(repo.run("--staged", "--fail-on", "hard", "--no-session").returncode, 1)
+
+    def test_pre_push_checks_root_commit_against_empty_tree(self):
+        for initial, expected in [({"README.md": "hello\n"}, 0), ({self.path: self.drop}, 1)]:
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as bare:
+                repo = Repo(initial, {})
+                self.assertEqual(sh(bare, "git", "init", "-q", "--bare").returncode, 0)
+                self.assertEqual(repo.run("--install-hook", "pre-push").returncode, 0)
+                p = sh(repo.root, "git", "push", bare, "main")
+                self.assertEqual(p.returncode, expected, p.stdout + p.stderr)
+                self.assertNotIn("unknown revision", p.stderr)
+                if expected:
+                    self.assertIn("Drops column", p.stdout + p.stderr)
+                self.assertEqual(repo.run("HEAD..unknown-ref").returncode, 2)
+
+    def test_second_checkout_can_ratify_a_receipt_or_trailer_without_editing_files(self):
+        for trailer in (False, True):
+            with self.subTest(trailer=trailer), tempfile.TemporaryDirectory() as dest:
+                repo = Repo({}, {self.path: self.table})
+                fid = repo.scan()["decisions"][0]["id"]
+                msg = "Add audit table"
+                if trailer:
+                    msg += "\n\nUnasked-Approved: " + fid
+                else:
+                    self.assertEqual(repo.run("--no-session", "--approve", "1").returncode, 0)
+                sh(repo.root, "git", "add", "-A")
+                self.assertEqual(sh(repo.root, "git", "commit", "-qm", msg).returncode, 0)
+                self.assertEqual(sh(repo.root, "git", "clone", "-q", repo.root, dest).returncode, 0)
+                repo.root = dest
+                gate = ("HEAD~1..HEAD", "--no-session", "--fail-on", "hard")
+                cmd = self.hint(repo.run(*gate))
+                self.assertIn("id:" + fid, cmd)
+                p = repo.run(*cmd)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(sh(dest, "git", "status", "--porcelain").stdout, "")
+                self.assertEqual(repo.run(*gate).returncode, 0)
+                self.assertEqual(repo.run(*gate, "--strict-approvals").returncode, 0)
 
 
 if __name__ == "__main__":
