@@ -6,19 +6,11 @@ Full command reference, authorisation rules, hooks, evaluation evidence and know
 
 ## Use
 
-One file, Python 3.9+, no dependencies. Install the latest release into `~/.local/bin`:
+One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.3.4 executable and its checksum.
 
-```
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/latest/download/unasked -o ~/.local/bin/unasked && chmod +x ~/.local/bin/unasked
-```
+**Upgrading local hooks.** Reinstall each hook you use, then run `unasked --doctor`. Git hooks use Git’s effective hooks path. An inactive result can mean the file is missing or lacks execute permission. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager. Hooks in a worktree may contain machine-specific paths. Keep these local.
 
-Or download `unasked` from the [latest release](https://github.com/rossbuckley1990-hash/unasked/releases/latest) and put it anywhere on your PATH. `unasked --version` says which one you have. Releases from 0.3.3 also carry a `SHA256SUMS` file. To check the copy you installed against it:
-
-```
-cd ~/.local/bin && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/latest/download/SHA256SUMS | shasum -a 256 -c
-```
-
-**Upgrading.** Replacing the file does not change the hooks you installed. Each hook runs the pinned copy it was installed with (see Hooks below). In each repository, run `unasked --install-hook all` yourself to move its hooks to the new version, and `unasked --install-hook github` for the CI workflow. An agent can't do this for you: from 0.3.3 the `PreToolUse` hook refuses agents running `--install-hook`. Reinstalling the GitHub workflow replaces it, so add back any changes you made to it. Workflows written before 0.3.3 run the pull request's own copy of the scanner and accept approvals the pull request adds to itself. Reinstall them.
+**Upgrading GitHub Actions.** Run `unasked --install-hook github`. If the workflow differs, the command returns 2, leaves the workflow and scanner untouched and prints a proposed file path for comparison. To save the existing workflow under Git’s private directory and replace it, run `unasked --install-hook github --replace-workflow`. Review the diff and restore any necessary team-specific steps before committing. When the workflow is already current, installation refreshes the vendored executable. Workflows from before 0.3.3 should be upgraded before relying on them.
 
 | Command | What it reads |
 | --- | --- |
@@ -63,7 +55,7 @@ For automatically recovered session asks, only words you typed count. Text paste
 
 When `--fail-on` blocks a change, its suggested command selects exact IDs and preserves the revision or staging scope. If any selected finding disappears, the command stops before recording approvals. Review the findings again. In a fresh checkout, the same command can ratify existing approvals from files or commit trailers locally without editing tracked files. Model findings require a separate review with `--deep`.
 
-A decision's id is a hash of its kind, its file and its evidence, with any credential in the evidence replaced by a 16-bit fingerprint first. So the id stays the same whichever line the decision moves to and however credentials are shown, two different values get different ids, and an id gives away at most 16 bits of a credential. Ids of decisions with no credential in their evidence are what they were in 0.2.0, and an approval 0.2.0 recorded under the old id of one that has a credential still applies.
+Unique findings keep their IDs across line moves. Their IDs use the finding kind, file and evidence with recognised credentials replaced by short fingerprints. When the same evidence occurs more than once, Unasked uses the visible enclosing names, route and side of the diff to distinguish occurrences. Older unscoped approvals do not apply to repeated findings. If the diff still leaves multiple occurrences indistinguishable, JSON marks them `ambiguous`, and both rank and ID approval are refused. Separate the changes and review them again.
 
 An approval is a line of text, and the tool cannot tell who wrote it. So:
 

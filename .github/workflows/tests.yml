@@ -26,3 +26,35 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests
+
+  publish-0-3-4:
+    # Only the reviewed merge from this exact predecessor can publish this version.
+    if: github.event_name == 'push' && github.repository == 'rossbuckley1990-hash/unasked' && github.ref == 'refs/heads/main' && github.event.before == '8ff672e296f0d1710ea6882f216809aad2c37af5'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the reviewed executable
+        run: |
+          set -eu
+          echo '09fb06b5cb5aa62bd2baada143f45f54f94afc4e04262d68e8367a03e1503dc2  unasked' > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          test "$(python3 unasked --version)" = "unasked 0.3.4"
+          grep -q '/download/v0.3.4/unasked' README.md
+      - name: Publish and verify the two release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release create v0.3.4 unasked SHA256SUMS --target "$GITHUB_SHA" --latest \
+            --title "Unasked 0.3.4" --notes-file docs/RELEASE-0.3.4.md
+          gh release download v0.3.4 --dir "$RUNNER_TEMP/verify" --pattern unasked --pattern SHA256SUMS
+          cmp SHA256SUMS "$RUNNER_TEMP/verify/SHA256SUMS"
+          cmp unasked "$RUNNER_TEMP/verify/unasked"
+          cd "$RUNNER_TEMP/verify"
+          sha256sum -c SHA256SUMS

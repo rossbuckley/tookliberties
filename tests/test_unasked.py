@@ -4459,5 +4459,107 @@ class ReviewReliability(unittest.TestCase):
                 self.assertEqual(repo.run(*gate, "--strict-approvals").returncode, 0)
 
 
+class RolloutReliability(unittest.TestCase):
+    def test_git_uses_custom_hook_paths_and_doctor_checks_execution(self):
+        for absolute in (True, False):
+            with self.subTest(absolute=absolute):
+                repo = Repo({"README.md": "v1\n"}, {})
+                root = Path(repo.root)
+                hooks = root / ".team hooks"
+                self.assertEqual(repo.run("--install-hook", "pre-commit").returncode, 0)
+                sh(root, "git", "config", "core.hooksPath", str(hooks) if absolute else hooks.name)
+                self.assertIn("pre-commit: inactive", repo.run("--doctor").stdout)
+                for name in ("pre-commit", "pre-push"):
+                    for _ in range(2):
+                        p = repo.run("--install-hook", name)
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual((hooks / name).read_text().count("--pinned-sha256"), 1)
+                    self.assertIn(name + ": active, pinned", repo.run("--doctor").stdout)
+                write(root, {"README.md": "v2\n"})
+                sh(root, "git", "add", "README.md")
+                p = sh(root, "git", "commit", "-m", "docs")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn("scanner  unasked", p.stderr + p.stdout)
+                with tempfile.TemporaryDirectory() as bare:
+                    sh(bare, "git", "init", "-q", "--bare")
+                    p = sh(root, "git", "push", bare, "main")
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertIn("scanner  unasked", p.stderr + p.stdout)
+                (hooks / "pre-commit").chmod(0o644)
+                self.assertIn("pre-commit: inactive (not executable", repo.run("--doctor").stdout)
+
+    def test_shared_and_manager_owned_hooks_are_left_alone(self):
+        repo = Repo({}, {})
+        with tempfile.TemporaryDirectory() as shared:
+            sh(repo.root, "git", "config", "core.hooksPath", shared)
+            self.assertEqual(repo.run("--install-hook", "all").returncode, 2)
+            self.assertEqual(list(Path(shared).iterdir()), [])
+            self.assertIn("pre-push: incompatible", repo.run("--doctor").stdout)
+        sh(repo.root, "git", "config", "core.hooksPath", ".managed")
+        script = "#!/bin/sh\nexec team_hook\n"
+        write(repo.root, {".managed/pre-commit": script})
+        self.assertEqual(repo.run("--install-hook", "pre-commit").returncode, 2)
+        self.assertEqual((Path(repo.root) / ".managed/pre-commit").read_text(), script)
+        self.assertIn("pre-commit: incompatible", repo.run("--doctor").stdout)
+
+    def test_repeated_evidence_is_approved_by_scope_across_reordering(self):
+        first = "class Warehouse:\n    timeout = 30\n"
+        second = "class Billing:\n    timeout = 30\n"
+        repo = Repo({}, {"settings.py": first})
+        old = repo.scan()["decisions"][0]["id"]
+        write(repo.root, {"settings.py": first + second, ".unasked-approved": old + " # old receipt\n"})
+        a, b = repo.scan()["decisions"]
+        self.assertEqual(len({a["id"], b["id"], old}), 3)
+        self.assertEqual(repo.run("--no-session", "--approve", "id:" + old).returncode, 2)
+        p = repo.run("--no-session", "--approve", "id:" + a["id"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for src, line in [(first + second, 2), (second + first, 4)]:
+            write(repo.root, {"settings.py": src})
+            result = repo.scan("--strict-approvals")
+            self.assertEqual([(x["id"], x["line"]) for x in result["approved"]], [(a["id"], line)])
+            self.assertEqual([x["id"] for x in result["decisions"]], [b["id"]])
+
+    def test_indistinguishable_findings_refuse_ids_ranks_and_receipts(self):
+        repo = Repo({}, {"settings.py": "timeout = 30\ntimeout = 30\n"})
+        result = repo.scan()
+        self.assertEqual(len(result["decisions"]), 2)
+        self.assertTrue(all(x.get("ambiguous") for x in result["decisions"]))
+        fid = result["decisions"][0]["id"]
+        for arg in ("1", "id:" + fid):
+            p = repo.run("--no-session", "--approve", arg)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("ambiguous", p.stderr)
+            self.assertFalse((Path(repo.root) / ".unasked-approved").exists())
+        write(repo.root, {".unasked-approved": fid + " # prior\n"})
+        self.assertEqual(len(repo.scan()["decisions"]), 2)
+        p = repo.run("--no-session", "--fail-on", "easy")
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn("--approve id:", p.stderr)
+
+    def test_workflow_upgrade_stops_before_writes_then_backs_up_exact_bytes(self):
+        repo = Repo({}, {})
+        root = Path(repo.root)
+        wf = root / ".github/workflows/unasked.yml"
+        vendor = root / ".github/vendor/unasked"
+        self.assertEqual(repo.run("--install-hook", "github").returncode, 0)
+        expected = wf.read_bytes()
+        self.assertIn("already current", repo.run("--install-hook", "github").stdout)
+        custom = b"# local edits\r\nname: Review\r\n"
+        wf.write_bytes(custom)
+        vendor.write_text("previous")
+        p = repo.run("--install-hook", "github")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--replace-workflow", p.stderr)
+        self.assertEqual(wf.read_bytes(), custom)
+        self.assertEqual(vendor.read_text(), "previous")
+        self.assertEqual((root / ".git/unasked/unasked.proposed.yml").read_bytes(), expected)
+        p = repo.run("--install-hook", "github", "--replace-workflow")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(wf.read_bytes(), expected)
+        self.assertEqual(vendor.read_bytes(), Path(TOOL).read_bytes())
+        self.assertEqual([p.read_bytes() for p in (root / ".git/unasked").glob("previous-*.yml")], [custom])
+        self.assertEqual(repo.run("--install-hook", "pre-commit", "--replace-workflow").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
