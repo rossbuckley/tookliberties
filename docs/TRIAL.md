@@ -1,6 +1,6 @@
 # Two weeks with Unasked
 
-Try Unasked 0.3.4 during ordinary AI-assisted development. Keep your existing review and test process. Participation is voluntary. You can stop at any time. Share counts and timings only with your organiser. Keep code, customer information, filenames, prompts and transcripts private.
+Try Unasked 0.3.5 during ordinary AI-assisted development. Keep your existing review and test process. Participation is voluntary. You can stop at any time. Share counts and timings only with your organiser. Keep code, customer information, filenames, prompts and transcripts private.
 
 ## Day 1
 

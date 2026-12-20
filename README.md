@@ -50,8 +50,8 @@ No wall of style suggestions. No need to ask another model to read the whole dif
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.4/unasked
-  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.4/SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.5/unasked
+  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.5/SHA256SUMS
   shasum -a 256 -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
   install -m 755 unasked "$HOME/.local/bin/unasked"
@@ -78,7 +78,7 @@ The scanner looks for explicit instructions. “Install lodash” requests that 
 **No open findings?** Calculations, boundary conditions and other behaviour can still change. Review the full diff and run tests.
 
 > [!IMPORTANT]
-> In the development build, approvals include the surrounding code. Decisions approved with 0.3.4 or earlier need a fresh review. See [how approval IDs work](docs/REFERENCE.md#how-it-decides).
+> From 0.3.5, approvals include the surrounding code. Decisions approved with 0.3.4 or earlier need a fresh review. See [how approval IDs work](docs/REFERENCE.md#how-it-decides).
 
 ## What it catches
 
