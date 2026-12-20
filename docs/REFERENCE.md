@@ -2,11 +2,11 @@
 
 [← Back to the quick start](../README.md)
 
-Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.3.5 beta. The default scan is local; optional model-assisted analysis is described below.
+Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.4.0 beta. The default scan is local; optional model-assisted analysis is described below.
 
 ## Use
 
-One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.3.5 executable and its checksum.
+One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.4.0 executable and its checksum.
 
 **Upgrading local hooks.** Reinstall each hook you use, then run `unasked --doctor`. Git hooks use Git’s effective hooks path. An inactive result can mean the file is missing or lacks execute permission. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager. Hooks in a worktree may contain machine-specific paths. Keep these local.
 
@@ -79,9 +79,23 @@ The local hooks never run a working copy. `--install-hook` copies this file into
 
 **How the ranking works.** Each kind has a score in the `KINDS` table at the top of the file, with the reason it is hard or easy to reverse. Four tiers: can't undo (data destroyed, credentials committed, cloud resources removed), hard (contracts others build on, security exposure, omitted sibling or tenant guards, poisoned agent instructions), costly (dependencies, infrastructure, silent failures), easy (a one-line change). The top tier is kept for things a revert does not bring back. Edit the table if your team weighs things differently.
 
+## Behaviour examples
+
+Unasked compares isolated one-line replacements in Python application files. It pairs returns, matching assignments and branch conditions at the same indentation. It requires one shared input name. A small interpreter walks Python syntax trees and uses built-in data only. It does not evaluate source with Python's execution functions, import the project, resolve user-defined names or call application code.
+
+The supported subset includes arithmetic, comparisons, simple conditionals, slicing, rounding, sorting, membership, string case, field selection, joins, selected aggregates and simple filters. A result appears only when both sides produce different values for a synthetic input. It assumes ordinary Python built-ins and ignores type annotations and upstream validation. A changed branch is reported as a Boolean. A different result is a prompt to inspect the change. It cannot prove a bug, an actual production effect or user intent.
+
+The scan considers up to 128 candidate replacements. It adds a note if that budget runs out. Each expression is limited to a 320-character source line, 40 syntax nodes, small literals and a fixed sample strategy. Unsupported syntax, larger blocks, multiple inputs, project-specific functions, errors and changes outside the sample values can produce no example. JavaScript and other languages retain their existing pattern checks. Passing tests and full diff review remain necessary.
+
+A `behaviour-changed` item is ranked costly. It includes the previous expression and an `example` object with variable, input, before, after, role and a synthetic flag. The displayed values are strings to preserve Python representations. The ID covers both sides as well as the owner. The scanner never infers approval of a behavioural result from keywords. It can stop `--fail-on costly` or `--fail-on easy`. The hard threshold stays advisory for this item.
+
+### Reproduce the checks
+
+Run `python3 -m unittest discover -s tests -p test_behaviour.py` from the repository root. The original 16 examples check exact before and after values. The separate 32-case fixture contains 20 changed results and 12 controls. It was written before the detector and is now public regression data. All are synthetic, developer-authored cases. Reserve fresh, independently labelled tasks for an external benchmark.
+
 ## `--deep`
 
-Patterns cannot see that totals are now rounded to two decimals, or that pagination order quietly changed. `--deep` hands the ask, the pattern findings and the diff to a model and merges what comes back. It goes through the `claude` CLI when that is installed. With `--api`, or when there is no `claude` CLI, it calls a provider directly over HTTPS using whichever of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` is set, in that order; `--model anthropic:<id>` (or `openai:`, `gemini:`) picks one explicitly. The defaults are `claude-opus-5-5`, `gpt-6.1-sol` and `gemini-3.8-flash`. The Anthropic call lets the API retry a declined request on its recommended fallback model. The model's answer is checked before it is believed:
+Local examples cover only a subset of Python expressions. Changes that span functions or depend on wider business context may need further inspection. `--deep` hands the ask, the pattern findings and the diff to a model and merges what comes back. It goes through the `claude` CLI when that is installed. With `--api`, or when there is no `claude` CLI, it calls a provider directly over HTTPS using whichever of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` is set, in that order; `--model anthropic:<id>` (or `openai:`, `gemini:`) picks one explicitly. The defaults are `claude-opus-5-5`, `gpt-6.1-sol` and `gemini-3.8-flash`. The Anthropic call lets the API retry a declined request on its recommended fallback model. The model's answer is checked before it is believed:
 
 - Extra model findings must quote a line in the diff.
 - A model may add concerns. It cannot approve, dismiss or mark an existing finding as requested. The JSON field `dismissed` remains an empty array for compatibility.
