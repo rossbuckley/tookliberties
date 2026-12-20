@@ -214,6 +214,9 @@ class Finding:
     id_text: str = field(default="", repr=False, compare=False)      # the evidence the id is made from
     legacy_id: str = field(default="", repr=False, compare=False)    # the id unasked 0.2.0 gave it, before redaction
 
+    scoped_id: str = field(default="", repr=False, compare=False)
+    ambiguous: bool = False
+
     def __post_init__(self):
         base_score, _, base_why = KINDS[self.kind]
         if self.score < 0:
@@ -233,12 +236,14 @@ class Finding:
 
     @property
     def fid(self) -> str:
-        return _id_of(self.kind, self.file, self.id_text)
+        return self.scoped_id or _id_of(self.kind, self.file, self.id_text)
 
     def as_dict(self, rank=None):
         d = {"id": self.fid, "rank": rank, "tier": tier(self.score)[0], "score": self.score, "kind": self.kind,
              "title": self.title, "file": self.file, "line": self.line, "evidence": self.evidence.strip(),
              "side": "added" if self.sign == "+" else "removed", "why": self.why, "source": self.source}
+        if self.ambiguous:
+            d["ambiguous"] = True
         if self.asked:
             d["asked"] = self.asked
         if self.dismissed:
@@ -3581,6 +3586,49 @@ DETECTORS = [d_dependencies, d_removed_checks, d_schema, d_surface, d_security, 
              d_errors, d_tests, d_assertions, d_files, d_outbound, d_ci, d_notes, d_agent_surface, d_invariants]
 
 
+def _scope_repeated_ids(c: Change, findings: list):
+    """Disambiguate repeated evidence before filtering by ask, approval or severity.
+    Unchanged unique findings keep their historical IDs. Never guess by line order."""
+    groups = {}
+    for x in findings:
+        groups.setdefault(x.fid, []).append(x)
+    repeated = [x for group in groups.values() if len(group) > 1 for x in group]
+    if not repeated:
+        return
+    locations = {}
+    for x in repeated:
+        locations.setdefault((x.file, x.sign, x.line), []).append(x)
+    files = {x.file for x in repeated}
+    for f in c.files:
+        if f.path not in files:
+            continue
+        for h in f.hunks:
+            for side in ("+", "-"):
+                stack = []
+                for line in h:
+                    if line.sign not in (" ", side) or not line.text.strip() or is_comment(line.text):
+                        continue
+                    indent = _indent(line.text)
+                    while stack and stack[-1][0] >= indent:
+                        stack.pop()
+                    if line.sign == side:
+                        for x in locations.get((f.path, side, line.no), ()):
+                            scope = [name for _, name in stack]
+                            context = json.dumps([side, scope, x.route], ensure_ascii=False)
+                            x.scoped_id = _id_of(x.kind, x.file, x.id_text + "\0scope\0" + context)
+                    match = _NAMED_DEF.search(line.text)
+                    if match:
+                        stack.append((indent, next(g for g in match.groups() if g)))
+    # Old receipts apply only to unambiguous evidence. A missing context or two
+    # occurrences inside the same visible scope must stay open for review.
+    counts = {}
+    for x in findings:
+        counts[x.fid] = counts.get(x.fid, 0) + 1
+    for x in repeated:
+        x.legacy_id = ""
+        x.ambiguous = not x.scoped_id or counts[x.fid] > 1
+
+
 def detect(c: Change) -> list:
     found = [x for d in DETECTORS for x in d(c)]
     by_line = {}
@@ -3600,6 +3648,7 @@ def detect(c: Change) -> list:
             if any(v.kind == "auth-removed" for v in kinds.values()):
                 kinds = {k: v for k, v in kinds.items() if v.kind != "validation-removed"}
         out.extend(kinds.values())
+    _scope_repeated_ids(c, out)
     return out
 
 
@@ -4996,6 +5045,10 @@ def fresh_approvals(c: Change) -> dict:
 def approval_for(x, amap: dict) -> str:
     """The note approving finding `x`: by its id, or by the id unasked 0.2.0 gave it, before credentials in its
     evidence were taken out of the id."""
+    if x.ambiguous:
+        return ""
+    if x.scoped_id:
+        return amap.get(x.fid, "")
     return match_approval(x.fid, amap) or (match_approval(x.legacy_id, amap) if x.legacy_id else "")
 
 
@@ -5059,6 +5112,8 @@ def approve_decisions(root: str, rows: list, pending: list, selectors: list, rea
         if not 1 <= r <= len(rows):
             raise Fail(f"no decision #{r} (there {'is' if len(rows) == 1 else 'are'} {len(rows)})")
         chosen.extend(rows[r - 1])
+    if any(x.ambiguous for x in chosen):
+        raise Fail("ambiguous repeated finding; separate the changes and rescan before approving")
     chosen = list({x.fid: x for x in chosen}.values())
     refused = [x for x in chosen if x.kind in _NEVER_ASKED]
     chosen = [x for x in chosen if x.kind not in _NEVER_ASKED]
@@ -5430,6 +5485,7 @@ def deep_pass(c: Change, ask, findings: list, model: str, budget: int, timeout: 
                              score=score, why=clip(str(d.get("why", "")), 200), source="model"))
     if unverified:
         notes.append(f"dropped {unverified} model finding{'s' * (unverified != 1)} whose quoted line is not in the diff")
+    _scope_repeated_ids(c, added)
     return {"added": added, "notes": notes}
 
 
@@ -5666,22 +5722,33 @@ def _write_antigravity_hooks(cfg_path: Path, hook_cmd: str, marker: str):
         cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _git_hook_path(root: str, name: str) -> Path:
+    # Git resolves relative core.hooksPath from the worktree root for these hooks.
+    raw = git("rev-parse", "--git-path", "hooks/" + name, cwd=root).rstrip("\n")
+    return Path(root) / raw
+
+
+def _check_hook_destination(root: str, name: str, token: str) -> Path:
+    target = _git_hook_path(root, name)
+    common = (Path(root) / git("rev-parse", "--git-common-dir", cwd=root).strip()).resolve()
+    parent = target.parent.resolve()
+    if target.is_symlink() or not any(parent == base or base in parent.parents
+                                      for base in (Path(root).resolve(), common)):
+        raise Fail(f"incompatible {name} path {target}: refusing to edit a shared or linked hook")
+    if target.exists():
+        if not target.is_file():
+            raise Fail(f"incompatible {name} destination: {target}")
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not (len(lines) == 3 and lines[:2] == ["#!/bin/sh", "set -e"]
+                and "unasked" in lines[2] and token in lines[2] and not lines[2].lstrip().startswith("#")):
+            raise Fail(f"incompatible existing hook at {target}; integrate Unasked through your hook manager")
+    return target
+
+
 def _write_git_hook(root: str, hook_name: str, line: str, match_token: str) -> Path:
-    git_dir = Path(git("rev-parse", "--git-common-dir", cwd=root).strip())
-    if not git_dir.is_absolute():
-        git_dir = (Path(root) / git_dir).resolve()
-    hook_file = git_dir / "hooks" / hook_name
+    hook_file = _check_hook_destination(root, hook_name, match_token)
     hook_file.parent.mkdir(parents=True, exist_ok=True)
-    ours = lambda l: "unasked" in l and match_token in l   # this hook's line, whichever copy it ran: replace, never run both
-    if hook_file.is_file():
-        cur = hook_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        if any(ours(l) for l in cur):
-            cur = [line if ours(l) else l for l in cur]
-        else:
-            cur.append(line)
-        hook_file.write_text("\n".join(cur) + "\n", encoding="utf-8")
-    else:
-        hook_file.write_text("#!/bin/sh\nset -e\n" + line + "\n", encoding="utf-8")
+    hook_file.write_text("#!/bin/sh\nset -e\n" + line + "\n", encoding="utf-8")
     os.chmod(hook_file, 0o755)
     return hook_file
 
@@ -5706,10 +5773,12 @@ def _pin_self(root: str):
     return dest, digest
 
 
-def install_hook(kind: str) -> str:
+def install_hook(kind: str, replace_workflow: bool = False) -> str:
     root = git("rev-parse", "--show-toplevel").strip()
     me = Path(__file__).resolve()
     if kind == "all":
+        _check_hook_destination(root, "pre-commit", "--fail-on")
+        _check_hook_destination(root, "pre-push", "--pre-push-hook")
         parts = [install_hook(k).strip() for k in ("claude", "codex", "antigravity", "pre-commit", "pre-push")]
         return "\n".join(parts) + "\n"
 
@@ -5744,22 +5813,10 @@ def install_hook(kind: str) -> str:
 
     # GitHub Actions has to run a copy of this file that is in the repository it checks out.
     root_p = Path(root).resolve()
-    said = ""
-    if root_p in me.parents:
-        script = me.relative_to(root_p).as_posix()
-    else:
-        dest = root_p / VENDORED_SELF
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(me, dest)
-        os.chmod(dest, 0o755)
-        script, said = VENDORED_SELF, f"copied unasked {VERSION} to {dest} (CI runs this copy; run this again to update it)\n"
+    local = root_p in me.parents
+    script = me.relative_to(root_p).as_posix() if local else VENDORED_SELF
     wf = root_p / ".github" / "workflows" / "unasked.yml"
-    if wf.exists():
-        if said:
-            return said + f"{wf} already exists; left as it is\n"
-        raise Fail(f"{wf} already exists")
-    wf.parent.mkdir(parents=True, exist_ok=True)
-    wf.write_text(
+    workflow = (
         "name: unasked\n"
         "on:\n"
         "  pull_request:\n"
@@ -5780,10 +5837,39 @@ def install_hook(kind: str) -> str:
         "        env:\n"
         "          BASE_REF: ${{ github.base_ref }}\n"   # as a variable: a branch name must never be script text
         f"        run: git show \"origin/$BASE_REF:{script}\" > \"$RUNNER_TEMP/unasked\" 2>/dev/null"
-        f" || cp {script} \"$RUNNER_TEMP/unasked\"; python3 \"$RUNNER_TEMP/unasked\" \"origin/$BASE_REF...HEAD\" --fail-on hard\n",
-        encoding="utf-8",
+        f" || cp {script} \"$RUNNER_TEMP/unasked\"; python3 \"$RUNNER_TEMP/unasked\" \"origin/$BASE_REF...HEAD\" --fail-on hard\n"
     )
-    return said + f"wrote GitHub Actions workflow to {wf}\n"
+    if wf.is_symlink() or root_p not in wf.resolve().parents:
+        raise Fail(f"refusing to follow a linked workflow outside the repo: {wf}")
+    current = wf.read_bytes() if wf.exists() else None
+    messages = []
+    if current is not None and current != workflow.encode("utf-8"):
+        git_dir = root_p / git("rev-parse", "--git-dir", cwd=root).strip()
+        store = git_dir / "unasked"
+        store.mkdir(parents=True, exist_ok=True)
+        if not replace_workflow:
+            candidate = store / "unasked.proposed.yml"
+            candidate.write_text(workflow, encoding="utf-8")
+            raise Fail(f"existing workflow differs; no workflow or scanner changed. Compare {wf} with {candidate}. "
+                       "To back up and replace it, run unasked --install-hook github --replace-workflow")
+        with tempfile.NamedTemporaryFile(dir=store, prefix="previous-", suffix=".yml", delete=False) as backup:
+            backup.write(current)
+            messages.append(f"backed up {wf} to {backup.name}")
+    if not local:
+        dest = root_p / VENDORED_SELF
+        if dest.is_symlink() or root_p not in dest.resolve().parents:
+            raise Fail(f"refusing to follow a linked scanner outside the repo: {dest}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(me, dest)
+        os.chmod(dest, 0o755)
+        messages.append(f"copied unasked {VERSION} to {dest}")
+    if current != workflow.encode("utf-8"):
+        wf.parent.mkdir(parents=True, exist_ok=True)
+        wf.write_text(workflow, encoding="utf-8")
+        messages.append(f"wrote GitHub Actions workflow to {wf}")
+    else:
+        messages.append(f"workflow already current: {wf}")
+    return "\n".join(messages) + "\n"
 
 
 def run_doctor(home: Path | None = None) -> str:
@@ -5802,17 +5888,25 @@ def run_doctor(home: Path | None = None) -> str:
     out.append(f"  agent skill  {'installed (' + ', '.join(seen_by) + ')' if canon.is_file() else 'not installed (run `unasked --setup`)'}")
     try:
         root = git("rev-parse", "--show-toplevel").strip()
-        git_dir = Path(git("rev-parse", "--git-common-dir", cwd=root).strip())
-        if not git_dir.is_absolute():
-            git_dir = (Path(root) / git_dir).resolve()
         checks = []
         for label, p, tok in (
             ("claude", Path(root) / ".claude" / "settings.local.json", "--claude-hook"),
             ("codex", Path(root) / ".codex" / "hooks.json", "--agent-hook"),
             ("antigravity", Path(root) / ".agents" / "hooks.json", "--agent-hook"),
-            ("pre-commit", git_dir / "hooks" / "pre-commit", "--fail-on"),
-            ("pre-push", git_dir / "hooks" / "pre-push", "--pre-push-hook"),
+            ("pre-commit", _git_hook_path(root, "pre-commit"), "--fail-on"),
+            ("pre-push", _git_hook_path(root, "pre-push"), "--pre-push-hook"),
         ):
+            is_git = label in ("pre-commit", "pre-push")
+            if is_git:
+                try:
+                    _check_hook_destination(root, label, tok)
+                except (Fail, OSError) as err:
+                    checks.append(f"{label}: incompatible ({err})")
+                    continue
+                if not p.is_file() or not os.access(p, os.X_OK):
+                    detail = "not executable" if p.is_file() else "not installed"
+                    checks.append(f"{label}: inactive ({detail} at {p})")
+                    continue
             text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
             state = "off"
             if tok in text:   # and which scanner it runs: a pinned copy that still matches, or something anyone can edit
@@ -5826,7 +5920,7 @@ def run_doctor(home: Path | None = None) -> str:
                     except OSError:
                         same = False
                     state = f"active, pinned {m.group(2)[:12]}" if same else "PINNED COPY CHANGED OR MISSING: the hook refuses to run"
-            checks.append(f"{label}: {state}")
+            checks.append(f"{label}: {state}" + (f" at {p}" if is_git else ""))
         out.append(f"  repo         {root} ({', '.join(checks)})")
     except Fail:
         out.append("  repo         (outside a git repository)")
@@ -7908,6 +8002,9 @@ def blocked_hint(r: dict, args, floor: int) -> str:
     if must_fix:
         out.append("  These have to be fixed; they cannot be approved:")
         out += [f"    #{i}  {row_title(items)} ({items[0].file}:{items[0].line})" for i, items in must_fix]
+    if any(x.ambiguous for x in approvable):
+        out.append("  Ambiguous repeated findings cannot be approved. Separate the changes and rescan.")
+        approvable = [x for x in approvable if not x.ambiguous]
     if any(x.source == "model" for x in approvable):
         out.append("  Recheck model findings with --deep before approving them.")
         approvable = [x for x in approvable if x.source != "model"]
@@ -8120,6 +8217,8 @@ def main(argv=None) -> int:
     ap.add_argument("--uninstall-setup", action="store_true", help="remove agent skill links installed by --setup")
     ap.add_argument("--install-hook", choices=["claude", "codex", "antigravity", "pre-commit", "pre-push", "github", "all"], metavar="KIND",
                     help="install repo hooks or CI workflow (claude|codex|antigravity|pre-commit|pre-push|github|all)")
+    ap.add_argument("--replace-workflow", action="store_true",
+                    help="with --install-hook github, back up and replace an existing workflow")
     ap.add_argument("--doctor", action="store_true", help="check git, agent skill links, hooks and --deep readiness")
     ap.add_argument("--claude-hook", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--agent-hook", nargs="?", const="auto", choices=["auto", "claude", "codex", "antigravity"], help=argparse.SUPPRESS)
@@ -8131,6 +8230,8 @@ def main(argv=None) -> int:
     ap.add_argument("--pinned-sha256", default="", metavar="HASH", help=argparse.SUPPRESS)   # written by --install-hook
     ap.add_argument("--version", action="version", version=f"unasked {VERSION}")
     args = ap.parse_args(argv)
+    if args.replace_workflow and args.install_hook != "github":
+        ap.error("--replace-workflow requires --install-hook github")
     if args.pinned_sha256 and scanner()["sha256"] != args.pinned_sha256.strip().lower():
         # Exit 2: git refuses the commit or push, and Claude Code and Codex block the tool call or the stop.
         sys.stderr.write(f"unasked: refusing to run: {Path(__file__).resolve()} has sha256 {scanner()['sha256'][:12]}, "
@@ -8152,7 +8253,7 @@ def main(argv=None) -> int:
             sys.stdout.write(uninstall_skills())
             return 0
         if args.install_hook:
-            sys.stdout.write(install_hook(args.install_hook))
+            sys.stdout.write(install_hook(args.install_hook, args.replace_workflow))
             return 0
         if args.doctor:
             sys.stdout.write(run_doctor())
@@ -8194,6 +8295,8 @@ def main(argv=None) -> int:
                 print(f"unasked: --deep did not run: {e}", file=sys.stderr)
 
         open_now = [f for f in findings if not f.asked and not f.dismissed] + deep_added
+        if any(x.ambiguous for x in open_now):
+            notes.append("Ambiguous repeated findings cannot be approved. Separate the changes and rescan.")
         amap, fresh = (approved_map(root, change.log_text()), fresh_approvals(change)) if open_now else ({}, {})
         base_amap, ratified = {}, {}
         if args.strict_approvals and open_now:

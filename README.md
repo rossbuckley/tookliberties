@@ -45,10 +45,17 @@ No wall of style suggestions. No need to ask another model to read the whole dif
 **1. Install** (macOS/Linux; Git and Python 3.9+ required).
 
 ```bash
-mkdir -p "$HOME/.local/bin"
-curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.3/unasked -o "$HOME/.local/bin/unasked" &&
-  (cd "$HOME/.local/bin" && curl -fsSL https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.3/SHA256SUMS | shasum -a 256 -c) &&
-  chmod +x "$HOME/.local/bin/unasked"
+(
+  set -eu
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  cd "$tmp"
+  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.4/unasked
+  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.4/SHA256SUMS
+  shasum -a 256 -c SHA256SUMS
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 unasked "$HOME/.local/bin/unasked"
+)
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -105,6 +112,8 @@ unasked --install-hook pre-push
 unasked --install-hook github
 ```
 
+Run `unasked --doctor` after installation. If a GitHub workflow already differs, [compare it before upgrading](docs/REFERENCE.md#use).
+
 > [!IMPORTANT]
 > Active guarding is optional and can interrupt legitimate work. Try the manual scan first. Hooks are not a security boundary. The GitHub workflow must itself be protected through required review; the tool cannot enforce that for you.
 
@@ -147,7 +156,7 @@ We publish the misses as well as the wins. The following are **beta evaluation r
 | Guard refusals, v0.3.1 → v0.3.3 | 837 → 216 (74% fewer) |
 | Separate held-out actions | 1,281; 6 refused |
 | Synthetic credential cases | 37/46 detected; 0/34 false alarms |
-| Regression suite at v0.3.3 | 164 tests passing on Python 3.9 and 3.14 |
+| Regression suite at v0.3.4 | 175 tests passing on Python 3.9 and 3.14 |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 
@@ -157,7 +166,7 @@ A narrower guard was tested and rejected because it lost protection of approval 
 
 If you use AI agents to make changes faster than you can comfortably review them, try Unasked on your next task. It is designed to complement Git diff, tests, linting, existing security tools and your own judgement — not replace them.
 
-**Currently in beta.** We are looking for developers willing to test it on real work. Tell us what it caught, what it missed and what got in your way. No private source code or session transcripts required.
+**Currently in beta.** Try the [two-week developer trial](docs/TRIAL.md) on real work. Tell us what it caught, what it missed and what got in your way. No private source code or session transcripts required.
 
 [Report a wrong result](https://github.com/rossbuckley1990-hash/unasked/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Security reporting](SECURITY.md)
 
