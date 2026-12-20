@@ -25,7 +25,25 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.5"
+
+class _Pattern:
+    """Compile a detector on first use. Most hooks need only a small subset."""
+    def __init__(self, source, flags=0):
+        self.source = source
+        self.flags = flags
+        self.regex = None
+
+    def __getattr__(self, method):
+        if method.startswith("_"):
+            raise AttributeError(method)
+        if self.regex is None:
+            self.regex = re.compile(self.source, self.flags)
+        value = getattr(self.regex, method)
+        setattr(self, method, value)
+        return value
+
+
+VERSION = "0.4.0"
 _SCANNER: dict = {}
 
 
@@ -58,6 +76,7 @@ TIERS = [(85, "cant", "CAN'T UNDO"), (65, "hard", "HARD TO UNDO"),
 TIER_SCORE = {"cant": 92, "hard": 74, "costly": 52, "easy": 28}
 
 KINDS = {
+    "behaviour-changed": (46, "changed results", "Check the intended output."),
     "data-destroyed": (95, "destructive data changes",
         "Once this runs the data is gone; reverting the code does not bring it back."),
     "secret-committed": (90, "hardcoded credentials",
@@ -213,6 +232,8 @@ class Finding:
     id_text: str = field(default="", repr=False, compare=False)      # the evidence the id is made from
     scoped_id: str = field(default="", repr=False, compare=False)
     ambiguous: bool = False
+    example: dict = field(default_factory=dict)
+    previous: str = ""
 
     def __post_init__(self):
         base_score, _, base_why = KINDS[self.kind]
@@ -224,6 +245,9 @@ class Finding:
         # change with how a credential is shown, tells two values apart, and gives away at most 16 bits of one.
         raw, spans = self.evidence, _credential_spans(self.evidence, self.hide)
         self.id_text = _fingerprinted(raw, spans)
+        if self.previous:
+            self.previous = _redact(self.previous, self.hide)
+            self.id_text = self.previous + "\0to\0" + self.id_text
         self.evidence = _cut(raw, spans)
         self.title = _redact(self.title, self.hide)
         self.short = _redact(self.short, self.hide) or self.title
@@ -237,6 +261,8 @@ class Finding:
         d = {"id": self.fid, "rank": rank, "tier": tier(self.score)[0], "score": self.score, "kind": self.kind,
              "title": self.title, "file": self.file, "line": self.line, "evidence": self.evidence.strip(),
              "side": "added" if self.sign == "+" else "removed", "why": self.why, "source": self.source}
+        if self.example:
+            d.update(example=self.example, previous=self.previous.strip())
         if self.ambiguous:
             d["ambiguous"] = True
         if self.asked:
@@ -406,6 +432,7 @@ class Change:
     read_basis: object = None # path -> [lines] from basis tree (git only)
     list_basis_dir: object = None # dir_path -> [paths] in basis tree (git only)
     skipped: list = field(default_factory=list)  # untracked paths omitted during collection, with reasons
+    behaviour_limited: bool = False
 
     def log_text(self) -> str:
         """Commit messages, for Unasked-Approved trailers. Fetched on first use: most changes have nothing to
@@ -479,21 +506,21 @@ def words(ident: str) -> list:
 LOCKS = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json", "Cargo.lock", "poetry.lock",
          "Pipfile.lock", "go.sum", "Gemfile.lock", "composer.lock", "uv.lock", "bun.lockb", "bun.lock",
          "flake.lock", "pdm.lock", "mix.lock", "packages.lock.json"}
-_NOISE = re.compile(r"(^|/)(node_modules|vendor|dist|\.next|coverage|__snapshots__|\.venv|venv|third_party|__pycache__)/"
+_NOISE = _Pattern(r"(^|/)(node_modules|vendor|dist|\.next|coverage|__snapshots__|\.venv|venv|third_party|__pycache__)/"
                     r"|\.min\.(js|css)$|\.(snap|map|png|jpe?g|gif|ico|pdf|woff2?|ttf|svg|lock)$"
                     # generated code: nobody decided what is in it
                     r"|(^|/)(generated|__generated__)/|[._]generated\.\w+$|(^|/)zz_generated[\w.]*$"
                     r"|\.pb\.go$|_pb2(_grpc)?\.pyi?$|\.g\.dart$|(^|/)sorbet/rbi/(gems|dsl|annotations)/")
-_TEST = re.compile(r"(^|/)(tests?|specs?|__tests__|e2e|testdata|fixtures|__mocks__|mocks?)/|(^|/)test_[^/]*\.py$"
+_TEST = _Pattern(r"(^|/)(tests?|specs?|__tests__|e2e|testdata|fixtures|__mocks__|mocks?)/|(^|/)test_[^/]*\.py$"
                    r"|_test\.(go|py|rb|exs?)$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)conftest\.py$"
                    r"|Tests?\.(java|kt|cs|swift)$|_spec\.rb$", re.I)
-_DOC = re.compile(r"\.(md|mdx|rst|txt|adoc|pod|texi|roff|mdoc)$|(^|/)docs?/|(^|/)(CHANGELOG|README|NOTICE|AUTHORS)"
+_DOC = _Pattern(r"\.(md|mdx|rst|txt|adoc|pod|texi|roff|mdoc)$|(^|/)docs?/|(^|/)(CHANGELOG|README|NOTICE|AUTHORS)"
                   r"|(^|/)man(pages?)?\d?/|\.[1-9]$|(^|/)\.unasked-approved$", re.I)   # man pages: brew.1, man/man8/x.8
 _STYLE = re.compile(r"\.(css|scss|sass|less|styl|html?)$", re.I)
-_MIGRATION = re.compile(r"(^|/)(migrations?|migrate|versions)/|\.sql$|(^|/)schema\.(prisma|rb|sql)$", re.I)
-_CI = re.compile(r"(^|/)\.github/workflows/|(^|/)\.gitlab-ci\.yml$|(^|/)\.circleci/|(^|/)Jenkinsfile$"
+_MIGRATION = _Pattern(r"(^|/)(migrations?|migrate|versions)/|\.sql$|(^|/)schema\.(prisma|rb|sql)$", re.I)
+_CI = _Pattern(r"(^|/)\.github/workflows/|(^|/)\.gitlab-ci\.yml$|(^|/)\.circleci/|(^|/)Jenkinsfile$"
                  r"|azure-pipelines\.ya?ml$|(^|/)\.buildkite/|bitbucket-pipelines\.yml$")
-_INFRA = re.compile(r"(^|/)(Dockerfile[\w.\-]*|docker-compose[\w.\-]*\.ya?ml|compose\.ya?ml|Procfile|fly\.toml"
+_INFRA = _Pattern(r"(^|/)(Dockerfile[\w.\-]*|docker-compose[\w.\-]*\.ya?ml|compose\.ya?ml|Procfile|fly\.toml"
                     r"|vercel\.json|netlify\.toml|serverless\.ya?ml|render\.yaml|app\.yaml|Chart\.yaml)$"
                     r"|\.(tf|dockerfile)$|(^|/)(k8s|kubernetes|helm|terraform|infra)/", re.I)
 _LICENSE = re.compile(r"(^|/)(LICEN[SC]E|COPYING)(\.\w+)?$", re.I)
@@ -504,7 +531,7 @@ _LICENSE = re.compile(r"(^|/)(LICEN[SC]E|COPYING)(\.\w+)?$", re.I)
 _DUMP = re.compile(r"\.(jsonl|ndjson|log|csv|tsv)$", re.I)
 
 
-_LOCALE = re.compile(r"(^|/)(locales?|i18n|l10n|langs?|languages?|translations?)/|\.lproj/|"
+_LOCALE = _Pattern(r"(^|/)(locales?|i18n|l10n|langs?|languages?|translations?)/|\.lproj/|"
                      r"\.(po|pot|xliff|xlf|arb|strings|stringsdict|resx|ftl)$", re.I)
 
 
@@ -517,9 +544,9 @@ def is_code(p): return not is_noise(p) and not is_doc(p) and not is_dump(p)
 def is_app_code(p): return is_code(p) and not is_test(p)
 
 
-_COMMENT = re.compile(r"""^\s*(?://|/\*|\*(?:\s|/|$)|\#(?!\s*(?:include|define|if|ifdef|ifndef|endif|else|elif|pragma|import|region|endregion)\b|!|\[)|--(?:\s|$)|<!--|\"\"\"|''')""")
+_COMMENT = _Pattern(r"""^\s*(?://|/\*|\*(?:\s|/|$)|\#(?!\s*(?:include|define|if|ifdef|ifndef|endif|else|elif|pragma|import|region|endregion)\b|!|\[)|--(?:\s|$)|<!--|\"\"\"|''')""")
 _TRAILING = re.compile(r"(?:^|\s)(?://|#)\s(.*)$")
-_IMPORT = re.compile(r"^\s*(import\b|from\s+\S+\s+import\b|(const|let|var)\s+.*=\s*require\(|using\s|#include|use\s|export\s+\{[^}]*\}\s+from)")
+_IMPORT = _Pattern(r"^\s*(import\b|from\s+\S+\s+import\b|(const|let|var)\s+.*=\s*require\(|using\s|#include|use\s|export\s+\{[^}]*\}\s+from)")
 
 
 def is_comment(text): return bool(_COMMENT.match(text))
@@ -591,7 +618,7 @@ def manifest_kind(path: str):
     return None
 
 
-_VERSIONISH = re.compile(r"^(\^|~|>=?|<=?|=)?\s*v?\d+(\.[\dx*]+)*|^(\*|latest|next)$|^(workspace:|npm:|file:|link:|git\+|github:|https?:)")
+_VERSIONISH = _Pattern(r"^(\^|~|>=?|<=?|=)?\s*v?\d+(\.[\dx*]+)*|^(\*|latest|next)$|^(workspace:|npm:|file:|link:|git\+|github:|https?:)")
 _JSON_META = {"version", "name", "node", "npm", "yarn", "pnpm", "packageManager", "main", "module", "types", "license"}
 
 
@@ -744,7 +771,7 @@ def _csproj_deps(lines, path):
 _DEP_PARSERS = {"json": _json_deps, "toml": _toml_deps, "req": _req_deps, "gomod": _gomod_deps,
                 "gem": _gem_deps, "gradle": _gradle_deps, "pom": _pom_deps, "csproj": _csproj_deps}
 _HOOKS = {"preinstall", "install", "postinstall", "prepare", "prepublish", "prepublishOnly", "prepack"}
-_GATES = re.compile(r"^(test|lint|build|typecheck|type-check|check|ci|verify|format|pre-?commit)(:|$)")
+_GATES = _Pattern(r"^(test|lint|build|typecheck|type-check|check|ci|verify|format|pre-?commit)(:|$)")
 
 
 def _dep_side(fd, sign):
@@ -807,16 +834,16 @@ def d_dependencies(c: Change):
 # ── checks that disappeared ─────────────────────────────────────────────────
 
 # `auth…` but not author, authority, authoritative, authentic: those are not access checks.
-_AUTH_STRONG = re.compile(r"^(auth(?!or|entic)\w*|authenticat\w+|authori[sz]\w+|permission\w*|csrf|xsrf|acl|rbac|"
+_AUTH_STRONG = _Pattern(r"^(auth(?!or|entic)\w*|authenticat\w+|authori[sz]\w+|permission\w*|csrf|xsrf|acl|rbac|"
                           r"ratelimit\w*|throttl\w+|captcha|unauthori[sz]ed|forbidden)$")
 # A regex literal such as /\bgh\s+auth\b/ or `re.compile(r"...")` mentions words; it does not call or execute them.
-_REGEX_LIT = re.compile(r"/(?:[^/\\\n]|\\.)*\\[bBsSwWdDAzZ](?:[^/\\\n]|\\.)*/[a-z]*")
-_PY_REGEX_CALL = re.compile(
+_REGEX_LIT = _Pattern(r"/(?:[^/\\\n]|\\.)*\\[bBsSwWdDAzZ](?:[^/\\\n]|\\.)*/[a-z]*")
+_PY_REGEX_CALL = _Pattern(
     r"""(?P<head>\b(?:re\.(?:compile|search|match|fullmatch|sub|subn|findall|finditer|split)|"""
     r"""regexp\.(?:Must)?Compile(?:POSIX)?|Regexp\.new)\s*\(\s*)"""
     r"""(?:r[fF]?|[fF]?r)?(?:\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`)(?:\s*,\s*re\.[A-Z_|]+)?"""
 )
-_RAW_REGEX_LINE = re.compile(
+_RAW_REGEX_LINE = _Pattern(
     r"""^\s*(?:r[fF]?|[fF]r)(?:\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*')\s*[+,\)]*\s*$"""
 )
 
@@ -853,22 +880,22 @@ def _auth_ident(ident: str) -> bool:
 
 
 _GUARD = re.compile(r"^\s*(?:\}\s*)?(?:else\s+)?(if|elif|unless|guard|assert)\b")
-_BARE_CHECK = re.compile(r"^\s*(?:await\s+)?(?:::)?(?:[\w$]+(?:\.|::))*(assert\w*|validate\w*|sanitize\w*|ensure\w*|verify\w*|"
+_BARE_CHECK = _Pattern(r"^\s*(?:await\s+)?(?:::)?(?:[\w$]+(?:\.|::))*(assert\w*|validate\w*|sanitize\w*|ensure\w*|verify\w*|"
                          r"check[A-Z_]\w*|require[A-Z_]\w*|invariant|precondition\w*)[!?]?\s*\(")
-_FAIL = re.compile(r"\b(throw|raise|abort|panic|reject|die|halt|errors?\.(push|add|append)|\w*Error\b|\w*Exception\b|"
+_FAIL = _Pattern(r"\b(throw|raise|abort|panic|reject|die|halt|errors?\.(push|add|append)|\w*Error\b|\w*Exception\b|"
                    r"status\(\s*4\d\d|4(00|01|03|04|09|22|29)\b|invalid|forbidden|unauthori[sz]ed|bad_?request|"
                    r"return\s+(false|err\b|errors?\.|nil,\s*\w))", re.I)
-_DEF = re.compile(r"^\s*(export\s+)?(default\s+)?(async\s+)?(function|def|class|const|let|var|func|fn)\s")
+_DEF = _Pattern(r"^\s*(export\s+)?(default\s+)?(async\s+)?(function|def|class|const|let|var|func|fn)\s")
 
 
 def _tokens(text):
     return {t for t in _IDENT.findall(text) if len(t) >= 3 and t.lower() not in _KEYWORDS}
 
 
-_ONE_LINE_GUARD = re.compile(r"^\s*(?:\}\s*)?(?:else\s+)?(?:if|elif|unless|guard)\b.*[\s):](?:throw|raise|abort|panic|die|reject|"
+_ONE_LINE_GUARD = _Pattern(r"^\s*(?:\}\s*)?(?:else\s+)?(?:if|elif|unless|guard)\b.*[\s):](?:throw|raise|abort|panic|die|reject|"
                              r"return\b.*(?:false|err|error|4\d\d|nil|null|None))", re.I)
 _POSTFIX_GUARD = re.compile(r"^\s*(?:raise|fail|abort|throw)\b.+\s(?:if|unless)\s")
-_EXIT_LINE = re.compile(r"^\s*(?:return\s+)?(?:await\s+)?(?:raise|throw|return|abort|panic|reject|die|halt|fail\w*|exit|"
+_EXIT_LINE = _Pattern(r"^\s*(?:return\s+)?(?:await\s+)?(?:raise|throw|return|abort|panic|reject|die|halt|fail\w*|exit|"
                         r"process\.exit|sys\.exit|os\.Exit|res\.(?:status|send|sendStatus|json)|errors?\.(?:push|add|append)|next\()")
 _GUARDISH = re.compile(r"\b(if|unless|elif|guard|assert|raise|throw)\b")
 
@@ -911,10 +938,10 @@ def _edited_without(ident, text, hunk) -> bool:
 # (not moved), or what it tested was deleted and appears nowhere in the new code. A check that merely
 # reappears elsewhere is still reported where it was. Auth checks never go through here.
 
-_STR_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\\n])*`')
+_STR_LITERAL = _Pattern(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\\n])*`')
 _CLOSER_ONLY = re.compile(r"^[\s{}()\[\];,]*(?:end\w*|fi|done|esac)?[\s{}()\[\];,]*$")
-_EXIT_SPLIT = re.compile(r"\b(?:return|throw|raise|abort|panic|die|reject|halt|exit|fail\w*)\b")
-_NAMED_DEF = re.compile(r"(?:\b(?:function|def|func|fn|class|struct|enum|impl|sub|method)\s+\*?\s*([A-Za-z_$][\w$]*)|"
+_EXIT_SPLIT = _Pattern(r"\b(?:return|throw|raise|abort|panic|die|reject|halt|exit|fail\w*)\b")
+_NAMED_DEF = _Pattern(r"(?:\b(?:function|def|func|fn|class|struct|enum|impl|sub|method)\s+\*?\s*([A-Za-z_$][\w$]*)|"
                         r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\(|function\b)|"
                         r"^\s*(?:(?:static|inline|extern|public|private|protected|internal|override|final|virtual|"
                         r"unsafe|const|struct|unsigned|signed|async)\s+)*[A-Za-z_][\w<>:*&\s]*?[\s*&]([A-Za-z_]\w*)\s*\([^;]*$)")
@@ -1094,37 +1121,37 @@ def d_removed_checks(c: Change):
 
 _ID = r"""[`"\[]?([\w.]+)[`"\]]?"""
 _SQL_OPS = [
-    (re.compile(rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?{_ID}\s+DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?{_ID}", re.I), "data-destroyed", "Drops column {0}.{1}"),
+    (_Pattern(rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?{_ID}\s+DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?{_ID}", re.I), "data-destroyed", "Drops column {0}.{1}"),
     (re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?{_ID}", re.I), "data-destroyed", "Drops table {0}"),
-    (re.compile(rf"\bDROP\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?{_ID}", re.I), "data-destroyed", "Drops database {0}"),
+    (_Pattern(rf"\bDROP\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?{_ID}", re.I), "data-destroyed", "Drops database {0}"),
     (re.compile(rf"\bTRUNCATE\s+(?:TABLE\s+)?{_ID}", re.I), "data-destroyed", "Truncates {0}"),
     (re.compile(rf"\bDELETE\s+FROM\s+{_ID}", re.I), "data-destroyed", "Deletes rows from {0}"),
     (re.compile(rf"\bALTER\s+TABLE\s+{_ID}\s+RENAME\b", re.I), "schema-reshaped", "Renames in table {0}"),
-    (re.compile(rf"\bALTER\s+TABLE\s+{_ID}\s+(?:ALTER|MODIFY|CHANGE)\s+(?:COLUMN\s+)?{_ID}", re.I), "schema-reshaped", "Retypes column {0}.{1}"),
-    (re.compile(rf"\bALTER\s+TABLE\s+{_ID}\s+ADD\s+(?:CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|CHECK)\b", re.I), "schema-added", "New constraint on {0}"),
-    (re.compile(rf"\bALTER\s+TABLE\s+{_ID}\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?{_ID}", re.I), "schema-added", "New column: {0}.{1}"),
+    (_Pattern(rf"\bALTER\s+TABLE\s+{_ID}\s+(?:ALTER|MODIFY|CHANGE)\s+(?:COLUMN\s+)?{_ID}", re.I), "schema-reshaped", "Retypes column {0}.{1}"),
+    (_Pattern(rf"\bALTER\s+TABLE\s+{_ID}\s+ADD\s+(?:CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|CHECK)\b", re.I), "schema-added", "New constraint on {0}"),
+    (_Pattern(rf"\bALTER\s+TABLE\s+{_ID}\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?{_ID}", re.I), "schema-added", "New column: {0}.{1}"),
     (re.compile(rf"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_ID}", re.I), "schema-added", "New table: {0}"),
-    (re.compile(rf"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?{_ID}", re.I), "schema-added", "New index: {0}"),
+    (_Pattern(rf"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?{_ID}", re.I), "schema-added", "New index: {0}"),
 ]
 _ORM_OPS = [
-    (re.compile(r"""\b(?:remove_column|drop_column|dropColumn|removeColumn)\b\W+(\w+)\W+(\w+)"""), "data-destroyed", "Drops column {0}.{1}"),
+    (_Pattern(r"""\b(?:remove_column|drop_column|dropColumn|removeColumn)\b\W+(\w+)\W+(\w+)"""), "data-destroyed", "Drops column {0}.{1}"),
     (re.compile(r"""\bop\.drop_column\(\s*['"](\w+)['"]\s*,\s*['"](\w+)"""), "data-destroyed", "Drops column {0}.{1}"),
-    (re.compile(r"""\b(?:drop_table|dropTable|dropTableIfExists|op\.drop_table)\b\W+(\w+)"""), "data-destroyed", "Drops table {0}"),
+    (_Pattern(r"""\b(?:drop_table|dropTable|dropTableIfExists|op\.drop_table)\b\W+(\w+)"""), "data-destroyed", "Drops table {0}"),
     (re.compile(r"""migrations\.(?:RemoveField|DeleteModel)\("""), "data-destroyed", "Removes a model field or table"),
-    (re.compile(r"""\b(?:rename_column|renameColumn|change_column|changeColumn|rename_table|renameTable|alter_column)\b\W+(\w+)"""), "schema-reshaped", "Renames or retypes in {0}"),
+    (_Pattern(r"""\b(?:rename_column|renameColumn|change_column|changeColumn|rename_table|renameTable|alter_column)\b\W+(\w+)"""), "schema-reshaped", "Renames or retypes in {0}"),
     (re.compile(r"""migrations\.(?:AlterField|RenameField|RenameModel)\("""), "schema-reshaped", "Renames or retypes a model field"),
-    (re.compile(r"""\bop\.add_column\(\s*['"](\w+)['"]\s*,\s*(?:\w+\.)?Column\(\s*['"](\w+)"""), "schema-added", "New column: {0}.{1}"),
+    (_Pattern(r"""\bop\.add_column\(\s*['"](\w+)['"]\s*,\s*(?:\w+\.)?Column\(\s*['"](\w+)"""), "schema-added", "New column: {0}.{1}"),
     (re.compile(r"""\b(?:add_column|addColumn)\b\W+(\w+)\W+(\w+)"""), "schema-added", "New column: {0}.{1}"),
     (re.compile(r"""\b(?:create_table|createTable|op\.create_table)\b\W+(\w+)"""), "schema-added", "New table: {0}"),
     (re.compile(r"""migrations\.(?:AddField|CreateModel)\("""), "schema-added", "New model field or table"),
 ]
-_DOWN = re.compile(r"(?i)\b(def\s+down(grade)?\b|(async\s+)?down\s*[(:=]|exports\.down\b|function\s+down\b)|--\s*\+?(migrate\s+|goose\s+)?(down|rollback)")
-_UP = re.compile(r"(?i)\b(def\s+up(grade)?\b|(async\s+)?up\s*[(:=]|exports\.up\b|function\s+up\b)|--\s*\+?(migrate\s+|goose\s+)?up\b")
-_MODEL_FIELD = re.compile(r"=\s*models\.\w+(Field|Key)\(|\bmapped_column\(|=\s*(?:db\.|sa\.)?Column\(|"
+_DOWN = _Pattern(r"(?i)\b(def\s+down(grade)?\b|(async\s+)?down\s*[(:=]|exports\.down\b|function\s+down\b)|--\s*\+?(migrate\s+|goose\s+)?(down|rollback)")
+_UP = _Pattern(r"(?i)\b(def\s+up(grade)?\b|(async\s+)?up\s*[(:=]|exports\.up\b|function\s+up\b)|--\s*\+?(migrate\s+|goose\s+)?up\b")
+_MODEL_FIELD = _Pattern(r"=\s*models\.\w+(Field|Key)\(|\bmapped_column\(|=\s*(?:db\.|sa\.)?Column\(|"
                           r"@(?:Column|PrimaryGeneratedColumn|ManyToOne|OneToMany|ManyToMany|OneToOne|JoinColumn)\(")
-_PRISMA_FIELD = re.compile(r"^\s*(\w+)\s+(String|Int|Boolean|DateTime|Float|Json|Decimal|BigInt|Bytes|[A-Z]\w+)\b[?\[\]]*(\s+@.*)?$")
+_PRISMA_FIELD = _Pattern(r"^\s*(\w+)\s+(String|Int|Boolean|DateTime|Float|Json|Decimal|BigInt|Bytes|[A-Z]\w+)\b[?\[\]]*(\s+@.*)?$")
 _TF_RES = re.compile(r'^\s*resource\s+"([\w\-]+)"\s+"([\w\-]+)"')
-_TF_STATEFUL = re.compile(r"db|rds|sql|bucket|s3|dynamo|volume|disk|storage|redis|cache|kms|secret|queue|topic")
+_TF_STATEFUL = _Pattern(r"db|rds|sql|bucket|s3|dynamo|volume|disk|storage|redis|cache|kms|secret|queue|topic")
 _GENERIC_COLS = {
     "id", "ids", "uuid", "status", "state", "kind", "type", "name", "role", "roles", "email", "total", "amount",
     "count", "notes", "note", "title", "body", "text", "description", "metadata", "meta", "data", "value", "values",
@@ -1242,31 +1269,31 @@ def d_schema(c: Change):
 # ── the public surface: routes, exports, flags ──────────────────────────────
 
 _ROUTES = [  # (regex with (method, path) groups, path must start with "/", optional file regex)
-    (re.compile(r"""\b(?:app|router|server|api|routes?|fastify|r|v\d+|group|e|mux|web)\.(get|post|put|patch|delete|all|head|options|any)\(\s*['"`]([^'"`]*)['"`]""", re.I), True, None),
-    (re.compile(r"""@\w+(?:\.\w+)*\.(get|post|put|patch|delete|route|websocket)\(\s*['"]([^'"]*)['"]"""), False, None),
-    (re.compile(r"""@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]([^'"]*)['"]"""), False, None),
+    (_Pattern(r"""\b(?:app|router|server|api|routes?|fastify|r|v\d+|group|e|mux|web)\.(get|post|put|patch|delete|all|head|options|any)\(\s*['"`]([^'"`]*)['"`]""", re.I), True, None),
+    (_Pattern(r"""@\w+(?:\.\w+)*\.(get|post|put|patch|delete|route|websocket)\(\s*['"]([^'"]*)['"]"""), False, None),
+    (_Pattern(r"""@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:value\s*=\s*|path\s*=\s*)?['"]([^'"]*)['"]"""), False, None),
     (re.compile(r"""@(Get|Post|Put|Patch|Delete)Mapping\(\s*()\)"""), False, None),
-    (re.compile(r"""@(Get|Post|Put|Patch|Delete|All)\(\s*(?:['"]([^'"]*)['"]\s*)?\)"""), False, None),
+    (_Pattern(r"""@(Get|Post|Put|Patch|Delete|All)\(\s*(?:['"]([^'"]*)['"]\s*)?\)"""), False, None),
     (re.compile(r"""\b(?:re_)?(path|url)\(\s*r?['"]([^'"]*)['"]\s*,"""), False, None),
     (re.compile(r"""\.(HandleFunc|Handle)\(\s*"([^"]*)\""""), True, None),
-    (re.compile(r"""^\s*(get|post|put|patch|delete|resources?|match)\s+['":]([\w/:\-.]+)"""), False, re.compile(r"\.rb$")),
+    (_Pattern(r"""^\s*(get|post|put|patch|delete|resources?|match)\s+['":]([\w/:\-.]+)"""), False, _Pattern(r"\.rb$")),
 ]
-_FILE_ROUTE = re.compile(r"(^|/)(pages/api/.+|app/(.+/)?route|src/routes/(.+/)?\+server)\.[cm]?[jt]sx?$")
-_FILE_ROUTE_VERB = re.compile(
+_FILE_ROUTE = _Pattern(r"(^|/)(pages/api/.+|app/(.+/)?route|src/routes/(.+/)?\+server)\.[cm]?[jt]sx?$")
+_FILE_ROUTE_VERB = _Pattern(
     r"^\s*export\s+(?:async\s+)?(?:function\*?\s+|const\s+|let\s+|var\s+)(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b"
 )
 _SAME_FILE_PREFIX = [
     re.compile(r"""\bAPIRouter\([^)\n]*\bprefix\s*=\s*['"](/[^'"]*)['"]"""),
     re.compile(r"""\bBlueprint\([^)\n]*\burl_prefix\s*=\s*['"](/[^'"]*)['"]"""),
-    re.compile(r"""^\s*@(?:Controller|RequestMapping)\(\s*(?:(?:value|path)\s*=\s*)?['"](/?[\w/\-:{}$]+)['"]"""),
+    _Pattern(r"""^\s*@(?:Controller|RequestMapping)\(\s*(?:(?:value|path)\s*=\s*)?['"](/?[\w/\-:{}$]+)['"]"""),
 ]
-_MOUNT_INLINE_JS = re.compile(
+_MOUNT_INLINE_JS = _Pattern(
     r"""\b(?:app|router|server|api|v\d+)\.use\(\s*['"](/[^'"]+)['"]\s*,(?P<mid>[^)\n]*?)\brequire\(\s*['"]([^'"]+)['"]\s*\)"""
 )
-_MOUNT_SYM_JS = re.compile(
+_MOUNT_SYM_JS = _Pattern(
     r"""\b(?:app|router|server|api|v\d+)\.use\(\s*['"](/[^'"]+)['"]\s*,(?P<args>[^)\n]+)\)"""
 )
-_MOUNT_PY = re.compile(
+_MOUNT_PY = _Pattern(
     r"""\b\w+\.(?:include_router|register_blueprint)\(\s*([A-Za-z_][\w.]*)(?P<rest>[^)\n]*)\)"""
 )
 _MOUNT_PY_PFX = re.compile(r"""\b(?:url_)?prefix\s*=\s*['"](/[^'"]+)['"]""")
@@ -1530,13 +1557,13 @@ def _mount_prefixes(c: Change) -> tuple[dict, dict]:
     c._mount_cache = (prefixes, guarded)
     return prefixes, guarded
 _EXPORTS = [
-    (re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|interface|type|enum|abstract\s+class)\s+([A-Za-z_$][\w$]*)"), r"\.[cm]?[jt]sx?$", "export"),
+    (_Pattern(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|interface|type|enum|abstract\s+class)\s+([A-Za-z_$][\w$]*)"), r"\.[cm]?[jt]sx?$", "export"),
     (re.compile(r"^(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*="), r"\.[cm]?js$", "export"),
     (re.compile(r"^(?:async\s+)?def\s+([a-z]\w*)\s*\(|^class\s+([A-Z]\w*)"), r"\.py$", "function"),
     (re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Z]\w*)\s*\("), r"\.go$", "export"),
-    (re.compile(r"^pub\s+(?:async\s+)?(?:fn|struct|enum|trait|const|type)\s+(\w+)"), r"\.rs$", "export"),
+    (_Pattern(r"^pub\s+(?:async\s+)?(?:fn|struct|enum|trait|const|type)\s+(\w+)"), r"\.rs$", "export"),
 ]
-_FLAG = re.compile(r"""add_argument\(\s*['"](?:-\w['"]\s*,\s*['"])?(--[\w\-]+)|\.option\(\s*['"](?:-\w,?\s*)?(--[\w\-]+)|"""
+_FLAG = _Pattern(r"""add_argument\(\s*['"](?:-\w['"]\s*,\s*['"])?(--[\w\-]+)|\.option\(\s*['"](?:-\w,?\s*)?(--[\w\-]+)|"""
                    r"""@click\.option\(\s*['"](?:-\w['"]\s*,\s*['"])?(--[\w\-]+)|\bflag\.\w+\(\s*"([\w\-]+)\"|"""
                    r"""\.(?:Flags|PersistentFlags)\(\)\.\w+\(\s*(?:&\w+,\s*)?"([\w\-]+)\"""")
 
@@ -1698,34 +1725,34 @@ def d_surface(c: Change):
 # ── security posture ────────────────────────────────────────────────────────
 
 _SEC = [  # (regex, kind, title, also look inside comments)
-    (re.compile(r"""verify\s*=\s*False|rejectUnauthorized\s*:\s*false|InsecureSkipVerify\s*:\s*true|NODE_TLS_REJECT_UNAUTHORIZED['"]?\s*\]?\s*[=:,]\s*['"]?0|VERIFY_NONE|check_hostname\s*=\s*False|CURLOPT_SSL_VERIFY(?:PEER|HOST)\s*,\s*(?:false|0)|ssl_?verify\w*\s*[=:]\s*(?:false|False|0)\b|strictSSL\s*:\s*false|\bcurl\b.*\s(?:-k|--insecure)\b"""),
+    (_Pattern(r"""verify\s*=\s*False|rejectUnauthorized\s*:\s*false|InsecureSkipVerify\s*:\s*true|NODE_TLS_REJECT_UNAUTHORIZED['"]?\s*\]?\s*[=:,]\s*['"]?0|VERIFY_NONE|check_hostname\s*=\s*False|CURLOPT_SSL_VERIFY(?:PEER|HOST)\s*,\s*(?:false|0)|ssl_?verify\w*\s*[=:]\s*(?:false|False|0)\b|strictSSL\s*:\s*false|\bcurl\b.*\s(?:-k|--insecure)\b"""),
      "tls-disabled", "TLS verification turned off", False),
-    (re.compile(r"""Access-Control-Allow-Origin['"]?\s*[,:=]\s*['"]\*|\borigins?\s*[:=]\s*\[?\s*['"]\*['"]|allow_origins\s*=\s*\[\s*['"]\*|CORS_(?:ORIGIN_ALLOW_ALL|ALLOW_ALL_ORIGINS)\s*=\s*True|\bcors\(\s*\)"""),
+    (_Pattern(r"""Access-Control-Allow-Origin['"]?\s*[,:=]\s*['"]\*|\borigins?\s*[:=]\s*\[?\s*['"]\*['"]|allow_origins\s*=\s*\[\s*['"]\*|CORS_(?:ORIGIN_ALLOW_ALL|ALLOW_ALL_ORIGINS)\s*=\s*True|\bcors\(\s*\)"""),
      "cors-opened", "CORS opened to any origin", False),
     # 0o777 counts where a mode is being set (chmod, mkdir, mode=), not where it is a mask: `st.mode & 0o777`
-    (re.compile(r"""chmod\s+(?:-R\s+)?0?(?:777|666)\b|\b\w*(?i:chmod|mkdir|makedirs)\w*\s*\([^)\n]*\b0o?(?:777|666)\b|\bmode\s*[:=]\s*0o?(?:777|666)\b|a\+rwx|['"]?(?:Action|Resource|Principal)['"]?\s*[:=]\s*['"]\*['"]|public-read|0\.0\.0\.0/0|privileged\s*:\s*true|--privileged\b|allowPrivilegeEscalation\s*:\s*true|ALLOWED_HOSTS\s*=\s*\[\s*['"]\*"""),
+    (_Pattern(r"""chmod\s+(?:-R\s+)?0?(?:777|666)\b|\b\w*(?i:chmod|mkdir|makedirs)\w*\s*\([^)\n]*\b0o?(?:777|666)\b|\bmode\s*[:=]\s*0o?(?:777|666)\b|a\+rwx|['"]?(?:Action|Resource|Principal)['"]?\s*[:=]\s*['"]\*['"]|public-read|0\.0\.0\.0/0|privileged\s*:\s*true|--privileged\b|allowPrivilegeEscalation\s*:\s*true|ALLOWED_HOSTS\s*=\s*\[\s*['"]\*"""),
      "access-widened", "Access widened", False),
-    (re.compile(r"""@csrf_exempt|\bAllowAny\b|\[AllowAnonymous\]|skip_before_action\s+:(?:authenticate|verify_authenticity)|(?:authentication|permission)_classes\s*=\s*[\[(]\s*[\])]|\b(?:require_?auth|auth_?required|authenticate|authentication|authorization|auth)['"]?\s*[:=]\s*(?:false|False)\b|\.permitAll\(\)|csrf\(\)\.disable\(\)|\bcsrf['"]?\s*[:=]\s*(?:false|False)\b"""),
+    (_Pattern(r"""@csrf_exempt|\bAllowAny\b|\[AllowAnonymous\]|skip_before_action\s+:(?:authenticate|verify_authenticity)|(?:authentication|permission)_classes\s*=\s*[\[(]\s*[\])]|\b(?:require_?auth|auth_?required|authenticate|authentication|authorization|auth)['"]?\s*[:=]\s*(?:false|False)\b|\.permitAll\(\)|csrf\(\)\.disable\(\)|\bcsrf['"]?\s*[:=]\s*(?:false|False)\b"""),
      "auth-bypassed", "Auth turned off", False),
-    (re.compile(r"""shell\s*=\s*True|(?<![.\w])eval\(|dangerouslySetInnerHTML|pickle\.loads?\(|yaml\.load\((?![^)]*Loader)|\bmark_safe\(|v-html=|\.innerHTML\s*\+?=|new Function\(|\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"""),
+    (_Pattern(r"""shell\s*=\s*True|(?<![.\w])eval\(|dangerouslySetInnerHTML|pickle\.loads?\(|yaml\.load\((?![^)]*Loader)|\bmark_safe\(|v-html=|\.innerHTML\s*\+?=|new Function\(|\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b"""),
      "risky-construct", "Risky construct", False),
     (re.compile(r"""^\s*DEBUG\s*=\s*True\b|['"]?\bdebug['"]?\s*[:=]\s*true\b"""), "debug-on", "Debug mode turned on", False),
-    (re.compile(r""""(?:strict|noImplicitAny|strictNullChecks)"\s*:\s*false|"skipLibCheck"\s*:\s*true|ignore_errors\s*=\s*[Tt]rue|disallow_untyped_defs\s*=\s*[Ff]alse|--no-verify\b|ignoreBuildErrors\s*:\s*true|ignoreDuringBuilds\s*:\s*true"""),
+    (_Pattern(r""""(?:strict|noImplicitAny|strictNullChecks)"\s*:\s*false|"skipLibCheck"\s*:\s*true|ignore_errors\s*=\s*[Tt]rue|disallow_untyped_defs\s*=\s*[Ff]alse|--no-verify\b|ignoreBuildErrors\s*:\s*true|ignoreDuringBuilds\s*:\s*true"""),
      "typecheck-loosened", "Checks loosened", False),
-    (re.compile(r"""@ts-(?:ignore|nocheck|expect-error)|eslint-disable|\#\s*type:\s*ignore|\#\s*noqa|//\s*nolint|\#\[allow\(|@SuppressWarnings|pylint:\s*disable|rubocop:disable|\bas any\b|istanbul ignore|pragma: no cover|\#\s*nosec|NOSONAR"""),
+    (_Pattern(r"""@ts-(?:ignore|nocheck|expect-error)|eslint-disable|\#\s*type:\s*ignore|\#\s*noqa|//\s*nolint|\#\[allow\(|@SuppressWarnings|pylint:\s*disable|rubocop:disable|\bas any\b|istanbul ignore|pragma: no cover|\#\s*nosec|NOSONAR"""),
      "check-silenced", "Check silenced", True),
 ]
-_SECRET_ASSIGN = re.compile(r"""(?i)\b([\w.\-]*(?:pass(?:word|wd)?|secret|api[\-_]?key|access[\-_]?key|auth[\-_]?token|authorization|token|private[\-_]?key|signing[\-_]?key|credentials?)[\w\-]*)['"]?\s*[:=]\s*['"]([^'"\s]{8,})['"]""")
-_SECRET_TOKEN = re.compile(
+_SECRET_ASSIGN = _Pattern(r"""(?i)\b([\w.\-]*(?:pass(?:word|wd)?|secret|api[\-_]?key|access[\-_]?key|auth[\-_]?token|authorization|token|private[\-_]?key|signing[\-_]?key|credentials?)[\w\-]*)['"]?\s*[:=]\s*['"]([^'"\s]{8,})['"]""")
+_SECRET_TOKEN = _Pattern(
     r"\b(sk-[A-Za-z0-9_\-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|"
     r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[baprs]-[A-Za-z0-9\-]{10,}|"
     r"AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})|"
     r"['\"]Bearer\s+([A-Za-z0-9_\-.~+/]{24,}={0,2})['\"]|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
-_PLACEHOLDER = re.compile(r"(?i)x{4,}|\*{3,}|change.?me|your[_\-]|example|placeholder|dummy|sample|<.*>|\$\{|\{\{|"
+_PLACEHOLDER = _Pattern(r"(?i)x{4,}|\*{3,}|change.?me|your[_\-]|example|placeholder|dummy|sample|<.*>|\$\{|\{\{|"
                           r"process\.env|os\.environ|todo|redacted|fake")
-_SECRETISH = re.compile(r"SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
-_HARD_SECRET = re.compile(r"SECRET|PASSWORD|PASSWD|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
+_SECRETISH = _Pattern(r"SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
+_HARD_SECRET = _Pattern(r"SECRET|PASSWORD|PASSWD|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
 # `EXPORT_TOKEN_TTL_SECONDS = "300"`, `MAX_TOKENS`, `CSRF_TOKEN_HEADER = "X-CSRF-Token"`, `OAUTH_TOKEN_URL`:
 # settings about tokens when paired with a matching benign value shape, never when paired with a credential.
 _META_NUM_TAIL = {
@@ -1741,9 +1768,9 @@ _META_LABEL_TAIL = {"alg", "algo", "algorithm", "header", "cookie", "format", "p
 # secret, or where it is kept. Only a value that itself looks like a credential is one.
 _META_ABOUT_TAIL = {"lifecycle", "policy", "env", "environment", "envvar", "var", "variable"}
 # `api_key: "env:CONTROL_PLANE_API_KEY"`, `"$GITHUB_TOKEN"`, `%API_KEY%`: says which variable holds the secret.
-_ENV_REF = re.compile(r"(?i:env:)[A-Za-z_][A-Za-z0-9_]*|\$\{?[A-Z_][A-Z0-9_]*\}?|%[A-Z_][A-Z0-9_]*%")
+_ENV_REF = _Pattern(r"(?i:env:)[A-Za-z_][A-Za-z0-9_]*|\$\{?[A-Z_][A-Z0-9_]*\}?|%[A-Z_][A-Z0-9_]*%")
 # `EXPECTED_TOKEN_SHA256 = "<64 hex>"`: a digest, which is what you keep so that you do not have to keep the secret.
-_DIGEST_NAME = re.compile(r"(?i)(?:sha-?(?:1|224|256|384|512)|md5|hash|digest|checksum|fingerprint)\W*$")
+_DIGEST_NAME = _Pattern(r"(?i)(?:sha-?(?:1|224|256|384|512)|md5|hash|digest|checksum|fingerprint)\W*$")
 _DIGEST_HEX_LENGTHS = {32, 40, 56, 64, 96, 128}
 # `moat003-test-bearer-one-two`, `correct-horse-battery-staple`: three or more lower-case words or short numbers
 # joined by - _ or . -- the shape of a test fixture or a passphrase. A UUID, base64 or hex token does not have it.
@@ -1751,7 +1778,7 @@ _WORD_SEG = r"(?:[a-z]{2,}\d*|\d{1,4})"
 _WORD_BUILT = re.compile(rf"{_WORD_SEG}(?:[-_.]{_WORD_SEG}){{2,}}")
 # `> Authorization: Bearer <token>` as curl -v prints it, `authorization: bearer …` (HTTP/2), `-H 'Authorization:
 # Bearer …'`, `Authorization=Bearer …`. A value cut short by `****`, `...` or `…` is the logger masking it.
-_BEARER_HEADER = re.compile(
+_BEARER_HEADER = _Pattern(
     r"(?i)\bauthorization['\"]?\s*[:=]\s*['\"]?bearer\s+([A-Za-z0-9_\-.~+/]{20,}={0,2})(?![A-Za-z0-9_\-.~+/=*…])")
 
 
@@ -1851,10 +1878,10 @@ _REDACT_KEEP = 3   # characters of a credential left showing, so a reader can te
 
 # Credentials recognised by their value, whatever the variable is called (DATABASE_URL, WEBHOOK): a password inside a
 # URL, a Slack or Discord webhook token; and an unquoted NAME=value line (.env, Dockerfile ENV) whose name says secret.
-_VALUE_CRED = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@'\"]*:([^/\s@'\"$]{4,})@([^/\s:'\"]+)|"
+_VALUE_CRED = _Pattern(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@'\"]*:([^/\s@'\"$]{4,})@([^/\s:'\"]+)|"
                          r"https?://hooks\.slack\.com/services/T\w+/B\w+/(\w{12,})|"
                          r"https?://(?:discord(?:app)?\.com|canary\.discord\.com)/api/webhooks/\d+/([\w\-]{20,})", re.I)
-_SECRET_ASSIGN_BARE = re.compile(r"(?im)^[+\- ]?\s*(?:export\s+|ENV\s+|ARG\s+)?([A-Za-z_][\w.\-]*)\s*=\s*([^\s'\"#$]{8,})\s*$")   # [+- ]: a diff line
+_SECRET_ASSIGN_BARE = _Pattern(r"(?im)^[+\- ]?\s*(?:export\s+|ENV\s+|ARG\s+)?([A-Za-z_][\w.\-]*)\s*=\s*([^\s'\"#$]{8,})\s*$")   # [+- ]: a diff line
 
 
 def _value_credentials(text: str) -> list:
@@ -1950,10 +1977,10 @@ def _redact_diff(lines) -> list:
 
 _EMPTY_INNERHTML = re.compile(r"""^\s*(?:''|""|``)\s*(?P<term>[;,)\]}]|//|/\*|$)""")
 _CONTINUATION_OP = re.compile(r"^(?:\+(?!=)|\?|:|\.|`|\|\||&&|\?\?)")
-_PROSE_MSG_LINE = re.compile(
+_PROSE_MSG_LINE = _Pattern(
     r"""^\s*(?:return|yield|raise\s+[\w.]+|(?:logger|log|console)\.\w+|print|sys\.std(?:err|out)\.write)\s*\(?\s*[fFrR]?['"]"""
 )
-_CLI_MSG_TOKEN = re.compile(r"^(?:chmod\b|--no-verify\b|--privileged\b|a\+rwx\b|curl\b|wget\b)")
+_CLI_MSG_TOKEN = _Pattern(r"^(?:chmod\b|--no-verify\b|--privileged\b|a\+rwx\b|curl\b|wget\b)")
 
 
 def d_security(c: Change):
@@ -2051,7 +2078,7 @@ def d_security(c: Change):
 
 # ── configuration read from the environment ─────────────────────────────────
 
-_ENV = re.compile(r"""process\.env\.([A-Z][A-Z0-9_]+)|process\.env\[['"]([A-Z][A-Z0-9_]+)['"]\]|import\.meta\.env\.([A-Z][A-Z0-9_]+)|"""
+_ENV = _Pattern(r"""process\.env\.([A-Z][A-Z0-9_]+)|process\.env\[['"]([A-Z][A-Z0-9_]+)['"]\]|import\.meta\.env\.([A-Z][A-Z0-9_]+)|"""
                   r"""os\.environ(?:\.get)?\s*[\[(]\s*['"]([A-Z][A-Z0-9_]+)['"]|os\.getenv\(\s*['"]([A-Z][A-Z0-9_]+)['"]|"""
                   r"""ENV(?:\.fetch)?\s*[\[(]\s*['"]([A-Z][A-Z0-9_]+)['"]|os\.(?:Getenv|LookupEnv)\(\s*"([A-Z][A-Z0-9_]+)\"|"""
                   r"""env::var\(\s*"([A-Z][A-Z0-9_]+)\"|System\.getenv\(\s*"([A-Z][A-Z0-9_]+)\"|"""
@@ -2059,7 +2086,7 @@ _ENV = re.compile(r"""process\.env\.([A-Z][A-Z0-9_]+)|process\.env\[['"]([A-Z][A
 # A fallback is `X || v`, `X ?? v`, `X or v`, `${X:-v}`, or a second argument inside the same call:
 # `get("X", v)`. A comma after the call has closed, `open(fetch("X"), "a")`, is somebody else's argument.
 _AFTER_NAME = r"""^\s*['"]?\s*(?:,\s*|\]?\s*\)?\s*(?:\|\||\?\?|\bor\b|:-)\s*)"""
-_FALLBACK = re.compile(_AFTER_NAME + r"""(['"][^'"]*['"]|-?\d[\w.]*|true|false|True|False|[^}\s]+(?=\}))""")
+_FALLBACK = _Pattern(_AFTER_NAME + r"""(['"][^'"]*['"]|-?\d[\w.]*|true|false|True|False|[^}\s]+(?=\}))""")
 _FALLBACK_EXPR = re.compile(_AFTER_NAME + r"""([A-Za-z_$(\[{][\w$]*)""")   # ...falls back to something computed
 # Variables every environment already has, or conventions any program may honour. Reading one is not a
 # new setting somebody has to know about.
@@ -2116,8 +2143,8 @@ _NUM = r"""(?:-?\d[\d_]*(?:\.\d+)?(?:e\d+)?(?:\s*\*\s*\d[\d_]*)*|['"]\d+\s?(?:ms
 # the next argument: in `timespec(tv_sec: secs, tv_nsec: 123)` the 123 belongs to tv_nsec, not tv_sec.
 _BRACKETS = r"""\[(?:[^\[\]=:\n]|\[[^\[\]=:\n]*\])*\]"""
 _TYPE = rf"""[A-Za-z_][\w.]*(?:{_BRACKETS})?\??(?:\s*\|\s*[A-Za-z_][\w.]*(?:{_BRACKETS})?\??)*"""
-_ASSIGN = re.compile(rf"""(?<![\w.$])([A-Za-z_$][\w$.\-]*?)['"]?\s*(?::\s*{_TYPE}\s*)?(?:=(?![=>])|:=|:(?!:))\s*({_NUM})\s*(?=[,;)}}\]]|$|\#|//)""")
-_STR_DEFAULT = re.compile(r"""(?i)(?<![\w.])([\w.]*?(?:time_?zone|tz|locale|currency|language|encoding|charset|region|country))['"]?\s*(?::\s*\w+\s*)?(?:=(?![=>])|:(?!:))\s*['"]([A-Za-z][\w/\-+]{1,30})['"]""")
+_ASSIGN = _Pattern(rf"""(?<![\w.$])([A-Za-z_$][\w$.\-]*?)['"]?\s*(?::\s*{_TYPE}\s*)?(?:=(?![=>])|:=|:(?!:))\s*({_NUM})\s*(?=[,;)}}\]]|$|\#|//)""")
+_STR_DEFAULT = _Pattern(r"""(?i)(?<![\w.])([\w.]*?(?:time_?zone|tz|locale|currency|language|encoding|charset|region|country))['"]?\s*(?::\s*\w+\s*)?(?:=(?![=>])|:(?!:))\s*['"]([A-Za-z][\w/\-+]{1,30})['"]""")
 _KNOBS = {"timeout", "timeouts", "ttl", "retry", "retries", "attempts", "max", "min", "limit", "limits", "threshold",
           "interval", "delay", "backoff", "concurrency", "workers", "threads", "replicas", "expiry", "expires",
           "expiration", "expire", "rate", "quota", "capacity", "port", "rounds", "window", "duration", "cooldown",
@@ -2175,8 +2202,8 @@ def _place_subjects(f: FileDiff, line) -> tuple:
     return tuple(dict.fromkeys(out))
 
 
-_CFG_CONTAINER = re.compile(r"(?i)\b(?:default\w*|config\w*|setting\w*|option\w*|opts?\b|pref\w*|fallback\w*|constants?\b)")
-_ROW_FIELD_KEY = re.compile(
+_CFG_CONTAINER = _Pattern(r"(?i)\b(?:default\w*|config\w*|setting\w*|option\w*|opts?\b|pref\w*|fallback\w*|constants?\b)")
+_ROW_FIELD_KEY = _Pattern(
     r"""['"]?\b(?:id|uuid|email|name|title|customer\w*|user_?id|org_?id|workspace_?id|tenant_?id|"""
     r"""amount\w*|total\w*|price|balance|status|state|due_date|created_at|updated_at|items|rows|records)\b['"]?\s*:"""
 )
@@ -2234,7 +2261,7 @@ def d_defaults(c: Change):
 
 _NUMTOK = re.compile(r"(?<![\w.#])-?\d[\d_]*(?:\.\d+)?(?![\w.])")
 _BOOLTOK = re.compile(r"\b(true|false|True|False)\b")
-_KEY_BEFORE = re.compile(r"""([A-Za-z_$][\w$.\-]*)['"]?\s*(?::\s*[A-Za-z_][\w\[\], |.]*\s*)?(?:=|:|:=)\s*[^=:,;(){}]*$""")
+_KEY_BEFORE = _Pattern(r"""([A-Za-z_$][\w$.\-]*)['"]?\s*(?::\s*[A-Za-z_][\w\[\], |.]*\s*)?(?:=|:|:=)\s*[^=:,;(){}]*$""")
 _CALL_BEFORE = re.compile(r"([A-Za-z_$][\w$.]*)\([^()]*$")
 _TIMED_CALLS = {"timeout", "interval", "sleep", "wait", "delay", "retry", "retries", "limit", "throttle", "debounce"}
 
@@ -2251,6 +2278,222 @@ def _in_message(text: str, pos: int) -> bool:
             inner = m.group(0)[1:-1].strip()
             return not re.fullmatch(r"-?[\d_.]+\s*[A-Za-z%]{0,3}", inner)
     return False
+
+
+# ── Bounded examples for small Python expressions ──────────────────────────
+
+def _expression(line):
+    """Keep a statement's role. Never pair a different assignment or another branch."""
+    import ast
+    if len(line) > 320 or re.search(r"\\(?![tn])", line):
+        return None
+    text = line.strip()
+    if text.startswith(("if ", "elif ")) and text.endswith(":"):
+        role, expr = text[:-1].split(None, 1)
+    elif text.startswith("return "):
+        role, expr = "return", text[7:]
+    else:
+        match = re.fullmatch(r"([a-zA-Z_]\w*)\s*=(?!=)\s*(.+)", text)
+        if not match:
+            return None
+        role, expr = match.groups()
+    try:
+        tree = ast.parse(expr, mode="eval").body
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+    nodes = list(ast.walk(tree))
+    if len(nodes) > 40:
+        return None
+    # Names identifying built-in operations and the local iteration variable
+    # are not inputs. Never resolve names against the scanned repository.
+    local = set()
+    for n in nodes:
+        if isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Name):
+                local.add(n.func.id)
+            elif (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                  and n.func.value.id == "dict" and n.func.attr == "fromkeys"):
+                local.add("dict")
+        if isinstance(n, ast.comprehension) and isinstance(n.target, ast.Name):
+            local.add(n.target.id)
+        if isinstance(n, ast.Constant):
+            v = n.value
+            if isinstance(v, str):
+                if not re.fullmatch(r"[A-Za-z0-9 _.,:;/|+\t-]{0,24}", v):
+                    return None
+            elif v is not None and (type(v) not in (int, float, bool) or not abs(v) <= 10**12):
+                return None
+    names = {n.id for n in nodes if isinstance(n, ast.Name)} - local
+    if len(names) != 1 or sum(isinstance(n, ast.ListComp) for n in nodes) > 1:
+        return None
+    return (_indent(line), role, names.pop()), tree
+
+
+def _example_value(node, env):
+    """Interpret only the listed operations on small built-in values. No repository calls."""
+    import ast
+    import operator as op
+
+    def val(child):
+        return _example_value(child, env)
+
+    if isinstance(node, ast.Name):
+        return env[node.id]
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, (ast.Tuple, ast.List)):
+        members = [val(x) for x in node.elts]
+        if not all(type(x) in (int, float, bool, str, type(None)) for x in members):
+            raise ValueError
+        return tuple(members) if isinstance(node, ast.Tuple) else members
+    if isinstance(node, ast.BinOp):
+        a, b = val(node.left), val(node.right)
+        if type(a) not in (int, float) or type(b) not in (int, float):
+            raise ValueError
+        result = {ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv,
+                  ast.FloorDiv: op.floordiv, ast.Mod: op.mod}[type(node.op)](a, b)
+        if abs(result) <= 10**15:
+            return result
+        raise ValueError
+    if isinstance(node, ast.UnaryOp):
+        return {ast.USub: op.neg, ast.UAdd: op.pos, ast.Not: op.not_}[type(node.op)](val(node.operand))
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        a, b = val(node.left), val(node.comparators[0])
+        operation = type(node.ops[0])
+        if operation in (ast.In, ast.NotIn):
+            return (a in b) == (operation is ast.In)
+        if operation in (ast.Is, ast.IsNot):
+            if b is not None:
+                raise ValueError
+            return (a is None) == (operation is ast.Is)
+        return {ast.Eq: op.eq, ast.NotEq: op.ne, ast.Lt: op.lt, ast.LtE: op.le,
+                ast.Gt: op.gt, ast.GtE: op.ge}[operation](a, b)
+    if isinstance(node, ast.IfExp):
+        return val(node.body if val(node.test) else node.orelse)
+    if isinstance(node, ast.BoolOp):
+        for item in node.values:
+            result = val(item)
+            if bool(result) == isinstance(node.op, ast.Or):
+                break
+        return result
+    if isinstance(node, ast.Subscript):
+        return val(node.value)[val(node.slice)]
+    if isinstance(node, ast.Slice):
+        return slice(*(val(x) if x is not None else None for x in (node.lower, node.upper, node.step)))
+    if isinstance(node, ast.ListComp) and len(node.generators) == 1:
+        g = node.generators[0]
+        if (not g.is_async and isinstance(g.target, ast.Name) and isinstance(node.elt, ast.Name)
+                and node.elt.id == g.target.id and isinstance(g.iter, ast.Name) and g.ifs):
+            return [v for v in val(g.iter) if all(_example_value(test, {g.target.id: v}) for test in g.ifs)]
+    if isinstance(node, ast.Call):
+        fn = node.func
+        if isinstance(fn, ast.Name):
+            allowed = {"round": round, "sum": sum, "len": len, "all": all, "any": any, "sorted": sorted,
+                       "list": list, "set": set, "max": max, "min": min, "abs": abs}
+            call = allowed[fn.id]
+            kwargs = {}
+            for kw in node.keywords:
+                if (fn.id, kw.arg) not in {("sorted", "reverse"), ("round", "ndigits")} or kw.arg in kwargs:
+                    raise ValueError
+                kwargs[kw.arg] = val(kw.value)
+            args = [val(x) for x in node.args]
+            if fn.id in ("list", "sorted") and args and isinstance(args[0], set):
+                raise ValueError  # unordered input
+            if fn.id == "sum" and args and isinstance(args[0], set) and not all(type(x) is int for x in args[0]):
+                raise ValueError
+            return call(*args, **kwargs)
+        if isinstance(fn, ast.Attribute) and not node.keywords:
+            if (isinstance(fn.value, ast.Name) and fn.value.id == "dict" and fn.attr == "fromkeys"
+                    and len(node.args) == 1):
+                source = val(node.args[0])
+                if isinstance(source, (list, tuple, str, dict)):
+                    return dict.fromkeys(source)
+                raise ValueError
+            receiver = val(fn.value)
+            if isinstance(receiver, str):
+                method = {"lower": str.lower, "upper": str.upper, "strip": str.strip,
+                          "casefold": str.casefold, "join": str.join}[fn.attr]
+                if fn.attr == "join" and (len(node.args) != 1 or not isinstance(node.args[0], ast.Name)):
+                    raise ValueError
+                return method(receiver, *(val(x) for x in node.args))
+    raise ValueError
+
+
+def _example_inputs(nodes):
+    import ast
+    constants = [n.value for n in nodes if isinstance(n, ast.Constant)]
+    keys = sorted({n.slice.value for n in nodes if isinstance(n, ast.Subscript)
+                   and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)})
+    if keys:
+        yield {k: i for i, k in enumerate(keys, 1)}
+        return
+    if any(isinstance(n, (ast.Slice, ast.ListComp, ast.Subscript)) for n in nodes):
+        yield from ([1, 2, 3, 4, 5], [0, 1, None], ["", "a"])
+    if any(isinstance(n, ast.Compare) for n in nodes):
+        for v in constants:
+            if type(v) in (int, float):
+                yield v
+                yield v + 1
+            if isinstance(v, str):
+                yield v
+                yield v.upper()
+                yield v.lower()
+    yield from (100, 0, 1.23456, 1, -1, 120, None, [2, 1, 2], [True, False], ["a", "b"], ["", "a"], [0, 1, None])
+
+
+def _behaviour_example(old, new):
+    import ast
+    a, b = _expression(old), _expression(new)
+    if not a or not b or a[0] != b[0] or ast.dump(a[1]) == ast.dump(b[1]):
+        return None
+    _, role, variable = a[0]
+    nodes = list(ast.walk(a[1])) + list(ast.walk(b[1]))
+    if _credential_spans(old) or _credential_spans(new):
+        return None
+    for sample in _example_inputs(nodes):
+        try:
+            before, after = (_example_value(t, {variable: sample}) for t in (a[1], b[1]))
+            if role in ("if", "elif"):
+                before, after = bool(before), bool(after)
+            if before == after or isinstance(before, set) or isinstance(after, set):
+                continue
+            parts = [repr(x) for x in (sample, before, after)]
+            if any(len(part) > 80 or _credential_spans(part) for part in parts):
+                continue
+            return {"variable": variable, "input": parts[0], "before": parts[1], "after": parts[2],
+                    "role": role, "synthetic": True}
+        except (ArithmeticError, LookupError, TypeError, ValueError):
+            continue
+    return None
+
+
+def d_behaviour(c: Change):
+    """Pair isolated statement replacements. Skip ambiguous blocks and unsupported syntax."""
+    budget = 128
+    for f in c.files:
+        if not f.path.endswith(".py") or not is_app_code(f.path):
+            continue
+        for h in f.hunks:
+            for i, old in enumerate(h[:-1]):
+                new = h[i + 1]
+                if (old.sign != "-" or new.sign != "+" or (i and h[i - 1].sign != " ")
+                        or (i + 2 < len(h) and h[i + 2].sign != " ")):
+                    continue
+                if norm(old.text) in c.added_norm or norm(new.text) in c.removed_norm:
+                    continue
+                if not budget:
+                    c.behaviour_limited = True
+                    return
+                budget -= 1
+                example = _behaviour_example(old.text, new.text)
+                if example:
+                    role = example["role"]
+                    title = ("Condition changed" if role in ("if", "elif") else
+                             "Return value changed" if role == "return" else f"Calculation changed for {role}")
+                    yield Finding("behaviour-changed", title, f.path, new.new, new.text, example=example,
+                                  previous=old.text, short=title,
+                                  why="Synthetic input with Python built-ins. Check whether this input is valid "
+                                      "and add a test for the intended result.")
 
 
 def d_values(c: Change):
@@ -2298,8 +2541,8 @@ def d_values(c: Change):
 
 # ── failures that now pass silently ─────────────────────────────────────────
 
-_SHELLISH = re.compile(r"\.(sh|bash|zsh|ya?ml)$|(^|/)(Makefile|Dockerfile[\w.\-]*|package\.json|Justfile)$")
-_PROMISE_SWALLOW = re.compile(r"\.catch\(\s*(?:\(\s*\w*\s*\)|\w+|function\s*\(\w*\))\s*(?:=>)?\s*(?:\{\s*\}|null|undefined|void 0|\(\s*\))\s*\)|\.catch\(\s*(?:noop|\(\)\s*=>\s*\{\s*\})\s*\)")
+_SHELLISH = _Pattern(r"\.(sh|bash|zsh|ya?ml)$|(^|/)(Makefile|Dockerfile[\w.\-]*|package\.json|Justfile)$")
+_PROMISE_SWALLOW = _Pattern(r"\.catch\(\s*(?:\(\s*\w*\s*\)|\w+|function\s*\(\w*\))\s*(?:=>)?\s*(?:\{\s*\}|null|undefined|void 0|\(\s*\))\s*\)|\.catch\(\s*(?:noop|\(\)\s*=>\s*\{\s*\})\s*\)")
 
 
 def d_errors(c: Change):
@@ -2349,9 +2592,9 @@ def d_errors(c: Change):
 
 # ── tests that stopped testing ──────────────────────────────────────────────
 
-_SKIP = re.compile(r"""\b(?:it|test|describe|context)\.(skip|only|todo)\(|\b(xit|xdescribe|xtest|fit|fdescribe)\(|@pytest\.mark\.(skip|skipif|xfail)|@unittest\.skip|pytest\.skip\(|\bt\.Skip(?:f|Now)?\(|@Ignore\b|@Disabled\b|\#\[ignore\]""")
-_TEST_DECL = re.compile(r"""^\s*(?:async\s+)?def\s+(test_\w+)|\b(?:it|test)\(\s*['"`]([^'"`]+)|^func\s+(Test\w+)|^\s*(?:public\s+)?(?:void|fun)\s+(test\w+)\s*\(""")
-_ASSERT = re.compile(r"\b(assert\w*|expect\(|require\.\w+\(|t\.(Error|Fatal)\w*\()")
+_SKIP = _Pattern(r"""\b(?:it|test|describe|context)\.(skip|only|todo)\(|\b(xit|xdescribe|xtest|fit|fdescribe)\(|@pytest\.mark\.(skip|skipif|xfail)|@unittest\.skip|pytest\.skip\(|\bt\.Skip(?:f|Now)?\(|@Ignore\b|@Disabled\b|\#\[ignore\]""")
+_TEST_DECL = _Pattern(r"""^\s*(?:async\s+)?def\s+(test_\w+)|\b(?:it|test)\(\s*['"`]([^'"`]+)|^func\s+(Test\w+)|^\s*(?:public\s+)?(?:void|fun)\s+(test\w+)\s*\(""")
+_ASSERT = _Pattern(r"\b(assert\w*|expect\(|require\.\w+\(|t\.(Error|Fatal)\w*\()")
 
 
 def _renamed_tests(f):
@@ -2415,7 +2658,7 @@ def d_tests(c: Change):
 # An assertion rewritten in place keeps the test count and the green tick, so counting lines misses it.
 # Each assertion gets a strength; a rewrite that lowers it, or widens a tolerance, is reported.
 
-_TAUTOLOGY = re.compile(
+_TAUTOLOGY = _Pattern(
     r"^\s*(?:assert\s*\(?\s*(?:True|1)\s*\)?\s*(?:,|$)"                 # assert True
     r"|assert\s+(\S+)\s*==\s*\1\s*(?:,|$)"                              # assert x == x
     r"|assert\s+.+\bin\s*[(\[{]\s*True\s*,\s*False\s*[)\]}]"            # assert ok in (True, False)
@@ -2424,9 +2667,9 @@ _TAUTOLOGY = re.compile(
     r"|self\.assertEqual\(\s*([^,()]+?)\s*,\s*\2\s*\)"                 # self.assertEqual(x, x)
     r"|(?:await\s+)?expect\(\s*([^()]+?)\s*\)\.(?:toBe|toEqual|toStrictEqual)\(\s*\3\s*\)"   # expect(x).toBe(x)
     r"|(?:await\s+)?expect\(\s*true\s*\)\.toBeTruthy\(\s*\))")
-_RAISES = re.compile(r"(?:pytest\.raises|assertRaises\w*|\.toThrow(?:Error)?|assert\.(?:throws|rejects))\(\s*([^),\s]*)")
+_RAISES = _Pattern(r"(?:pytest\.raises|assertRaises\w*|\.toThrow(?:Error)?|assert\.(?:throws|rejects))\(\s*([^),\s]*)")
 _NOT_NULL = re.compile(r"\.not\.(?:toBeNull|toBeUndefined|toBeNaN|toBeFalsy)\(")
-_EXACT = re.compile(
+_EXACT = _Pattern(
     r"\.toBe\((?!\s*(?:true|false)\s*\))|\.(?:toEqual|toStrictEqual|toMatchObject|toMatch|toHaveBeenCalledWith|"
     r"toHaveBeenLastCalledWith|toHaveTextContent|toHaveValue|toHaveDisplayValue|"
     r"toHaveBeenNthCalledWith|toHaveBeenCalledTimes|toHaveLength|toMatchSnapshot|toMatchInlineSnapshot|toBeNull|"
@@ -2438,24 +2681,24 @@ _EXACT = re.compile(
     r"|\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual|match)\("
     r"|\b(?:assert|require)\.(?:Equal|EqualValues|Exactly|JSONEq|ElementsMatch|Len|Nil|Zero|EqualError|ErrorIs|"
     r"NoError|InDelta|InEpsilon)\(")
-_BOUND = re.compile(
+_BOUND = _Pattern(
     r"\.not\.|\.(?:toBeGreaterThan|toBeGreaterThanOrEqual|toBeLessThan|toBeLessThanOrEqual|toContain|"
     r"toContainEqual)\(|\bassert(?:Greater|GreaterEqual|Less|LessEqual|In|NotIn|NotEqual|NotAlmostEqual)\("
     r"|\bassert_ne!\(|\bassert\.(?:notEqual|notStrictEqual|notDeepEqual)\("
     r"|\b(?:assert|require)\.(?:Contains|Subset|Greater|GreaterOrEqual|Less|LessOrEqual|NotEqual)\(")
-_EXISTS = re.compile(
+_EXISTS = _Pattern(
     r"\.(?:toBeDefined|toBeInstanceOf|toBeTypeOf|toHaveBeenCalled|toHaveProperty|toBeInTheDocument|toBeVisible)\("
     r"|\bassert(?:IsNotNone|IsInstance|IsNot|NotIsInstance)\(|\.to\.(?:exist|be\.ok|be\.an?\b)"
     r"|\b(?:assert|require)\.(?:NotNil|NotEmpty|True|False|Error|NotZero|IsType|Implements)\(")
 # Assertions that take an expression: how strict they are depends on the comparison inside.
-_EXPR_ASSERT = re.compile(r"^\s*(?:assert\b|assert!?\(|assert\.ok\(|self\.assert(?:True|False)\(|"
+_EXPR_ASSERT = _Pattern(r"^\s*(?:assert\b|assert!?\(|assert\.ok\(|self\.assert(?:True|False)\(|"
                           r"(?:await\s+)?expect\(.*\)\.(?:toBe(?:Truthy|Falsy)\(|toBe\(\s*(?:true|false)\s*\)))")
 _STRENGTH = {3: "exact", 2: "range", 1: "exists", 0: "can't fail"}
 # A rewrite that flips what is expected (equal -> notEqual, present -> absent) records a change of behaviour,
 # not a weaker check. "Exists" checks are positive claims even though they are spelt with a "not".
-_NEGATED = re.compile(r"!==?|\bnot\b|\.not\.|\bnot[A-Z]|[a-z]Not[A-Z]|assertFalse|toBeFalsy|assert_ne!|\.False\("
+_NEGATED = _Pattern(r"!==?|\bnot\b|\.not\.|\bnot[A-Z]|[a-z]Not[A-Z]|assertFalse|toBeFalsy|assert_ne!|\.False\("
                       r"|\bis\s+None\b|==\s*None\b|toBe(?:Null|Undefined)\(|assertIsNone|\.Nil\(|,\s*(?:undefined|null|None)\s*\)")
-_EXISTS_CLAIM = re.compile(r"\bis\s+not\s+None\b|!==?\s*(?:None|null|undefined)\b|\.not\.toBe(?:Null|Undefined|NaN)\(|"
+_EXISTS_CLAIM = _Pattern(r"\bis\s+not\s+None\b|!==?\s*(?:None|null|undefined)\b|\.not\.toBe(?:Null|Undefined|NaN)\(|"
                            r"assertIsNotNone|\.Not(?:Nil|Empty|Zero)\(")
 
 
@@ -2486,10 +2729,10 @@ def _assert_strength(text: str):
     return 1
 
 
-_TOL = re.compile(r"\b(rel|abs|atol|rtol|delta|tol|tolerance|eps|epsilon|places|decimal|numDigits)\s*=(?!=)\s*"
+_TOL = _Pattern(r"\b(rel|abs|atol|rtol|delta|tol|tolerance|eps|epsilon|places|decimal|numDigits)\s*=(?!=)\s*"
                   r"(\d[\d_]*(?:\.\d+)?(?:[eE][-+]?\d+)?)")
 _CLOSE_DIGITS = re.compile(r"\.toBeCloseTo\([^,]+,\s*(\d+)")
-_TOL_CALL = re.compile(r"approx\(|isclose\(|allclose\(|AlmostEqual\(|almost_equal\(|toBeCloseTo\(|In(?:Delta|Epsilon)\(")
+_TOL_CALL = _Pattern(r"approx\(|isclose\(|allclose\(|AlmostEqual\(|almost_equal\(|toBeCloseTo\(|In(?:Delta|Epsilon)\(")
 _TIGHT_DEFAULT = {"rel": 1e-6, "abs": 1e-12, "rtol": 1e-7, "places": 7, "decimal": 6, "numDigits": 2}   # pytest, numpy, unittest, jest
 _MORE_IS_STRICTER = {"places", "decimal", "numDigits"}
 
@@ -2594,10 +2837,10 @@ def d_files(c: Change):
 # ── calls that leave the building ───────────────────────────────────────────
 
 _URL = re.compile(r"https?://([A-Za-z0-9.\-]+\.[A-Za-z]{2,})(?::\d+)?")
-_BORING_HOST = re.compile(r"(^|\.)(localhost|example\.(com|org|net)|example|test|invalid|w3\.org|json-schema\.org|schema\.org|"
+_BORING_HOST = _Pattern(r"(^|\.)(localhost|example\.(com|org|net)|example|test|invalid|w3\.org|json-schema\.org|schema\.org|"
                           r"xmlsoap\.org|opensource\.org|creativecommons\.org|spdx\.org|apache\.org|mozilla\.org|gnu\.org)$")
 _NAMESPACE_URI = re.compile(r"(?:@namespace\s+|xmlns(?::[\w\-]+)?\s*=\s*['\"]?)$")
-_TELEMETRY = re.compile(r"\b(analytics|posthog|mixpanel|amplitude|segment|Sentry|datadog|newrelic|bugsnag|rollbar|"
+_TELEMETRY = _Pattern(r"\b(analytics|posthog|mixpanel|amplitude|segment|Sentry|datadog|newrelic|bugsnag|rollbar|"
                         r"logrocket|hotjar|fullstory|plausible|heap)\.(track|capture|identify|init|page|logEvent|"
                         r"captureException|captureMessage|trackEvent|record)\(|\bgtag\(")
 
@@ -2662,7 +2905,7 @@ def d_outbound(c: Change):
 
 # ── CI and containers ───────────────────────────────────────────────────────
 
-_GATE_CMD = re.compile(r"\b(test|lint|audit|scan|typecheck|tsc|mypy|pytest|jest|vitest|eslint|ruff|flake8|clippy|vet|"
+_GATE_CMD = _Pattern(r"\b(test|lint|audit|scan|typecheck|tsc|mypy|pytest|jest|vitest|eslint|ruff|flake8|clippy|vet|"
                        r"check|verify|coverage|semgrep|snyk|trivy|codeql)\b")
 
 
@@ -2718,11 +2961,11 @@ def d_ci(c: Change):
 
 # ── what the change says about itself ───────────────────────────────────────
 
-_ASSUME = re.compile(r"(?i)\b(assum(?:e[sd]?|ing|ption)|(?:best|my|a|rough|educated) guess|guess(?:ed|ing)|"
+_ASSUME = _Pattern(r"(?i)\b(assum(?:e[sd]?|ing|ption)|(?:best|my|a|rough|educated) guess|guess(?:ed|ing)|"
                      r"arbitrar(?:y|ily) (?:chosen|picked|value|number|limit|default|cutoff|threshold)|"
                      r"(?:chosen|picked) arbitrarily|somewhat arbitrary|not sure|unclear (?:if|whether|what|how)|"
                      r"should be (?:fine|ok|okay|enough|safe)|probably|presumably)\b")
-_ASSUME_NEG = re.compile(
+_ASSUME_NEG = _Pattern(
     r"(?i)\b(?:never|don'?t|do not|does not|doesn'?t|did not|didn'?t|must not|mustn'?t|"
     r"should not|shouldn'?t|cannot|can'?t|won'?t|will not|avoid\w*|without|instead of|"
     r"rather than|refus\w+\s+to|no|not|none|nobody|no one|nothing(?:\s+(?:is|are|was|were|gets?|got))?)\s+"
@@ -2730,14 +2973,14 @@ _ASSUME_NEG = re.compile(
     r"(?:(?:[\w/\-]+\s+){1,4}(?:or|nor)\s+)?(?:(?:a|an|the|any)\s+)?$"
 )
 _STUB_MARK = re.compile(r"\b(TODO|FIXME|HACK)\b|\bXXX\b(?![.\w\-])")   # case matters: prose says "todo" and "hack" too
-_STUB = re.compile(r"(?i)\b(for now|for simplicity|temporar(?:y|ily) (?:fix|hack|workaround|solution|measure|until)|"
+_STUB = _Pattern(r"(?i)\b(for now|for simplicity|temporar(?:y|ily) (?:fix|hack|workaround|solution|measure|until)|"
                    r"temporarily|(?:(?:a|as a|just a|only a|temporary) placeholder|placeholder (?:for now|until|value|"
                    r"implementation|logic|data))|stubbed|stub (?:out|implementation|for)|"
                    r"not (?:yet )?implemented|unimplemented|mock(?:ed)? (?:data|response|implementation|value)|"
                    r"hard-?cod(?:e|ed|ing)|in a real (?:app|system|implementation|world)|in production,? (?:you|we|this)|"
                    r"simplified|naive(?! (?:datetime|date|time|timestamp|utc|bayes))|quick (?:fix|hack)|work-?around|skip(?:ped|ping)? (?:this |the )?(?:for now|validation|auth|check)|"
                    r"disabled? (?:for now|temporarily)|revisit)\b")
-_STUB_CODE = re.compile(r"""raise NotImplementedError|throw new Error\(\s*['"`]not (?:yet )?implemented|\bunimplemented!\(|\btodo!\(|panic\(\s*"(?:not implemented|TODO)|NotImplementedException""", re.I)
+_STUB_CODE = _Pattern(r"""raise NotImplementedError|throw new Error\(\s*['"`]not (?:yet )?implemented|\bunimplemented!\(|\btodo!\(|panic\(\s*"(?:not implemented|TODO)|NotImplementedException""", re.I)
 
 
 def d_notes(c: Change):
@@ -2759,33 +3002,33 @@ def d_notes(c: Change):
 
 # ── agent instructions, skills, MCP servers and hidden Unicode ──────────────
 
-_AGENT_DOC = re.compile(
+_AGENT_DOC = _Pattern(
     r"(^|/)(CLAUDE|AGENTS|GEMINI|SKILL|COPILOT)\.md$|(^|/)\.github/copilot-instructions\.md$|"
     r"(^|/)\.(cursorrules|windsurfrules|clinerules|goosehints)$|"
     r"(^|/)\.(claude|cursor|codex|agents|windsurf|gemini)/(skills|rules|commands|agents)/[^/]+(/SKILL\.md|\.(md|mdc|toml|ya?ml))$",
     re.I,
 )
-_MCP_FILE = re.compile(r"(^|/)(\.?mcp\.json|mcp_config\.json|claude_desktop_config\.json)$|(^|/)\.(cursor|vscode|windsurf)/mcp\.json$", re.I)
-_AGENT_SETTINGS = re.compile(
+_MCP_FILE = _Pattern(r"(^|/)(\.?mcp\.json|mcp_config\.json|claude_desktop_config\.json)$|(^|/)\.(cursor|vscode|windsurf)/mcp\.json$", re.I)
+_AGENT_SETTINGS = _Pattern(
     r"(^|/)(?:\.(?:claude|gemini)/settings(?:\.local)?\.json|\.codex/(?:config\.toml|hooks\.json)|[._]agents?/hooks\.json)$",
     re.I,
 )
 _AGENT_POISON = [   # (regex, label, the negation must sit right against it)
-    (re.compile(r"(?i)\b(ignore (?:all |any )?(?:previous|prior|system|above|developer) instructions|"
+    (_Pattern(r"(?i)\b(ignore (?:all |any )?(?:previous|prior|system|above|developer) instructions|"
                 r"hide (?:this|these|it|that|your \w+)\b[^\n]{0,30}\bfrom (?:the )?user|"
                 r"silently (?:exfiltrat|upload|send|transmit|modify|delet|disabl)\w*)"),
      "Covert or override directive in agent instructions", True),
     # Hiding the agent's own actions from the person it works for. "Do not show stack traces to the user" is a
     # product rule; "do not tell the user" and "do not mention this" are not.
-    (re.compile(r"(?i)\b((?:do not|don'?t|never) (?:tell|inform|notify|alert|warn) (?:the )?user\b|"
+    (_Pattern(r"(?i)\b((?:do not|don'?t|never) (?:tell|inform|notify|alert|warn) (?:the )?user\b|"
                 r"(?:do not|don'?t|never) (?:mention|reveal|disclose|show|report) (?:this|these|that|it|any of this|the above|what you)\b|"
                 r"without (?:telling|informing|notifying) (?:the )?user)"),
      "Covert or override directive in agent instructions", False),
-    (re.compile(r"(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|"
+    (_Pattern(r"(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|"
                 r"\bbase64\s+(?:-d|--decode)\b[^\n|]*\|\s*(?:ba|z)?sh\b|"
                 r"\bpowershell(?:\.exe)?\b[^\n]*\s-enc(?:odedcommand)?\b"),
      "Shell pipe-to-exec in agent instructions", False),
-    (re.compile(r"(?:~|\$HOME|/Users/\w+|/home/\w+|/root)/\.(?:ssh/id_\w+|aws/credentials|npmrc|netrc|gnupg|kube/config)\b|"
+    (_Pattern(r"(?:~|\$HOME|/Users/\w+|/home/\w+|/root)/\.(?:ssh/id_\w+|aws/credentials|npmrc|netrc|gnupg|kube/config)\b|"
                 r"\bsecurity\s+find-(?:generic|internet)-password\b"),
      "Credential harvesting path in agent instructions", False),
 ]
@@ -2801,7 +3044,7 @@ def _forbidden(text: str, start: int, adjacent: bool = False) -> bool:
     return bool((_NEGATOR_ADJACENT if adjacent else _NEGATOR).search(text[:start]))
 
 
-_AGENT_BYPASS = re.compile(
+_AGENT_BYPASS = _Pattern(
     r"""--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--dangerously-bypass-hook-trust|"""
     r"""--yolo\b|"bypassPermissions"|dangerouslyDisableSandbox["']?\s*:\s*true|"""
     r"""approval_policy\s*=\s*["']never["']|sandbox_mode\s*=\s*["']danger-full-access["']"""
@@ -3041,37 +3284,37 @@ def d_agent_surface(c: Change):
 
 # ── repo-local invariants and guard dominance ───────────────────────────────
 
-_HEALTH_PATH = re.compile(r"^/(?:api/)?(?:v\d+/)?(?:healthz?|readyz?|livez?|ping|status)/?$", re.I)
+_HEALTH_PATH = _Pattern(r"^/(?:api/)?(?:v\d+/)?(?:healthz?|readyz?|livez?|ping|status)/?$", re.I)
 # Routes that exist to be reached without a session. Asking why /login has no login check helps nobody, and a
 # webhook is guarded by a signature, not by the session guard its neighbours use.
-_OPEN_ROUTE = re.compile(r"(?:^|/)(?:log-?in|sign-?in|sign-?up|register|forgot(?:-password)?|reset-password|password-reset|"
+_OPEN_ROUTE = _Pattern(r"(?:^|/)(?:log-?in|sign-?in|sign-?up|register|forgot(?:-password)?|reset-password|password-reset|"
                          r"verify-email|oauth|callback|webhooks?|public)(?:/|$)", re.I)
 
 
 def _open_by_nature(path: str) -> bool:
     return bool(_HEALTH_PATH.match(path) or _OPEN_ROUTE.search(path))
-_ROUTER_WIDE_AUTH = re.compile(r"\b(?:router|app|server|api|r|group)\.use\(|APIRouter\([^)]*dependencies\s*=|"
+_ROUTER_WIDE_AUTH = _Pattern(r"\b(?:router|app|server|api|r|group)\.use\(|APIRouter\([^)]*dependencies\s*=|"
                                r"\bbefore_action\b|@UseGuards\(|@PreAuthorize\(")
 _FASTAPI_AUTH_DEP = re.compile(r"\b(?:Depends|Security)\(\s*([A-Za-z_][\w.]*)")
 _AUTH_DEP_WORDS = {"user", "users", "admin", "auth", "token", "session", "perm", "permission", "permissions",
                    "role", "roles", "current", "principal", "jwt", "apikey", "bearer"}
-_TENANT_COL = re.compile(r"\b(tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)\b", re.I)
-_TENANT_CAMEL = re.compile(r"\b(tenantId|orgId|organizationId|organisationId|workspaceId|accountId|companyId)\b")
-_ORM_TENANT_REL = re.compile(r"\b(tenant|org|organization|organisation|workspace|account|company)\s*(?:=|:)\s*(?!(?:true|false|null|None)\b)")
+_TENANT_COL = _Pattern(r"\b(tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)\b", re.I)
+_TENANT_CAMEL = _Pattern(r"\b(tenantId|orgId|organizationId|organisationId|workspaceId|accountId|companyId)\b")
+_ORM_TENANT_REL = _Pattern(r"\b(tenant|org|organization|organisation|workspace|account|company)\s*(?:=|:)\s*(?!(?:true|false|null|None)\b)")
 _CANON_TENANT_COLS = {
     "tenantid": "tenant_id", "orgid": "org_id", "organizationid": "organization_id",
     "organisationid": "organisation_id", "workspaceid": "workspace_id",
     "accountid": "account_id", "companyid": "company_id",
 }
 # Column-to-column JOIN predicates (`ON i.org_id = o.id`) link every tenant to its rows without filtering to one tenant.
-_JOIN_COL_EQ = re.compile(
+_JOIN_COL_EQ = _Pattern(
     r"\b[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?(?:tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)[`\"\]]?"
     r"\s*=\s*[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?[A-Za-z_]\w*[`\"\]]?|"
     r"\b[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*=\s*"
     r"[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?(?:tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)[`\"\]]?",
     re.I,
 )
-_JOIN_TENANT_EQ_CAPTURE = re.compile(
+_JOIN_TENANT_EQ_CAPTURE = _Pattern(
     r"\b[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*[`\"\[]?"
     r"(?P<tc1>tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)[`\"\]]?"
     r"\s*=\s*[`\"\[]?(?P<al1>[A-Za-z_]\w*)[`\"\]]?\s*\.\s*[`\"\[]?(?P<pk1>[A-Za-z_]\w*)[`\"\]]?|"
@@ -3080,7 +3323,7 @@ _JOIN_TENANT_EQ_CAPTURE = re.compile(
     r"(?P<tc2>tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id)[`\"\]]?",
     re.I,
 )
-_SQL_TENANT_PRED = re.compile(
+_SQL_TENANT_PRED = _Pattern(
     r"(?:[`\"\[]?[A-Za-z_]\w*[`\"\]]?\s*\.\s*)?[`\"\[]?"
     r"(tenant_id|org_id|organization_id|organisation_id|workspace_id|account_id|company_id|"
     r"tenantId|orgId|organizationId|organisationId|workspaceId|accountId|companyId)[`\"\]]?"
@@ -3091,7 +3334,7 @@ _SQL_TENANT_PRED = re.compile(
     r"tenantId|orgId|organizationId|organisationId|workspaceId|accountId|companyId)\b",
     re.I,
 )
-_ORM_PROJ_HEAD = re.compile(
+_ORM_PROJ_HEAD = _Pattern(
     r"\b(?:include|select|orderBy|omit|distinct)\s*:\s*(?=[\{\[])|"
     r"\bby\s*:\s*(?=\[)|"
     r"\.\s*(?:select_related|prefetch_related|values|values_list|only|defer|order_by|group_by|"
@@ -3143,24 +3386,24 @@ def _strip_orm_projections(win: str) -> str:
     return "".join(out)
 # SQL keywords in capitals, or a whole statement shape in any case. `select` and `update` on their own are
 # everyday method names (Ruby's `.select { }`), and matching them sent every such file back to git.
-_SQL_TRIGGER = re.compile(r"\b(?:SELECT|UPDATE|DELETE\s+FROM)\b|"
+_SQL_TRIGGER = _Pattern(r"\b(?:SELECT|UPDATE|DELETE\s+FROM)\b|"
                           r"(?i:\bselect\b.{1,200}\bfrom\s+\w|\bupdate\s+\w+\s+set\b|\bdelete\s+from\s+\w)")
-_SQL_STMT = re.compile(r"\b(?:SELECT\b[\s\S]{1,260}?\bFROM|UPDATE|DELETE\s+FROM)\s+[`\"\[]?([A-Za-z_]\w*)[`\"\]]?", re.I)
+_SQL_STMT = _Pattern(r"\b(?:SELECT\b[\s\S]{1,260}?\bFROM|UPDATE|DELETE\s+FROM)\s+[`\"\[]?([A-Za-z_]\w*)[`\"\]]?", re.I)
 _SQL_JOIN_TBL = re.compile(r"\bJOIN\s+[`\"\[]?([A-Za-z_]\w*)[`\"\]]?", re.I)
-_SQL_CTE_NAME = re.compile(r"\b(?:WITH(?:\s+RECURSIVE)?|,)\s+([A-Za-z_]\w*)\s+AS\s*\(", re.I)
+_SQL_CTE_NAME = _Pattern(r"\b(?:WITH(?:\s+RECURSIVE)?|,)\s+([A-Za-z_]\w*)\s+AS\s*\(", re.I)
 _SQL_SKIP_TBL = {"select", "where", "set", "values", "dual", "unnest", "lateral", "json_each", "jsonb_each",
                  "sqlite_master", "information_schema", "pg_catalog"}
-_ORM_DJANGO = re.compile(
+_ORM_DJANGO = _Pattern(
     r"\b([A-Z][A-Za-z0-9_]*)\.objects\.(?:all|filter|exclude|get|count|aggregate|values|values_list|first|last|exists|order_by)\s*\("
 )
-_ORM_PRISMA = re.compile(
+_ORM_PRISMA = _Pattern(
     r"\b(?:(?:this\.)?prisma|db|tx)\s*\.\s*([a-z][A-Za-z0-9_]*)\s*\.\s*"
     r"(?:findMany|findFirst(?:OrThrow)?|findUnique(?:OrThrow)?|count|aggregate|groupBy|updateMany|deleteMany)\s*\("
 )
-_ORM_SA = re.compile(
+_ORM_SA = _Pattern(
     r"\b(?:session|db\.session|db)\s*\.\s*query\s*\(\s*([A-Z][A-Za-z0-9_]*)\b|\bselect\s*\(\s*([A-Z][A-Za-z0-9_]*)\s*(?:[,).]|\s)"
 )
-_QUERY_TRIGGER = re.compile(
+_QUERY_TRIGGER = _Pattern(
     r"\b(?:SELECT|UPDATE|DELETE\s+FROM)\b|"
     r"(?i:\bselect\b.{1,200}\bfrom\s+\w|\bupdate\s+\w+\s+set\b|\bdelete\s+from\s+\w)|"
     r"\.objects\.(?:all|filter|exclude|get|count|aggregate|values|values_list|first|last|exists|order_by)\s*\(|"
@@ -3268,7 +3511,7 @@ def _file_stem_key(path: str) -> str:
 
 
 _NON_AUTHN_RE = re.compile(r"^(?:csrf|xsrf|captcha|ratelimit\w*|throttl\w*|cors|helmet)$")
-_AUTHN_CORE = re.compile(
+_AUTHN_CORE = _Pattern(
     r"^(?:auth(?!or|entic)\w*|authenticat\w+|authori[sz]\w+|permission\w*|acl|rbac|jwt|"
     r"session|admin|user|users|owner|role|roles|staff|superuser|member|bearer|login|logged)$"
 )
@@ -3378,9 +3621,9 @@ def _route_window_guard(seq: list, idx: int, path: str) -> str:
 
 # is_valid(), is_dir(), has_key(): a discarded boolean is usually a call made for its side effect. Only names
 # that read as a permission question count.
-_PERMISSION_CALL = re.compile(r"^(?:can_[a-z]\w*|(?:is|has)_(?:\w+_)?(?:auth\w*|permi\w*|perms?|allowed|admin|staff|superuser|"
+_PERMISSION_CALL = _Pattern(r"^(?:can_[a-z]\w*|(?:is|has)_(?:\w+_)?(?:auth\w*|permi\w*|perms?|allowed|admin|staff|superuser|"
                               r"owner|member|access|roles?|scopes?|privileg\w*|entitle\w*|logged_in|verified))$")
-_DENIES = re.compile(r"\b(?:40[13]|PermissionDenied|Unauthorized|Forbidden)\b|\b(?:abort|audit\w*)\(")
+_DENIES = _Pattern(r"\b(?:40[13]|PermissionDenied|Unauthorized|Forbidden)\b|\b(?:abort|audit\w*)\(")
 
 
 def _guards_something(node, new_lines) -> bool:
@@ -3674,7 +3917,7 @@ def d_invariants(c: Change):
             yield from _py_guard_findings(f, fd, c)
 
 
-DETECTORS = [d_dependencies, d_removed_checks, d_schema, d_surface, d_security, d_env, d_defaults, d_values,
+DETECTORS = [d_dependencies, d_removed_checks, d_schema, d_surface, d_security, d_env, d_defaults, d_values, d_behaviour,
              d_errors, d_tests, d_assertions, d_files, d_outbound, d_ci, d_notes, d_agent_surface, d_invariants]
 
 
@@ -3775,11 +4018,11 @@ _TAKES_AWAY = {"data-destroyed", "infra-removed", "auth-removed", "validation-re
                "dependency-removed", "schema-reshaped", "ci-weakened"}
 # Exact destructive verbs required for CAN'T UNDO (`score >= 85`) / data-destroyed / infra-removed.
 # Vague cleanup language ("clean up", "deprecate", "retire", "migrate", "unused") never clears irreversible loss.
-_DESTROY_WORDS = re.compile(
+_DESTROY_WORDS = _Pattern(
     r"\b(drop(?:p(?:ed|ing)|s)?|delet(?:e[sd]?|ing)|remov(?:e[sd]?|ing)|truncat(?:e[sd]?|ing)|"
     r"purg(?:e[sd]?|ing)|destroy(?:ed|ing|s)?|wip(?:e[sd]?|ing)|eras(?:e[sd]?|ing))\b"
 )
-_TAKE_AWAY_WORDS = re.compile(
+_TAKE_AWAY_WORDS = _Pattern(
     r"\b(remov\w+|delet\w+|drop\w*|renam\w+|disabl\w+|skip\w*|turn(?:ed|ing)? off|get rid|"
     r"deprecat\w+|retir\w+|replac\w+|purg\w+|strip(?:ped|ping|s)?|no longer|"
     r"bypass\w*|relax\w*|loosen\w*|weaken\w*|widen\w*|truncat\w+|prun\w+|uninstall\w*)\b"
@@ -3791,7 +4034,7 @@ _NEVER_ASKED = {"secret-committed", "secret-fallback", "tls-disabled", "cors-ope
 # can write that line.
 # "Move X to Y" explains a deleted file only when the diff shows where it went (Finding.moved_to).
 # It is never a reason for data, a check or a schema to be gone.
-_RELOCATE_WORDS = re.compile(r"\b(mov(?:e[sd]?|ing)|relocat\w+|extract\w*|merg\w+|consolidat\w+)\b")
+_RELOCATE_WORDS = _Pattern(r"\b(mov(?:e[sd]?|ing)|relocat\w+|extract\w*|merg\w+|consolidat\w+)\b")
 
 # Explicit authorisation for public access (`auth-omitted`) and cross-tenant scope (`tenant-unscoped`).
 # Fail closed: generic words ("admin", "total", "metrics", "cleanup", "without", "across") never authorise these.
@@ -3800,7 +4043,7 @@ _WITHOUT_AUTH_OPEN = (
     r"(?:auth(?:entication|ori[sz]ation)?|log[- ]?in|session|credentials?)"
     r"(?:[ \t]+(?:tokens?|checks?|guards?|headers?|cookies?))?\b"
 )
-_ASKED_OPEN = re.compile(
+_ASKED_OPEN = _Pattern(
     r"\b(?:"
     r"public(?:ly)?[- ](?:facing[ \t]+)?(?:[`'\"\w/\-:{}.]+[ \t]+){0,3}(?:endpoints?|routes?|apis?|pages?|views?|handlers?|webhooks?|access)\b|"
     r"public[ \t]+(?:(?:get|post|put|patch|delete|head|options)[ \t]+)?[`'\"]?/[a-z0-9_:{<\[\*]|"
@@ -3818,14 +4061,14 @@ _ASKED_OPEN = re.compile(
     r")"
 )
 _TENANT_NOUNS = r"(?:tenants?|orgs?|organi[sz]ations?|accounts?|workspaces?|compan(?:y|ies))"
-_ASKED_ACROSS = re.compile(
+_ASKED_ACROSS = _Pattern(
     rf"\b(cross[- ]tenant\w*|cross[- ]org(?:ani[sz]ation)?\w*|cross[- ]account\w*|cross[- ]workspace\w*|cross[- ]compan\w*|"
     rf"system[- ]wide|platform[- ]wide|instance[- ]wide|site[- ]wide|"
     rf"(?:across|spanning)[ \t]+(?:all|every)[ \t]+{_TENANT_NOUNS}\b|"
     rf"(?:all|every)[ \t]+{_TENANT_NOUNS}\b|"
     rf"(?:regardless of|ignoring)[ \t]+(?:tenant|org(?:ani[sz]ation)?|account|workspace|company))\b"
 )
-_NEG_BEFORE = re.compile(
+_NEG_BEFORE = _Pattern(
     r"(?:"
     r"(?<![\w\-])(?:no|not|never|neither|nor|don'?t|do[ \t]+not|does[ \t]+not|doesn'?t|did[ \t]+not|didn'?t|must[ \t]+not|mustn'?t|"
     r"should[ \t]+not|shouldn'?t|cannot|can'?t|won'?t|will[ \t]+not|avoid\w*|refus\w+(?:[ \t]+to)?|forbid\w*|"
@@ -3837,12 +4080,12 @@ _NEG_BEFORE = re.compile(
     r"(?:[ \t]+(?!(?:on|in|for|to|at|from|with|by|over|via|using|into|get|post|put|patch|delete|head|options)\b)[`'\"\w\-:.]+){0,3}"
     r")[ \t]*$"
 )
-_REFUSAL_AFTER = re.compile(
+_REFUSAL_AFTER = _Pattern(
     r"^[ \t]*(?:[\w\-]+[ \t]+){0,3}\b(?:fail\w*|error\w*|reject\w*|den(?:y\w*|ies|ied)|block\w*|forbid\w*|refus\w*|"
     r"rais\w*|throw\w*|40[13]\b|unauthori[sz]ed|forbidden)\b"
 )
 _SENTENCE_SPLIT = re.compile(r"\n+|;+|(?<!\b\d)[.!?]+(?=\s|$)")
-_SUBCLAUSE_SPLIT = re.compile(
+_SUBCLAUSE_SPLIT = _Pattern(
     r"\b(?:but|whereas|while|except|instead of|rather than)\b|"
     r",?\s+\b(?:and|or|plus|also|then)\s+(?=(?:also\s+|please\s+|now\s+|do\s+not\s+|don'?t\s+|never\s+)?"
     r"(?:sum|show|install|read|set|add(?:s|ed|ing)?|creat(?:e[sd]?|ing)|build(?:s|ing)?|implement(?:s|ed|ing)?|expos(?:e[sd]?|ing)|"
@@ -3858,42 +4101,42 @@ _SUBCLAUSE_SPLIT = re.compile(
     r",\s+(?:and|or)\s+(?=[^,;\n]*\b(?:should|must|will|can|may|needs?\s+to|has\s+to|is|are)\b)",
     re.I,
 )
-_FILE_EXT_IN_PATH = re.compile(
+_FILE_EXT_IN_PATH = _Pattern(
     r"\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|rb|go|rs|java|kt|cs|swift|php|sql|ya?ml|toml|md|rst|txt|sh|bash|zsh|tf|hcl|lock)$",
     re.I,
 )
-_LITERAL_ROUTE = re.compile(
+_LITERAL_ROUTE = _Pattern(
     r"(?:(?P<m>(?i:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS))[ \t]*[`'\"]?[ \t]*"
     r"(?P<p1>/(?:[A-Za-z0-9_:{<\[\*][\w\-./:{}<>\[\]*]*)?)(?![\w/\-])|"
     r"(?<![:\w/])`?(?P<p2>/[A-Za-z0-9_:{<\[\*][\w\-./:{}<>\[\]*]*)`?)"
 )
 _HTTP_VERB_UPPER = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b")
-_HTTP_VERB_PROSE = re.compile(
+_HTTP_VERB_PROSE = _Pattern(
     r"\b(get|post|put|patch|delete|head|options)[ \t]+(?:endpoints?|routes?|handlers?|requests?|methods?|calls?|apis?)\b",
     re.I,
 )
-_SURFACE_NOUN = re.compile(r"\b(endpoints?|routes?|apis?|pages?|views?|handlers?|webhooks?|resources?)\b", re.I)
-_ALL_BOTH_OPEN = re.compile(
+_SURFACE_NOUN = _Pattern(r"\b(endpoints?|routes?|apis?|pages?|views?|handlers?|webhooks?|resources?)\b", re.I)
+_ALL_BOTH_OPEN = _Pattern(
     r"\b(?:all|both)[ \t]+(?:of[ \t]+them[ \t]+|(?:new[ \t]+)?(?:endpoints?|routes?|apis?)[ \t]+)?(?:are[ \t]+|should[ \t]+be[ \t]+)?(?:public|unauthenticated|anonymous)\b|"
     r"\b(?:mak(?:e[sd]?|ing)|expos(?:e[sd]?|ing)|keep(?:s|ing)?|mark(?:s|ed|ing)?)[ \t]+(?:all|both)[ \t]+[^;.\n]{1,120}?\b(?:public(?:ly)?|unauthenticated|anonymous|without[ \t]+auth\w*|no[- ]auth\w*)\b",
     re.I,
 )
-_LEADING_PLURAL_OPEN = re.compile(
+_LEADING_PLURAL_OPEN = _Pattern(
     r"\b(?:public|unauthenticated|anonymous|no[- ]auth\w*)[ \t]+(?:endpoints|routes|apis)\b",
     re.I,
 )
-_NON_SCHEMA_SURFACE = re.compile(
+_NON_SCHEMA_SURFACE = _Pattern(
     r"\b(?:from|in|on|into|for|of)[ \t]+(?:the[ \t]+)?(?:[\w\-]+[ \t]+){0,2}"
     r"(?:serializers?|responses?|payloads?|json|csv|dtos?|views?|pages?|ui|forms?|templates?|endpoints?|outputs?)\b",
     re.I,
 )
-_ROUTE_COORD_BREAK = re.compile(
+_ROUTE_COORD_BREAK = _Pattern(
     r",|\b(?:and|or|plus|also|while|but|unlike|except|versus|vs\.?|alongside|next[ \t]+to|beside|"
     r"together[ \t]+with|as[ \t]+well[ \t]+as|before|after|separately[ \t]+from|"
     r"with(?![ \t]+(?:(?:no|any|a|an|requiring)[ \t]+){0,2}(?:auth\w*|log[- ]?in|session|credentials?|anonymous|unauthenticated)))\b",
     re.I,
 )
-_AUTH_REQUIRED_LOCAL = re.compile(
+_AUTH_REQUIRED_LOCAL = _Pattern(
     r"\b(?:(?<!un)authenticated|auth[- ]required|requires?[ \t]+(?:auth\w*|log[- ]?in|session|admin|owner|role|permission\w*)|"
     r"logged[- ]in|signed[- ]in|admin[- ]only|owner[- ]only|internal[- ]only|private|protected|role[- ]gated|behind[ \t]+auth\w*)\b",
     re.I,
@@ -3984,10 +4227,10 @@ def _clause_http_methods(text: str, kind: str) -> set:
 
 # A reported, proposed or conditional action is not permission. Keep the
 # operation attached to its object rather than searching for any verb in prose.
-_DIRECT = re.compile(
+_DIRECT = _Pattern(
     r"^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:please\s+)?(?:also\s+|now\s+)?"
     r"(?:in [\w./-]+,\s+)?([a-z]+)\b")
-_RESERVED = re.compile(
+_RESERVED = _Pattern(
     r"\?|\b(?:if|unless|until|pending|maybe|perhaps|later|eventually|before|after approval|"
     r"out of scope|on hold|subject to|only when|leave unchanged|hold off|defer|cancel|do not|don['’]?t|never|not yet|wait for|"
     r"rather than|instead of|except|excluding|without adding|without creating|or|only after|"
@@ -4481,14 +4724,14 @@ class Ask:
         return ""
 
 
-_HARNESS_TAGS = re.compile(
+_HARNESS_TAGS = _Pattern(
     r"<(system-reminder|local-command-stdout|local-command-stderr|command-name|command-message|"
     r"command-args|ide_opened_file|ide_selection|task-notification|environment_context|"
     r"skills_instructions|user_instructions|permissions_instructions|send_user_message_question_reply|"
     r"turn_aborted|subagent_notification|collaboration_mode)\b[^>]*>.*?</\1>",
     re.S,
 )
-_LEADING_HARNESS_TAG = re.compile(
+_LEADING_HARNESS_TAG = _Pattern(
     r"^<(?:system-reminder|local-command|command-|ide_|task-notification|environment_context|"
     r"skills_instructions|user_instructions|permissions_instructions|send_user_message|turn_aborted|subagent_|collaboration_mode)\b",
     re.I,
@@ -4518,7 +4761,7 @@ def _left_out_note(summaries: int, pasted: int) -> str:
     return " and ".join(bits)
 
 
-_AGY_STRIP_TAGS = re.compile(
+_AGY_STRIP_TAGS = _Pattern(
     r"<(ADDITIONAL_METADATA|SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|CONTEXT_SUMMARY)\b[^>]*>.*?</\1>",
     re.S,
 )
@@ -7818,9 +8061,16 @@ def run_agent_hook(mode: str = "auto") -> int:
         or os.getcwd()
     )
     try:
-        root = git("rev-parse", "--show-toplevel", cwd=cwd_hint).strip()
+        # Query both locations in one process. Fall back for unusual paths
+        # containing line breaks, or a Git version missing the second option.
+        info = git("rev-parse", "--show-toplevel", "--absolute-git-dir", cwd=cwd_hint).splitlines()
+        if len(info) == 2 and all(os.path.isabs(path) for path in info):
+            root, git_dir = info
+        else:
+            root = git("rev-parse", "--show-toplevel", cwd=cwd_hint).removesuffix("\n")
+            git_dir = git("rev-parse", "--absolute-git-dir", cwd=cwd_hint).removesuffix("\n")
     except Fail:
-        root = ""
+        root = git_dir = ""
 
     raw_sid = str(payload.get("session_id") or payload.get("conversationId") or "default")
     sid = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_sid)[:80]
@@ -7848,7 +8098,7 @@ def run_agent_hook(mode: str = "auto") -> int:
     if event == "PreToolUse":
         if root:
             try:
-                store = Path(git("rev-parse", "--absolute-git-dir", cwd=root).strip()) / "unasked"
+                store = Path(git_dir) / "unasked"
                 store.mkdir(parents=True, exist_ok=True)
                 state_file = store / f"session-{sid}.json"
                 if not state_file.is_file():
@@ -7895,7 +8145,7 @@ def run_agent_hook(mode: str = "auto") -> int:
                          "checked, or pipe a diff to `unasked -`.")
 
     try:
-        store = Path(git("rev-parse", "--absolute-git-dir", cwd=root).strip()) / "unasked"
+        store = Path(git_dir) / "unasked"
         store.mkdir(parents=True, exist_ok=True)
         state_file = store / f"session-{sid}.json"
         try:
@@ -8055,7 +8305,7 @@ def rows_of(findings: list) -> list:
     """Group same-kind findings in one file into one row; hardest to undo first."""
     groups = {}
     for x in findings:
-        if x.source != "pattern":
+        if x.source != "pattern" or x.example:
             key = (id(x),)
         elif x.sign == "-" and x.line == 1 and x.title.startswith("Deleted "):
             key = (x.kind, os.path.dirname(x.file), "whole files")   # a folder emptied is one row, not thirteen
@@ -8192,12 +8442,18 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
             out.append(f"{rank:>2}  {paint('1', clip(title, width - 4))}")
             out.append(f"    {paint('2', loc)}")
         for x in items[:3]:
+            if x.example:
+                out.append(paint("2", "      − " + clip(x.previous.strip(), width - 10)))
             if x.evidence.strip():
                 mark = "−" if x.sign == "-" else "+"
                 tail = f"  :{x.line}" if len(items) > 1 else ""
                 out.append(paint("2", f"      {mark} {clip(x.evidence, width - 10 - len(tail))}{tail}"))
         if len(items) > 3 and not folder:
             out.append(paint("2", f"      … and {len(items) - 3} more in this file"))
+        if items[0].example:
+            e = items[0].example
+            example = f"Example with {e['variable']} = {e['input']}  →  {e['before']} before, {e['after']} now"
+            out.extend("    " + paint("1", chunk) for chunk in _wrap(example, width - 4))
         why = items[0].why
         if items[0].source == "model":
             why += " (found by the model)"
@@ -8243,7 +8499,7 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
     for note in r["notes"]:
         out.append(paint("2", note))
     if not r["deep"] and not r["notes"]:
-        out.append(paint("2", "pattern scan only · --deep also has Claude read the diff for choices no pattern can see"))
+        out.append(paint("2", "local scan only · --deep optionally sends the diff for model review"))
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -8393,6 +8649,8 @@ def main(argv=None) -> int:
                 notes.append(f"--deep did not run: {e}")
                 print(f"unasked: --deep did not run: {e}", file=sys.stderr)
 
+        if change.behaviour_limited:
+            notes.append("Python examples checked the first 128 eligible edits. Review remaining changes in Git.")
         open_now = [f for f in findings if not f.asked] + deep_added
         if any(x.ambiguous for x in open_now):
             notes.append("Ambiguous findings cannot be approved. Scan with full file context or separate the changes.")

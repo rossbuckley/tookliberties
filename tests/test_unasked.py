@@ -4687,7 +4687,10 @@ class ExplicitReview(unittest.TestCase):
         self.assertEqual(hosts, ["New outbound host: hooks.service.net"])
 
     def test_empty_or_fully_covered_scan_warns_in_text_and_json(self):
-        for repo, args in [(Repo({"math.py": "rate = x * 1.2\n"}, {"math.py": "rate = x / 0.8\n"}), []),
+        changed = Repo({"math.py": "rate = x * 1.2\n"}, {"math.py": "rate = x / 0.8\n"}).scan()
+        self.assertIn("behaviour-changed", kinds(changed))
+        self.assertIsNone(changed["coverage_warning"])
+        for repo, args in [(Repo({"math.py": "rate = price(x)\n"}, {"math.py": "rate = quote(x)\n"}), []),
                            (Repo({}, {"migrations/create.sql": "CREATE TABLE abc(id INT);\n"}),
                             ["--ask", "Create the abc table."])]:
             result = repo.scan(*args)

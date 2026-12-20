@@ -1,30 +1,45 @@
-# Two weeks with Unasked
+# Would you keep Unasked?
 
-Try Unasked 0.3.5 during ordinary AI-assisted development. Keep your existing review and test process. Participation is voluntary. You can stop at any time. Share counts and timings only with your organiser. Keep code, customer information, filenames, prompts and transcripts private.
+A two-week trial of Unasked 0.4.0 on ordinary AI-assisted changes. Participation is voluntary. Stop at any time. Keep your source, prompts, transcripts, paths and customer information private. Return only anonymous totals to the organiser. There is no telemetry.
+
+## Invitation for the organiser to send
+
+> Would you try Unasked during two weeks of normal AI-assisted development? It scans a Git diff locally and highlights decisions to check. I want to know what it misses, where it wastes your time and whether you would choose to keep it. You will compare it with your usual Git review and send back counts and timings only. Please use only a repository you have permission to review. You can withdraw at any time.
 
 ## Day 1
 
-Use the [installation instructions](../README.md#quick-start). Check `unasked --version`. Choose a repository you are allowed to review. Start with manual scans, without installing any hooks. Leave model analysis off.
+Time [installation](../README.md#quick-start) and confirm `unasked --version` reports 0.4.0. Start with manual scans. Leave hooks and model analysis off. Don't change your testing or merge policy. Check only files you intend to stage.
 
-## Days 1–14
+## Week one
 
-Use comparable real tasks. Alternate which tool you open first. For the first task, start with Git. For the next, start with Unasked. Repeat.
+The organiser assigns an anonymous ID and starting tool. Alternate which tool comes first on comparable tasks. Aim for at least two tasks starting with each tool, with similar change size, language and risk.
 
-1. Start a timer once the change is ready. Review with either `git diff HEAD` or `unasked --no-session --ask "your original task"`. For a fair comparison, use tracked changes or stage the intended files and compare `git diff --cached` with `unasked --staged --no-session --ask "your original task"`.
-2. Stop the timer when you have your first list of concerns. Record the time, then use the other tool as a cross-check. Complete normal tests and review before accepting anything.
-3. Count each distinct unintended change once. Record which tool surfaced it first. Confirm it against the original task. Count inaccurate warnings separately. Record anything missed by both tools that you found later.
-4. If you voluntarily try a hook in a permitted repository, run `unasked --doctor` and record any interruptions. Record wrong approvals or scans presented as complete despite skipped files immediately. Stop using that gate until reviewed.
+1. Stage the intended changes. Record the original task privately. Start the timer when the change is ready.
+2. **Git first** — use your usual Git workflow, including `git diff --cached`, file summaries and search. **Unasked first** — start with `unasked --staged --no-session --all` and then review the full Git diff. You may provide the original task via `--ask-file` from a private, untracked file outside the repository. Avoid putting sensitive prompts in shell history.
+3. Write down your initial concerns and time to first concern. Stop the review timer when you would normally be ready to decide. Keep test execution time separate. Record full review seconds, including time spent checking warnings.
+4. For Git-first tasks, now cross-check with Unasked. Count a discovery only if Git review missed a distinct change and you confirm it was unintended against the original request. Keep Git-first and Unasked-first misses separate. Confirm with a second reviewer where possible without identifying the tool that raised it. Record discoveries from tests, other people or later work that both missed.
+5. Keep a tally of misleading warnings and interruptions. Report any wrong approval, wrongful suppression or falsely complete scan immediately. Stop relying on that gate.
 
-Copy one row per task into a private note.
+An example uses made-up inputs. Verify the input is possible for your application. Count a misleading example as an inaccurate warning. Do not count an unsupported expression as a successful check.
 
-| Day | Anonymous ID | First tool | Changed lines | First review seconds | Unintended changes first found by Git | First found by Unasked | Missed by both | Inaccurate warnings | Hook interruptions |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| | | | | | | | | | |
+## Week two
 
-## Day 14
+Use Unasked only if you choose to. Record whether you used it voluntarily and kept it installed. Would you recommend it to a colleague? Give one reason, without source details. No usage reminders during this week.
 
-Report whether you chose to keep Unasked installed and used it voluntarily in week two. Give one reason why. Report any incorrect approval or falsely complete scan separately. Send only the anonymous summary to the organiser.
+## Anonymous return
 
-## Organiser
+Send a single row using [the CSV header](trial-summary.csv). Enter seconds for installation and the median full review seconds for each starting tool. Use the following fields.
 
-Invite 20 independent developers. Assign random participant IDs and have half start with each tool. Record installation time, withdrawals and missing responses. Compare each participant’s median first-review time on comparable changes for each tool. Report the median of the individual percentage differences, the number with paired data, and counts of confirmed discoveries, misses and interruptions. Report retention out of all 20 invitees and separately out of those who started. Treat unknown outcomes as unknown. This small pilot cannot establish universal detection rates.
+- `id` is the anonymous code supplied by the organiser. `status` is started, complete, withdrew or unknown.
+- `git_n` and `unasked_n` count comparable tasks for each starting tool. `git_misses` and `unasked_misses` count confirmed unintended changes missed by the corresponding first review.
+- `discoveries` counts confirmed Unasked discoveries on Git-first tasks. Record each change once.
+- `warnings`, `wrong_warnings`, `interruptions`, `wrong_clearances` and `missed_by_both` are counts. Include bad approvals and exclusions in wrong clearances.
+- `kept`, `voluntary` and `recommend` take yes, no or unknown. Leave unmeasured numeric fields blank.
+
+## Organiser protocol
+
+Assign 20 independent invitees random IDs. Randomly allocate ten to start with each tool. Keep the contact list separate. Log withdrawals, installation time and missing responses. Never commit completed forms or contact details. The invitation and blank header may be shared.
+
+Set the thresholds before collecting feedback. Count retention only when both kept and voluntary are yes. Use all 20 invitees as the denominator. Report unknowns separately. Target 15 retained, 10 reporting a confirmed discovery and 15 willing to recommend. For at least 15 paired respondents with two comparable tasks per tool, compute each person's percentage time saved as 100 × (Git median − Unasked median) / Git median. Target a median saving of at least 30% without increasing confirmed misses per task. Report the number of warnings, fraction judged accurate, interruptions and unmatched tasks. Any wrong clearance stops rollout pending investigation.
+
+Treat incomplete evidence as unresolved. This pilot can identify practical problems and measure voluntary use. It cannot establish universal detection rates or guarantee safety.

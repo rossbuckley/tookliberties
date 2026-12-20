@@ -50,8 +50,8 @@ No wall of style suggestions. No need to ask another model to read the whole dif
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.5/unasked
-  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.3.5/SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.4.0/unasked
+  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.4.0/SHA256SUMS
   shasum -a 256 -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
   install -m 755 unasked "$HOME/.local/bin/unasked"
@@ -79,6 +79,21 @@ The scanner looks for explicit instructions. “Install lodash” requests that 
 
 > [!IMPORTANT]
 > From 0.3.5, approvals include the surrounding code. Decisions approved with 0.3.4 or earlier need a fresh review. See [how approval IDs work](docs/REFERENCE.md#how-it-decides).
+
+## See a changed result
+
+You ask for a label update. The patch also changes a calculation. An isolated Python edit can produce this review item.
+
+```text
+Calculation changed for price                         billing.py:8
+  − price = cost * 1.2
+  + price = cost / 0.8
+Example with cost = 100  →  120.0 before, 125.0 now
+```
+
+That example gives you a test case. Check whether 100 is a valid input and which result is intended. If the calculation is out of scope, ask the agent to restore that line while preserving the label update. Review the new diff. For an intentional result, record a test and [approve the exact finding](docs/REFERENCE.md#how-it-decides) if appropriate.
+
+The local scanner uses synthetic inputs and a small set of Python operations. It never runs project functions to produce examples. It cannot establish which inputs occur in production. See the [supported cases and limits](docs/REFERENCE.md#behaviour-examples) or [try the two-week comparison](docs/TRIAL.md).
 
 ## What it catches
 
@@ -161,7 +176,8 @@ We publish the misses as well as the wins. The following are **beta evaluation r
 | Guard refusals, v0.3.1 → v0.3.3 | 837 → 216 (74% fewer) |
 | Separate held-out actions | 1,281; 6 refused |
 | Synthetic credential cases | 37/46 detected; 0/34 false alarms |
-| Regression suite at v0.3.4 | 175 tests passing on Python 3.9 and 3.14 |
+| Python expression examples | 16/16 original cases and 20/20 extra changes surfaced. 0/12 controls flagged. |
+| Regression suite at v0.3.5 | 187 tests passing on Python 3.9 and 3.14 |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 
