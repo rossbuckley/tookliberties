@@ -22,6 +22,8 @@ One file, Python 3.9+ and Git. Follow the [verified installation steps](../READM
 
 Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see below), `--approve RANK|id:ID …` (record an approval), `--setup` / `--install-hook claude|codex|antigravity|pre-commit|pre-push|github|all` (agent skills and active guard hooks), `-n 10` (rows shown), `--all`, `--json`, `--fail-on cant|hard|costly|easy` (exit 1 for CI), `--no-session`.
 
+**No open findings.** The terminal shows a limited coverage warning even when all findings were requested or approved. JSON returns the same message in `coverage_warning` when `decisions` is empty and returns `null` otherwise. A zero exit code does not establish that behaviour is unchanged. Check the diff and run tests for calculations, boundaries, ordering and error handling.
+
 **Incomplete scans.** If Unasked skips untracked files (over 1,000,000 bytes, symbolic links, unsupported paths or read errors), it lists the paths and reasons, retains other results and exits 2. JSON includes a `skipped` array. A skipped file prevents fallback to the last commit and prevents approval. A large file you intend to commit can be staged and reviewed with `unasked --staged`.
 
 Try it on a planted example: `./demo.sh`, then run the command it prints.
@@ -35,15 +37,15 @@ Try it on a planted example: `./demo.sh`, then run the command it prints.
 
 Moved and reformatted code is ignored, as are lockfiles, regular docs and vendored code.
 
-**What counts as asked.** The ask comes from `--ask`, from your own messages in the latest Claude Code, Codex or Antigravity session for the directory, or from the pull request title and description in GitHub Actions (the header says which, and quotes it). A decision is dropped only when a single non-negated clause of the ask authorises that exact operation. The following rules keep that from hiding things:
+**What counts as asked.** Unasked checks the instruction you supply with `--ask` or recover from a supported local session. To set a finding aside, it looks for a direct instruction with an action and a matching target in the same clause. “Install lodash” requests that package. “What is lodash?”, “Document lodash” and “Install lodash only if approved” leave the decision open. Some ambiguous requests keep all findings open, including a direct instruction next to a question or negation. Use `--all` to inspect the classification.
 
 - Naming a thing never clears its removal, an unrelated sibling route, or an omitted guard. Asking for `GET /api/invoices/export` never clears `POST /api/invoices/export-tokens`; "Add export to the reports page" or "clean up legacy schema" never excuses dropping a column of `reports` (which requires both an explicit destructive verb and the exact table/column target, and stays visible in an explicit summary line even when requested); "Add `/api/invoices/export`" does not excuse omitting `requireAuth` unless the ask explicitly marks that route public or unauthenticated; and a query without its tenant filter is cleared only when the ask explicitly requests cross-tenant scope (e.g. "across all organizations") for that resource — generic words like "admin", "total" or "metrics" never imply authorisation.
-- Asking for a knob does not choose its value. "Add a cache TTL" leaves `ttl = 86400` on the list; "a TTL of 86400" clears it. The value can also be placed by the function it sits in, or by a file whose name says what it holds: "change the preview_limit ceiling from 8 to 15" clears `max_rows = 15` inside `preview_limit()`, but "change the preview_limit ceiling" alone does not.
+- Asking for a knob does not choose its value. "Add a cache TTL" leaves `ttl = 86400` on the list; "Set the TTL to 86400" clears it. The value can also be placed by the function it sits in, or by a file whose name says what it holds: "change the preview_limit ceiling from 8 to 15" clears `max_rows = 15` inside `preview_limit()`, but "change the preview_limit ceiling" alone does not.
 - Credentials, secret fallbacks, disabled TLS, open CORS, widened access, disabled auth, risky constructs, defeated guards, hidden Unicode, poisoned agent instructions and MCP servers given the whole machine are never cleared: not by a keyword, not by the model, and not by an approval. You see them even if you asked for them. One exception: a bearer value in a log that is built from words looks the same whether it is a test fixture or a passphrase, so it is shown as a *possible* credential, hard to undo, which a keyword or the model still cannot clear but a person can approve.
 - Recognised credentials are redacted in output. Findings, `--json`, gate messages, hook messages and the ask as it is echoed back show the first three characters of any credential unasked recognises, and `--deep` sends the diff and the ask (and `--show-prompt` prints them) with those values cut the same way and private key bodies left out. An `--approve` reason, which is committed in `.unasked-approved`, also has any random-looking run cut, since a token pasted into a note has nothing around it that says it is one. The tests check this at each boundary: a stand-in `claude` CLI, stand-in Anthropic, OpenAI and Gemini endpoints, the report, `--json`, the gate, `.unasked-approved`, and the `PreToolUse` and `Stop` hooks.
 - A removed auth check is cleared only when the ask names that check and says to remove it. "Move X to Y" excuses a deleted file only when the diff shows a file of the same name added elsewhere.
 - A comment, README line or other route that mentions a removed thing does not count as it still being there.
-- A pull request description is written by whoever made the change, so as an ask it clears only costly and easy decisions. Anything in the top two tiers stays listed until it is fixed or approved.
+- Pull request titles and descriptions provide context only. The author of a change cannot clear findings through the PR description.
 
 When unsure, it shows the decision. A false alarm costs a glance; a wrongly hidden one is the thing this tool exists to prevent.
 
@@ -55,7 +57,9 @@ For automatically recovered session asks, only words you typed count. Text paste
 
 When `--fail-on` blocks a change, its suggested command selects exact IDs and preserves the revision or staging scope. If any selected finding disappears, the command stops before recording approvals. Review the findings again. In a fresh checkout, the same command can ratify existing approvals from files or commit trailers locally without editing tracked files. Model findings require a separate review with `--deep`.
 
-Unique findings keep their IDs across line moves. Their IDs use the finding kind, file and evidence with recognised credentials replaced by short fingerprints. When the same evidence occurs more than once, Unasked uses the visible enclosing names, route and side of the diff to distinguish occurrences. Older unscoped approvals do not apply to repeated findings. If the diff still leaves multiple occurrences indistinguishable, JSON marks them `ambiguous`, and both rank and ID approval are refused. Separate the changes and review them again.
+**Upgrading from 0.3.4 or earlier.** Old approval IDs and trailers lack reliable ownership information. They will no longer hide decisions. Review each reopened decision before approving it again. Use the full new ID.
+
+The ID includes the finding kind, path, evidence, side of the change, route and detected enclosing names. Recognised credentials are replaced by short fingerprints. Moving the same setting from one class to another changes the ID even when only one occurrence exists. Adding blank lines above it preserves the ID. Unasked requests surrounding file context from Git for modified files. Scope detection uses visible definitions, indentation and configuration keys. It can miss unconventional layouts. Indistinguishable findings and indented lines with incomplete enclosing context are marked `ambiguous` and cannot be approved. Review the full file before accepting a decision.
 
 An approval is a line of text, and the tool cannot tell who wrote it. So:
 
@@ -79,9 +83,8 @@ The local hooks never run a working copy. `--install-hook` copies this file into
 
 Patterns cannot see that totals are now rounded to two decimals, or that pagination order quietly changed. `--deep` hands the ask, the pattern findings and the diff to a model and merges what comes back. It goes through the `claude` CLI when that is installed. With `--api`, or when there is no `claude` CLI, it calls a provider directly over HTTPS using whichever of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` is set, in that order; `--model anthropic:<id>` (or `openai:`, `gemini:`) picks one explicitly. The defaults are `claude-opus-5-5`, `gpt-6.1-sol` and `gemini-3.8-flash`. The Anthropic call lets the API retry a declined request on its recommended fallback model. The model's answer is checked before it is believed:
 
-- every finding must quote a line that is really in the diff, or it is dropped;
-- "this was asked for" must quote words that are really in the ask, and those words pass the same rules as above: a removal needs words that ask for removal, a chosen knob needs its value in the quote, and the security kinds are never cleared;
-- the model cannot dismiss anything in the top two tiers.
+- Extra model findings must quote a line in the diff.
+- A model may add concerns. It cannot approve, dismiss or mark an existing finding as requested. The JSON field `dismissed` remains an empty array for compatibility.
 
 `--show-prompt` prints exactly what would be sent, and sends nothing. Without `--deep` nothing leaves your machine. If the model call fails, you still get the pattern scan and a note saying so.
 
