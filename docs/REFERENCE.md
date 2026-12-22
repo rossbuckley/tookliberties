@@ -77,7 +77,32 @@ The local hooks never run a working copy. `--install-hook` copies this file into
 
 `unasked --setup` installs a `SKILL.md` into `~/.agents/skills/unasked`, which Codex, Cursor, Gemini CLI, Copilot CLI, Windsurf / Devin Desktop and OpenClaw read themselves. For the tools that do not, it adds a link (Claude Code) or a copy (Antigravity, Hermes) in their own skills folder; Hermes gets a copy because it edits skills where it finds them. It leaves alone anything of the same name that is not its own, and clears away links an earlier version left where they are not needed. `--uninstall-setup` removes what it added. The folder locations were checked against each tool's documentation in November 2026.
 
-**How the ranking works.** Each kind has a score in the `KINDS` table at the top of the file, with the reason it is hard or easy to reverse. Four tiers: can't undo (data destroyed, credentials committed, cloud resources removed), hard (contracts others build on, security exposure, omitted sibling or tenant guards, poisoned agent instructions), costly (dependencies, infrastructure, silent failures), easy (a one-line change). The top tier is kept for things a revert does not bring back. Edit the table if your team weighs things differently.
+**How the ranking works.** Each kind has a score in the `KINDS` table at the top of the file, with the reason it is hard or easy to reverse. Four tiers: can't undo (data destroyed, credentials committed, cloud resources removed), hard (contracts others build on, security exposure, omitted sibling or tenant guards, changed or poisoned agent instructions), costly (dependencies, infrastructure, silent failures), easy (a one-line change). The top tier is kept for things a revert does not bring back. Edit the table if your team weighs things differently.
+
+**Numbers in tests.** Zero initialisers and plain numbers in test code are not reported as guessed defaults or changed values. Test code means a test file by its path or name, or an item under `#[cfg(test)]` in a Rust file, read from the whole file so that production code above and below the module is still checked. `#[cfg(not(test))]` and `#[cfg(any(test, …))]` are production. When the boundary cannot be worked out, for example in a diff on stdin that does not show the attribute, the number is reported. Changing an existing production value to zero is reported.
+
+**Credentials in tests.** A value with the shape of a real key, token or private key is reported in tests too, because secret scanners and push protection match it there. Like any credential finding it cannot be approved: build a made-up key from pieces instead. In test files, names alone (`password = "hunter2hunter2"`) are not enough. A word like `FAKE` inside a well-formed `sk_live_` key does not clear it.
+
+## Receipts
+
+An opt-in log of what scans caught and what became of it, so that precision can be measured instead of remembered. It is off unless you turn it on:
+
+| | |
+| --- | --- |
+| `UNASKED_RECEIPTS=1` | record every scan, by hand or from a hook, to `~/.local/share/unasked/receipts.jsonl` |
+| `UNASKED_RECEIPTS_PATH=PATH` | record to this file instead |
+| `--receipts`, `--receipts-path PATH` | the same for one command |
+| `UNASKED_RECEIPTS=0` | off, whatever else is set |
+| `unasked --receipts-summary` | runs, catches by risk and category, fixes, and the last ten catches not tagged as noise |
+| `unasked --tag-receipt ID real` or `noise` | say whether a catch was worth it; the last tag wins |
+
+Desktop apps often start agents without your shell's variables. Install a hook while receipts are on, `unasked --install-hook all --receipts`, and the setting is written into the hook itself. Hooks installed by an earlier version run a pinned copy that knows nothing of receipts: reinstall them.
+
+The file is append-only JSON lines, readable only by you. There is one `run` row per scan, and a `finding` row when a finding first appears and when its status changes, so a decision scanned forty times is one catch. A finding the ask covers is not a catch. Snippets are redacted the same way as the report: a recognised credential is cut to its first three characters before anything is written. A path inside the scanned repository is refused, and a ledger that cannot be written prints one line on stderr and changes nothing else. A diff on stdin has no repository and is not recorded.
+
+The statuses are `open`, `approved` and `resolved_without_approval`. A finding is not resolved just because a scan did not mention it: committing a change, or scanning a narrower range, does that too. The scan has to be of the same checkout and branch, and either the flagged line is gone from the working tree (or the removed line is back), or the same version of the scanner read the line again and no longer objected.
+
+What it cannot tell: a value edited from 256 to 512 counts as one catch resolved and a new one opened; a file renamed in a commit no scan covered looks like its lines went away; and work merged to another branch before it was fixed stays open. It says that the code changed, not who changed it or why.
 
 ## Behaviour examples
 

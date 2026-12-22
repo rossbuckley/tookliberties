@@ -6,7 +6,7 @@
 
 **See the decisions your coding agent made that you never asked for.**
 
-[![Release](https://img.shields.io/github/v/release/rossbuckley1990-hash/unasked?style=flat-square)](https://github.com/rossbuckley1990-hash/unasked/releases/latest) [![Tests](https://github.com/rossbuckley1990-hash/unasked/actions/workflows/tests.yml/badge.svg)](https://github.com/rossbuckley1990-hash/unasked/actions/workflows/tests.yml) [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square)](#quick-start) [![License](https://img.shields.io/github/license/rossbuckley1990-hash/unasked?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/rossbuckley/unasked?style=flat-square)](https://github.com/rossbuckley/unasked/releases/latest) [![Tests](https://github.com/rossbuckley/unasked/actions/workflows/tests.yml/badge.svg)](https://github.com/rossbuckley/unasked/actions/workflows/tests.yml) [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square)](#quick-start) [![License](https://img.shields.io/github/license/rossbuckley/unasked?style=flat-square)](LICENSE)
 
 One file. Zero third-party dependencies. No account or API key for the core scan.
 
@@ -50,8 +50,8 @@ No wall of style suggestions. No need to ask another model to read the whole dif
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.4.0/unasked
-  curl -fsSLO https://github.com/rossbuckley1990-hash/unasked/releases/download/v0.4.0/SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley/unasked/releases/download/v0.4.0/unasked
+  curl -fsSLO https://github.com/rossbuckley/unasked/releases/download/v0.4.0/SHA256SUMS
   shasum -a 256 -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
   install -m 755 unasked "$HOME/.local/bin/unasked"
@@ -59,7 +59,7 @@ No wall of style suggestions. No need to ask another model to read the whole dif
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The example pins the current beta release and checks its published checksum before making it executable. Alternatively, get the file from [Releases](https://github.com/rossbuckley1990-hash/unasked/releases/latest). Add the PATH line to your shell profile if needed.
+The example pins the current beta release and checks its published checksum before making it executable. Alternatively, get the file from [Releases](https://github.com/rossbuckley/unasked/releases/latest). Add the PATH line to your shell profile if needed.
 
 **2. Run it** inside a Git repository with agent-generated changes.
 
@@ -100,7 +100,7 @@ The local scanner uses synthetic inputs and a small set of Python operations. It
 | Risk | Example |
 | :--- | :--- |
 | 🔴 **Can’t undo** | Dropped data, exposed credentials, removed cloud resources |
-| 🟠 **Hard to undo** | Removed auth checks, missing tenant filters, broken public interfaces, poisoned agent instructions |
+| 🟠 **Hard to undo** | Removed auth checks, missing tenant filters, broken public interfaces, changed or poisoned agent instructions |
 | 🟡 **Costly to undo** | Dependency changes, weakened tests or CI, new infrastructure, silent failures |
 | ⚪ **Easy to undo** | Guessed defaults, timeouts, retries and other small decisions |
 
@@ -147,6 +147,7 @@ Run `unasked --doctor` after installation. If a GitHub workflow already differs,
 | A commit range | `unasked A..B` |
 | Every finding | `unasked --all` |
 | Machine-readable results | `unasked --json` |
+| What past scans caught, and what became of it | [`unasked --receipts-summary`](docs/REFERENCE.md#receipts) |
 | Fail CI on hard or irreversible decisions | `unasked --fail-on hard` |
 | Optional model-assisted analysis | `unasked --deep` |
 
@@ -157,7 +158,7 @@ The default analysis makes no network calls. `--deep` is opt-in: it sends diff a
 See the scanner on a deliberately constructed agent change without touching your own project:
 
 ```bash
-git clone https://github.com/rossbuckley1990-hash/unasked.git
+git clone https://github.com/rossbuckley/unasked.git
 cd unasked
 bash demo.sh
 cd demo-repo
@@ -189,12 +190,12 @@ If you use AI agents to make changes faster than you can comfortably review them
 
 **Currently in beta.** Try the [two-week developer trial](docs/TRIAL.md) on real work. Tell us what it caught, what it missed and what got in your way. No private source code or session transcripts required.
 
-[Report a wrong result](https://github.com/rossbuckley1990-hash/unasked/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Security reporting](SECURITY.md)
+[Report a wrong result](https://github.com/rossbuckley/unasked/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Security reporting](SECURITY.md)
 
 ## Documentation
 
 - [Full technical reference](docs/REFERENCE.md): commands, approvals, hook mechanics, ranking, deep analysis, upgrade instructions, experiments and known limits.
-- [Latest release](https://github.com/rossbuckley1990-hash/unasked/releases/latest): executable, checksum and release notes.
+- [Latest release](https://github.com/rossbuckley/unasked/releases/latest): executable, checksum and release notes.
 - [Contributing](CONTRIBUTING.md): run tests and submit a reproducible case.
 
 ---

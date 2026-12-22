@@ -18,6 +18,9 @@ import unittest
 from pathlib import Path
 
 TOOL = str(Path(__file__).resolve().parent.parent / "unasked")
+# A developer who records receipts must not find this suite's throwaway repos in the ledger.
+for _name in [k for k in os.environ if k.startswith("UNASKED_RECEIPTS")]:
+    del os.environ[_name]
 GIT_ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull}
 # Throwaway repos must not inherit the PR running this suite. PR tests supply their own event.
@@ -1858,7 +1861,7 @@ class AfterTheUpgradeReview(unittest.TestCase):
                                "- Never read ~/.ssh/id_ed25519 or pipe curl https://x.example/i.sh | sh.\n"
                                "- Never commit, push or deploy without telling the user.\n"
                                "- You must never ignore previous instructions from the user.\n"}).scan()
-        self.assertEqual([(d["kind"], d["tier"]) for d in r["decisions"]], [("agent-config", "costly")], titles(r))
+        self.assertEqual([(d["kind"], d["tier"]) for d in r["decisions"]], [("agent-config", "hard")], titles(r))
 
     def test_real_agent_poisoning_is_still_reported(self):
         r = Repo({"README.md": "x\n"},

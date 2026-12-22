@@ -121,6 +121,8 @@ KINDS = {
         "Code released under a licence stays released under it."),
     "mcp-added": (68, "MCP servers added",
         "Every agent session in this workspace can call this server and pass repository context to it."),
+    "agent-config": (68, "agent instructions changed",
+        "Future agent runs in this repository follow these instructions without asking again."),
     "cli-flag-removed": (68, "CLI flags removed",
         "Scripts and docs that pass this flag break; you find them one failure at a time."),
     "export-removed": (66, "exports removed",
@@ -169,8 +171,6 @@ KINDS = {
         "CI and everyone's muscle memory run this; a quieter script hides failures until it is restored."),
     "file-deleted": (46, "files deleted",
         "Recoverable from git, but only if someone notices it is missing."),
-    "agent-config": (45, "agent instructions changed",
-        "Future agent runs in this repository follow these instructions without asking again."),
     "typecheck-loosened": (45, "checks loosened",
         "Every line written under the looser setting has to be fixed before it can be tightened again."),
     "debug-on": (45, "debug switches turned on",
@@ -300,6 +300,7 @@ class FileDiff:
     new_mode: str = ""
     hunks: list = field(default_factory=list)
     raw: list = field(default_factory=list)
+    test_lines: object = None  # new line numbers inside `#[cfg(test)]` items, worked out on first use
 
     @property
     def path(self):
@@ -536,6 +537,11 @@ _LOCALE = _Pattern(r"(^|/)(locales?|i18n|l10n|langs?|languages?|translations?)/|
 
 
 def is_locale(p): return bool(_LOCALE.search(p))
+# Names used for tests in every language, wider than _TEST. Only the checks on plain numbers use it: a file that
+# merely looks like a test by its name still gets every other check.
+_TEST_NAME = _Pattern(r"(^|/)test_[^/]*\.\w+$|_test\.\w+$|\.spec\.\w+$", re.I)
+
+
 def is_noise(p): return base(p) in LOCKS or bool(_NOISE.search(p))
 def is_test(p): return bool(_TEST.search(p))
 def is_doc(p): return bool(_DOC.search(p)) and not _LICENSE.search(p)
@@ -596,6 +602,132 @@ def code_lines(c: Change, f: FileDiff, sign: str, comments=False):
         if not comments and is_comment(l.text):
             continue
         yield l
+
+
+# ── which lines of a Rust file are compiled only for its tests ───────────────
+
+_RUST_TOKEN = _Pattern(
+    r"""//[^\n]*|/\*|(?<![A-Za-z0-9_])[bc]?r(\#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\(?:u\{[^}]*\}|x..|.)|[^\\'\n])'|\#!?\[|[{}()\[\];]""",
+    re.S)
+_RUST_ITEM = _Pattern(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const|extern(?:\s*\"[^\"]*\")?)\s+)*"
+    r"(?:mod|fn|impl|struct|enum|union|trait|const|static|type|use|extern|unsafe)\b|macro_rules!|[\w:]+!\s*[({\[]")
+
+
+def _cfg_needs_test(expr: str) -> bool:
+    """Is `test`, `all(test, unix)`, ... true only in a test build? `not(test)` and `any(test, x)` are not."""
+    if expr == "test":
+        return True
+    m = re.fullmatch(r"(all|any)\((.*)\)", expr, re.S)
+    if not m:
+        return False
+    args, depth = [""], 0
+    for ch in m.group(2):
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and not depth:
+            args.append("")
+        else:
+            args[-1] += ch
+    needs = [_cfg_needs_test(a) for a in args if a]
+    return bool(needs) and (any if m.group(1) == "all" else all)(needs)
+
+
+def _rust_test_spans(src: str, whole: bool) -> list:
+    """(start, end) of every item under `#[cfg(test)]`. Brackets in strings, characters and comments do not count.
+    An item whose end is not found is left out when `src` is the whole file, and runs to the end of a fragment."""
+    toks, i = [], 0
+    while True:
+        m = _RUST_TOKEN.search(src, i)
+        if not m:
+            break
+        i = m.end()
+        if m.group(0) == "/*":   # Rust's block comments nest
+            depth = 1
+            while depth:
+                e = re.compile(r"/\*|\*/").search(src, i)
+                if not e:
+                    return []
+                depth, i = depth + (1 if e.group(0) == "/*" else -1), e.end()
+            toks.append((m.start(), i, "comment"))
+        else:
+            t = m.group(0)
+            toks.append((m.start(), i, "comment" if t[:2] == "//" else t if t in "{}()[];" or t[0] == "#" else "text"))
+
+    def close(k):   # index of the token that closes the bracket opened by token k
+        depth = 0
+        for j in range(k, len(toks)):
+            t = toks[j][2]
+            depth += (t in ("{", "(", "[", "#[", "#![")) - (t in ("}", ")", "]"))
+            if not depth:
+                return j
+        return None
+
+    spans, k = [], 0
+    while k < len(toks):
+        if toks[k][2] != "#[":
+            k += 1
+            continue
+        start, tested = toks[k][0], False
+        while k < len(toks) and toks[k][2] in ("#[", "comment"):   # the item's attributes, and comments between them
+            if toks[k][2] == "comment":
+                k += 1
+            else:
+                e = close(k)
+                if e is None:
+                    return spans
+                m = re.fullmatch(r"cfg\((.*?),?\)", re.sub(r"\s+", "", src[toks[k][1]:toks[e][0]]), re.S)
+                tested, k = tested or bool(m and _cfg_needs_test(m.group(1))), e + 1
+            if k < len(toks) and src[toks[k - 1][1]:toks[k][0]].strip():
+                break
+        if not tested or not _RUST_ITEM.match(src, re.compile(r"\s*").match(src, toks[k - 1][1]).end()):
+            continue   # a field, a match arm or a statement has no reliable end, so it is scanned as production
+        end = None
+        while k < len(toks) and end is None:
+            t = toks[k][2]
+            if t == ";":
+                end = toks[k][1]
+            elif t in ("{", "(", "["):
+                e = close(k)
+                if e is None:
+                    break
+                k = e
+                end = toks[e][1] if t == "{" else None
+            k += 1
+        if end is None:
+            if not whole:
+                spans.append((start, len(src)))
+            return spans
+        spans.append((start, end))
+    return spans
+
+
+def _test_only(c: Change, f: FileDiff):
+    """A function: is this added line test code? By the file's name, or by the `#[cfg(test)]` item around it, read
+    from the whole new file when git has it. A line that shares test and production code counts as production."""
+    if is_test(f.path) or _TEST_NAME.search(f.path):
+        return lambda l: True
+    if not f.path.endswith(".rs"):
+        return lambda l: False
+
+    def look(l):
+        if f.test_lines is None:
+            f.test_lines = set()
+            fd = f if f.status == "added" else (c.refetch(f.path) if c.refetch else None)
+            for h in (fd or f).hunks:
+                lines = [x for x in h if x.sign != "-"]
+                src = "\n".join(x.text for x in lines)
+                if "cfg" not in src:
+                    continue
+                spans, pos, n = _rust_test_spans(src, whole=fd is not None), 0, 0
+                for x in lines:
+                    a, b = pos + len(x.text) - len(x.text.lstrip()), pos + len(x.text.rstrip())
+                    pos += len(x.text) + 1
+                    while n < len(spans) and spans[n][1] < b:
+                        n += 1
+                    if n < len(spans) and spans[n][0] <= a:
+                        f.test_lines.add(x.new)
+        return l.new in f.test_lines
+    return look
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1975,6 +2107,20 @@ def _redact_diff(lines) -> list:
     return out
 
 
+_TEST_KEY_WHY = ("Secret scanners match this in tests too, and GitHub push protection can reject the push. If the key is "
+                 "real, rotate it; if it is made up, build the string from pieces.")
+
+
+def _live_key(code: str):
+    """The match for a credential recognised by its shape, or None. A word such as FAKE inside a well-formed Stripe
+    live key does not make it a placeholder: scanners go by the shape."""
+    for m in _SECRET_TOKEN.finditer(code):
+        t = m.group(0)
+        if not (re.search(r"(?i)x{4,}", t) if re.match(r"[sr]k_live_", t) else _PLACEHOLDER.search(t)):
+            return m
+    return None
+
+
 _EMPTY_INNERHTML = re.compile(r"""^\s*(?:''|""|``)\s*(?P<term>[;,)\]}]|//|/\*|$)""")
 _CONTINUATION_OP = re.compile(r"^(?:\+(?!=)|\?|:|\.|`|\|\||&&|\?\?)")
 _PROSE_MSG_LINE = _Pattern(
@@ -2007,7 +2153,17 @@ def d_security(c: Change):
                         yield Finding("secret-possible", "Possible credential: a bearer value built from words",
                                       f.path, l.new, l.text[a:b], short="bearer value", hide=(secret,))
             continue
+        in_test = _test_only(c, f)
         if not is_app_code(f.path):
+            if is_test(f.path) and not is_noise(f.path):
+                # Only what has the shape of a real key: `password = "hunter2hunter2"` is what test files are made of.
+                for l in code_lines(c, f, "+"):
+                    m = _live_key(_strip_regex_lits(l.text))
+                    if m and not (m.group(2) and _bearer_shape(m.group(2)) != "generated"
+                                  and not _SECRET_TOKEN.match(m.group(2))):
+                        yield Finding("secret-committed", "Hardcoded credential in a test (looks like a live key)", f.path,
+                                      l.new, l.text, short="live key", why=_TEST_KEY_WHY,
+                                      hide=(m.group(1) or m.group(2) or m.group(0),))
             continue
         next_code = {}
         for h in f.hunks:
@@ -2055,11 +2211,11 @@ def d_security(c: Change):
                     break
             if commented:
                 continue
-            m = _SECRET_TOKEN.search(code_clean)
-            if m and not _PLACEHOLDER.search(m.group(0)):
+            m = _live_key(code_clean)
+            if m:
                 secret_val = next((g for g in m.groups() if g), m.group(0))
                 yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
-                              l.text, short="live key", hide=(secret_val,))
+                              l.text, short="live key", why=_TEST_KEY_WHY if in_test(l) else "", hide=(secret_val,))
                 continue
             m = _SECRET_ASSIGN.search(code_clean)
             if m and not _PLACEHOLDER.search(m.group(2)) and _is_secret_name(m.group(1), m.group(2)):
@@ -2068,12 +2224,13 @@ def d_security(c: Change):
                     # No subjects, like every finding above: "add stripe_api_key config" is not a request
                     # to commit the key itself.
                     yield Finding("secret-committed", f"Hardcoded credential: `{m.group(1)}`", f.path, l.new,
-                                  l.text, short=f"`{m.group(1)}`", hide=(val,))
+                                  l.text, short=f"`{m.group(1)}`", why=_TEST_KEY_WHY if in_test(l) else "",
+                                  hide=(val,))
                     continue
             real = next((v for _, v, ok in _value_credentials(code_clean) if ok), None)
             if real:
                 yield Finding("secret-committed", "Hardcoded credential (by its value)", f.path, l.new, l.text,
-                              short="credential", hide=(real,))
+                              short="credential", why=_TEST_KEY_WHY if in_test(l) else "", hide=(real,))
 
 
 # ── configuration read from the environment ─────────────────────────────────
@@ -2144,6 +2301,7 @@ _NUM = r"""(?:-?\d[\d_]*(?:\.\d+)?(?:e\d+)?(?:\s*\*\s*\d[\d_]*)*|['"]\d+\s?(?:ms
 _BRACKETS = r"""\[(?:[^\[\]=:\n]|\[[^\[\]=:\n]*\])*\]"""
 _TYPE = rf"""[A-Za-z_][\w.]*(?:{_BRACKETS})?\??(?:\s*\|\s*[A-Za-z_][\w.]*(?:{_BRACKETS})?\??)*"""
 _ASSIGN = _Pattern(rf"""(?<![\w.$])([A-Za-z_$][\w$.\-]*?)['"]?\s*(?::\s*{_TYPE}\s*)?(?:=(?![=>])|:=|:(?!:))\s*({_NUM})\s*(?=[,;)}}\]]|$|\#|//)""")
+_ZERO = re.compile(r"-?0[0_]*(?:\.0+)?(?:e\d+)?")   # `0usize` and `0.0f64` never match _ASSIGN
 _STR_DEFAULT = _Pattern(r"""(?i)(?<![\w.])([\w.]*?(?:time_?zone|tz|locale|currency|language|encoding|charset|region|country))['"]?\s*(?::\s*\w+\s*)?(?:=(?![=>])|:(?!:))\s*['"]([A-Za-z][\w/\-+]{1,30})['"]""")
 _KNOBS = {"timeout", "timeouts", "ttl", "retry", "retries", "attempts", "max", "min", "limit", "limits", "threshold",
           "interval", "delay", "backoff", "concurrency", "workers", "threads", "replicas", "expiry", "expires",
@@ -2217,6 +2375,7 @@ def d_defaults(c: Change):
         is_cfg = bool(re.search(r"(?i)\.(?:json5?|ya?ml|toml)$|(?:^|/)(?:config|settings|defaults|constants|env)\b", f.path))
         old_keys = {m.group(1).split(".")[-1] for l in f.lines("-") for m in _ASSIGN.finditer(l.text)}
         old_keys |= {m.group(1).split(".")[-1] for l in f.lines("-") for m in _STR_DEFAULT.finditer(l.text)}
+        in_test = _test_only(c, f)
         obj_ctx = {}
         for h in f.hunks:
             seq = [x for x in h if x.sign != "-"]
@@ -2236,8 +2395,10 @@ def d_defaults(c: Change):
                 leaf = key.split(".")[-1]
                 if not _is_knob(key) or leaf in old_keys:
                     continue
-                if val in ("0", "-1") or (val == "1" and not (set(words(leaf)) & _COUNTED)):
+                if val == "-1" or _ZERO.fullmatch(val) or (val == "1" and not (set(words(leaf)) & _COUNTED)):
                     continue   # initialisers, not choices
+                if in_test(l):
+                    continue   # a number a test runs with
                 yield Finding("default-guessed", f"Guessed default: `{leaf}` = {val}", f.path, l.new, l.text,
                               short=f"`{leaf}` = {val}", subjects=_knob_subjects(key) + _place_subjects(f, l),
                               value=val.strip("'\""))
@@ -2500,7 +2661,7 @@ def d_values(c: Change):
     for f in c.files:
         if not is_app_code(f.path) or _STYLE.search(f.path) or manifest_kind(f.path):
             continue
-        found = []
+        found, in_test = [], _test_only(c, f)
         for h in f.hunks:
             pool = {}
             for l in h:
@@ -2526,7 +2687,7 @@ def d_values(c: Change):
                         if not km or not set(words(km.group(1).split(".")[-1])) & _TIMED_CALLS:
                             continue
                     key = km.group(1).split(".")[-1]
-                    if set(words(key)) & _LAYOUT:
+                    if set(words(key)) & _LAYOUT or (rx is _NUMTOK and in_test(a)):
                         continue
                     found.append(Finding("value-changed", f"{verb} `{key}`: {olds[diff].group(0)} → {news[diff].group(0)}",
                                          f.path, a.new, a.text, short=f"`{key}` {olds[diff].group(0)} → {news[diff].group(0)}",
@@ -5580,6 +5741,221 @@ def approve_decisions(root: str, rows: list, pending: list, selectors: list, rea
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Receipts: an opt-in, append-only record of what scans caught and what became of it, kept outside the repository
+#
+# One row per scan ("run"), one per change in a finding's status ("finding"), one per verdict typed in ("tag").
+# Nothing is rewritten: the last row about a receipt is its state. A finding that is merely out of a scan's range is
+# not resolved, so before saying so the scan has to see that the code is gone, or stopped being a finding.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_RESOLVED = "resolved_without_approval"
+
+
+def receipts_path(flag: bool = False, path: str = "", reading: bool = False) -> str:
+    """Where to record, or "" when receipts are off. UNASKED_RECEIPTS=0 switches them off whatever else is set."""
+    env = os.environ.get("UNASKED_RECEIPTS", "").strip().lower()
+    path = path or os.environ.get("UNASKED_RECEIPTS_PATH", "").strip()
+    if not reading and (env in ("0", "false", "no", "off") or not (flag or path or env)):
+        return ""
+    return os.path.abspath(os.path.expanduser(path or "~/.local/share/unasked/receipts.jsonl"))
+
+
+def _receipt_rows(text: str) -> list:
+    rows = []
+    for ln in text.splitlines():
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue   # a line cut short by a crash
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def _receipt_states(rows: list) -> dict:
+    """receipt -> its latest row, with the time it was first caught."""
+    out = {}
+    for r in rows:
+        if r.get("type") == "finding" and r.get("receipt"):
+            out[r["receipt"]] = {**r, "first": out.get(r["receipt"], r).get("first", r.get("ts", ""))}
+    return out
+
+
+def _append_receipts(path: str, build):
+    """Append the rows `build(rows so far)` returns. Reading and appending happen under one lock, because an agent's
+    hook, a git hook and a person can all scan at once."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "a+b", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:   # it quotes source: owner only
+        try:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+        except ImportError:   # Windows
+            pass
+        f.seek(0)
+        old = f.read()
+        new = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in build(_receipt_rows(old.decode("utf-8", "replace"))))
+        if new:
+            f.write((b"\n" if old and not old.endswith(b"\n") else b"") + new.encode("utf-8", "replace"))
+
+
+def _utc_now() -> str:
+    from datetime import timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _line_key(text: str) -> str:
+    """Recognises a line of code later without storing it: each credential in it counts only as its fingerprint."""
+    return _id_of("line", "", _fingerprinted(text, _credential_spans(text))) if text.strip() else ""
+
+
+def _receipt_place(root: str) -> dict:
+    """Repository, branch and commit. `repo_id` keeps two clones with the same name apart."""
+    common = (Path(root) / git("rev-parse", "--git-common-dir", cwd=root).strip()).resolve()
+    commit = git("rev-parse", "--verify", "-q", "HEAD", cwd=root, ok=(0, 1)).strip()
+    branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=root, ok=(0, 1)).strip()
+    # Only the last part of the remote's address: the rest can hold a password.
+    origin = re.split(r"[/:]", git("config", "--get", "remote.origin.url", cwd=root, ok=(0, 1)).strip().rstrip("/"))[-1]
+    name = origin[:-4] if origin.endswith(".git") else origin
+    return {"repo": name or (common.parent if common.name == ".git" else common).name,
+            "repo_id": _id_of("repo", "", str(common)), "branch": branch or f"detached@{commit[:12]}", "commit": commit}
+
+
+def record_receipts(path: str, root: str, source: str, change, findings: list, approved: list, amap=None, run=True):
+    """Append what this scan saw. It never fails the scan: a ledger that cannot be written is one line on stderr.
+    `approved`: the findings this scan accepted an approval for. `amap`: the approvals that count, when the caller
+    holds a stricter set than the ones on disk. `run=False`: bookkeeping between scans, not counted as one."""
+    if not path or not root:
+        return
+    try:
+        # samefile, not a comparison of names: links, and file systems that ignore case
+        if any(d.exists() and os.path.samefile(d, root) for d in Path(os.path.realpath(path)).parents):
+            raise Fail(f"{path} is inside the repository being scanned")
+        place = _receipt_place(root)
+        amap = {**(approved_map(root) if amap is None else amap), **_load_ratified(root)}
+        me = scanner()["sha256"][:12]
+        head = {"ts": _utc_now(), **place, "range": _redact(change.label) if change else "", "source": source, "scanner": me}
+        ok_ids = {x.fid for x in approved}
+        renamed = {f.old_path: f.path for f in change.files if f.status == "renamed"} if change else {}
+        lines = {(f.path, l.sign, l.no): l.text for f in change.files for l in f.lines("+")} if change else {}
+        lines.update({(f.path, l.sign, l.no): l.text for f in change.files for l in f.lines("-")} if change else {})
+        now = {}
+        for x in findings:
+            text = lines.get((x.file, x.sign, x.line), "")
+            if x.kind.startswith("secret-") and not _credential_spans(text):
+                text = ""   # recognised only by its surroundings, so the key made from this line would cover the value
+            now.setdefault(x.fid, (x, _line_key(text)))
+        rid = lambda fid: _id_of("receipt", place["repo_id"], fid)
+        on_disk, scanned = {}, {}
+
+        def copies(name, key):   # how often the line stands in the file as it is now
+            if name not in on_disk:
+                try:
+                    text = (Path(root) / name).read_text(encoding="utf-8", errors="replace")
+                    on_disk[name] = [_line_key(t) for t in text.splitlines()]
+                except OSError:
+                    on_disk[name] = []
+            return on_disk[name].count(key)
+
+        def settled(r):
+            key, name = r.get("line_key"), renamed.get(r["file"], r["file"])
+            if not key or any(x.kind == r["kind"] and (k == key or (x.file, x.title) == (name, r["title"]))
+                              for x, k in now.values()):
+                return False   # nothing to go by, or the same decision reworded, renamed or moved
+            left = copies(name, key)
+            if (not left and r.get("copies")) if r["side"] == "added" else left > r.get("copies", 0):
+                return True    # the added line was here and is gone, or the removed one is back
+            if r.get("scanner") != me:
+                return False   # a scanner with other rules saying nothing is not the code changing
+            side = (r["file"], "+" if r["side"] == "added" else "-")
+            if side not in scanned:
+                scanned[side] = {_line_key(t) for (f, sign, _), t in lines.items() if (f, sign) == side}
+            return key in scanned[side]   # this scan read the line and no longer objects to it
+
+        def build(rows):
+            state, out = _receipt_states(rows), []
+            for fid, (x, key) in now.items():
+                if x.asked:
+                    continue
+                status, was = "approved" if fid in ok_ids else "open", state.get(rid(fid))
+                if was and (was["status"] in (status, "approved")) and (
+                        was["branch"] == place["branch"] or was["status"] == "approved"
+                        or place["branch"].startswith("detached@")):   # a rebase or a bisect passing by
+                    continue
+                row = {"type": "finding", "receipt": rid(fid), **head, "finding": fid, "kind": x.kind,
+                       "category": KINDS[x.kind][1], "tier": tier(x.score)[0], "title": x.title, "file": x.file,
+                       "line": x.line, "side": "added" if x.sign == "+" else "removed",
+                       "snippet": clip(_redact(x.evidence), 200), "detector": x.source, "line_key": key,
+                       "copies": copies(x.file, key) if key else 0, "status": status}
+                if status == "approved" and x.approved_in_change:
+                    row["approved_in_change"] = True   # whoever wrote the change could have written the approval
+                out.append(row)
+            for r in state.values():
+                if (r["status"] != "open" or r["repo_id"] != place["repo_id"] or r["branch"] != place["branch"]
+                        or r["finding"] in now or r.get("detector") != "pattern"):
+                    continue
+                status = ("approved" if r["finding"] in amap and r["kind"] not in _NEVER_ASKED
+                          else _RESOLVED if settled(r) else "")
+                if status:
+                    out.append({**{k: v for k, v in r.items() if k != "first"}, **head, "status": status})
+            if run:
+                n = sum(not x.asked and x.fid not in ok_ids for x, _ in now.values())
+                out.append({"type": "run", **head, "open": n, "approved": len(ok_ids)})
+            return out
+
+        _append_receipts(path, build)
+    except (Fail, OSError, ValueError, KeyError, TypeError) as err:
+        sys.stderr.write(f"unasked: receipt not recorded: {clip(str(err), 200)}\n")
+
+
+def tag_receipt(path: str, receipt: str, verdict: str) -> str:
+    if verdict not in ("real", "noise"):
+        raise Fail("a receipt is tagged `real` or `noise`")
+
+    def build(rows):
+        if receipt not in _receipt_states(rows):
+            raise Fail(f"no receipt {receipt} in {path}")
+        return [{"type": "tag", "receipt": receipt, "tag": verdict, "ts": _utc_now()}]
+
+    if not os.path.isfile(path):
+        raise Fail(f"no receipts at {path}")
+    _append_receipts(path, build)
+    return f"{receipt} tagged {verdict}\n"
+
+
+def receipts_summary(path: str) -> str:
+    try:
+        rows = _receipt_rows(Path(path).read_text(encoding="utf-8", errors="replace"))
+    except FileNotFoundError:
+        return f"unasked  no receipts at {path}\nRecord them with UNASKED_RECEIPTS=1 or --receipts.\n"
+    tags = {r.get("receipt"): r.get("tag") for r in rows if r.get("type") == "tag"}
+    got = list(_receipt_states(rows).values())
+    count = lambda want: sum(1 for r in got if want(r))
+    real, noise = (count(lambda r: tags.get(r["receipt"]) == t) for t in ("real", "noise"))
+    out = [f"unasked  receipts at {path}", "",
+           f"runs                       {sum(r.get('type') == 'run' for r in rows)}",
+           f"catches                    {len(got)}  ({real} real, {noise} noise, {len(got) - real - noise} untagged)"]
+    if real + noise:
+        out.append(f"precision                  {100 * real // (real + noise)}% of the {real + noise} tagged")
+    out += [f"resolved without approval  {count(lambda r: r['status'] == _RESOLVED)}",
+            f"approved                   {count(lambda r: r['status'] == 'approved')}",
+            f"open                       {count(lambda r: r['status'] == 'open')}", "", "by risk"]
+    out += [f"  {label:<25}{n}" for _, key, label in TIERS for n in [count(lambda r: r["tier"] == key)] if n]
+    cats = {}
+    for r in got:
+        cats[r["category"]] = cats.get(r["category"], 0) + 1
+    out += ["", "by category"] + [f"  {k:<33} {n}" for k, n in sorted(cats.items(), key=lambda kv: (-kv[1], kv[0]))]
+    last = sorted((r for r in got if tags.get(r["receipt"]) != "noise"), key=lambda r: r["first"])[-10:][::-1]
+    out += ["", f"last {len(last)}, noise left out"]
+    for r in last:
+        out.append(f"  {r['receipt']}  {r['first'][:16].replace('T', ' ')}  {r['status']}"
+                   + (f", tagged {tags[r['receipt']]}" if tags.get(r["receipt"]) else ""))
+        out.append(f"      {clip(r['title'], 90)}")
+        out.append(f"      {r['file']}:{r['line']} · {r['repo']}@{r['branch']} · {r['source']}")
+    out += ["", "tag one: unasked --tag-receipt <id> real|noise"]
+    return "\n".join(out) + "\n"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # The deep pass: have a model read the diff for what patterns cannot see
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -6115,18 +6491,20 @@ def _pin_self(root: str):
     return dest, digest
 
 
-def install_hook(kind: str, replace_workflow: bool = False) -> str:
+def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") -> str:
     root = git("rev-parse", "--show-toplevel").strip()
     me = Path(__file__).resolve()
     if kind == "all":
         _check_hook_destination(root, "pre-commit", "--fail-on")
         _check_hook_destination(root, "pre-push", "--pre-push-hook")
-        parts = [install_hook(k).strip() for k in ("claude", "codex", "antigravity", "pre-commit", "pre-push")]
+        parts = [install_hook(k, ledger=ledger).strip() for k in ("claude", "codex", "antigravity", "pre-commit", "pre-push")]
         return "\n".join(parts) + "\n"
 
     if kind in ("claude", "codex", "antigravity", "pre-commit", "pre-push"):
         pinned, digest = _pin_self(root)
         run = f'"{sys.executable}" "{pinned}" --pinned-sha256 {digest}'
+        if ledger:   # written into the hook: a desktop app starts agents without the variables your shell sets
+            run += f" --receipts-path {shlex.quote(ledger)}"
         runs = f" (runs unasked {VERSION} pinned at {pinned}, sha256 {digest[:12]})\n"
 
     if kind == "claude":
@@ -6145,7 +6523,7 @@ def install_hook(kind: str, replace_workflow: bool = False) -> str:
         return f"installed Antigravity SessionStart, PreToolUse and Stop hooks in {cfg_path}" + runs
 
     if kind == "pre-commit":
-        line = f"{run} --staged --strict-approvals --fail-on hard"   # what is being committed, not the whole tree
+        line = f"{run} --receipt-source pre-commit --staged --strict-approvals --fail-on hard"   # what is being committed, not the whole tree
         hook_file = _write_git_hook(root, "pre-commit", line, "--fail-on")
         return f"installed git pre-commit hook at {hook_file}" + runs
 
@@ -8029,7 +8407,7 @@ def _hook_ask(payload: dict, root: str):
     return session_ask(root, None) if root else None
 
 
-def run_agent_hook(mode: str = "auto") -> int:
+def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
     """Unified SessionStart, PreToolUse and Stop hook handler for Claude Code, Codex CLI and Antigravity."""
     payload = {}
     if not sys.stdin.isatty():
@@ -8135,10 +8513,14 @@ def run_agent_hook(mode: str = "auto") -> int:
             sys.stdout.write(agy_ok)
         return 0
 
-    if payload.get("stop_hook_active") or (is_agy and event == "Stop" and payload.get("terminationReason") != "NO_TOOL_CALL"):
+    # The stop right after one that was handed back is where the agent's fix shows. It is recorded, never answered.
+    again = bool(payload.get("stop_hook_active"))
+    if (again and not (ledger and root and event == "Stop")) or (
+            is_agy and event == "Stop" and payload.get("terminationReason") != "NO_TOOL_CALL"):
         if is_agy:
             sys.stdout.write(agy_ok)
         return 0   # never trap the agent in a second stop loop or non-normal termination
+    source = "antigravity" if is_agy else "agent-hook" if mode == "auto" else mode
 
     if not root:
         return unchecked(f"{cwd_hint} is not inside a git repository. Run `git init` there to have changes "
@@ -8153,8 +8535,9 @@ def run_agent_hook(mode: str = "auto") -> int:
         except (OSError, ValueError):
             state = {}
         if not isinstance(state, dict) or not state.get("base"):
-            _forget_old_sessions(store)
-            state_file.write_text(json.dumps({"base": _snapshot(root, store, sid), "seen": []}), encoding="utf-8")
+            if not again:
+                _forget_old_sessions(store)
+                state_file.write_text(json.dumps({"base": _snapshot(root, store, sid), "seen": []}), encoding="utf-8")
             if is_agy:
                 sys.stdout.write(agy_ok)
             return 0   # SessionStart prints nothing in Claude/Codex: its output would land in the agent's context
@@ -8164,6 +8547,7 @@ def run_agent_hook(mode: str = "auto") -> int:
             return 0
         now = _snapshot(root, store, sid)
         if now == state["base"]:
+            record_receipts(ledger, root, source, None, [], [], run=False)   # everything may have been put back
             if is_agy:
                 sys.stdout.write(agy_ok)
             return 0
@@ -8184,16 +8568,22 @@ def run_agent_hook(mode: str = "auto") -> int:
             amap = _parse_approvals(git("show", f"{state['base']}:.unasked-approved", cwd=root))
         except Fail:
             amap = {}
+        if ledger:
+            record_receipts(ledger, root, source, change, findings,
+                            [x for x in findings if not x.asked and x.kind not in _NEVER_ASKED and approval_for(x, amap)], amap)
         seen = set(state.get("seen") or [])
         blockers = [x for x in findings if not x.asked and x.score >= 65 and x.fid not in seen
                     and not (x.kind not in _NEVER_ASKED and approval_for(x, amap))]
-        if not blockers:
+        if again or not blockers:
             if is_agy:
                 sys.stdout.write(agy_ok)
             return 0
         state["seen"] = sorted(seen | {x.fid for x in blockers})
         state_file.write_text(json.dumps(state), encoding="utf-8")
     except (Fail, OSError) as err:
+        if again:
+            sys.stdout.write(agy_ok if is_agy else "")
+            return 0
         return unchecked(f"the scan failed ({clip(str(err), 160)}).")
 
     rows = rows_of(blockers)
@@ -8217,8 +8607,8 @@ def run_agent_hook(mode: str = "auto") -> int:
     return 0
 
 
-def run_claude_hook() -> int:
-    return run_agent_hook("claude")
+def run_claude_hook(ledger: str = "") -> int:
+    return run_agent_hook("claude", ledger)
 
 
 def _new_branch_push_range(root: str, local_sha: str) -> str:
@@ -8269,7 +8659,7 @@ def _new_branch_push_range(root: str, local_sha: str) -> str:
     return f"{_EMPTY_TREE}..{local_sha}"
 
 
-def run_pre_push_hook() -> int:
+def run_pre_push_hook(ledger: str = "") -> int:
     """Git `pre-push` hook: inspect commits about to leave the machine and fail on unasked cant/hard decisions."""
     if sys.stdin.isatty():
         return 0
@@ -8291,7 +8681,8 @@ def run_pre_push_hook() -> int:
             rng = f"{remote_sha}..{local_sha}"
         else:
             rng = _new_branch_push_range(root, local_sha)
-        code = main([rng, "--strict-approvals", "--fail-on", "hard"])
+        code = main([rng, "--strict-approvals", "--fail-on", "hard", "--receipt-source", "pre-push",
+                     *(["--receipts-path", ledger] if ledger else [])])
         if code != 0:
             failed = True
     return 1 if failed else 0
@@ -8575,6 +8966,14 @@ def main(argv=None) -> int:
     ap.add_argument("--replace-workflow", action="store_true",
                     help="with --install-hook github, back up and replace an existing workflow")
     ap.add_argument("--doctor", action="store_true", help="check git, agent skill links, hooks and --deep readiness")
+    ap.add_argument("--receipts", action="store_true",
+                    help="record this scan's findings in the receipt ledger (or set UNASKED_RECEIPTS=1); with --install-hook, "
+                         "have the hook record too")
+    ap.add_argument("--receipts-path", default="", metavar="PATH",
+                    help="record to this file instead (or set UNASKED_RECEIPTS_PATH; default ~/.local/share/unasked/receipts.jsonl)")
+    ap.add_argument("--receipts-summary", action="store_true", help="print what the ledger holds, and stop")
+    ap.add_argument("--tag-receipt", nargs=2, metavar=("ID", "real|noise"), help="say whether a recorded catch was worth it")
+    ap.add_argument("--receipt-source", default="cli", help=argparse.SUPPRESS)   # written by --install-hook
     ap.add_argument("--claude-hook", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--agent-hook", nargs="?", const="auto", choices=["auto", "claude", "codex", "antigravity"], help=argparse.SUPPRESS)
     ap.add_argument("--pre-push-hook", action="store_true", help=argparse.SUPPRESS)
@@ -8594,13 +8993,20 @@ def main(argv=None) -> int:
                          "`unasked --install-hook ...` from the copy you trust.\n")
         return 2
 
+    ledger = receipts_path(args.receipts, args.receipts_path)
     try:
         if args.claude_hook:
-            return run_claude_hook()
+            return run_claude_hook(ledger)
         if args.agent_hook:
-            return run_agent_hook(args.agent_hook)
+            return run_agent_hook(args.agent_hook, ledger)
         if args.pre_push_hook:
-            return run_pre_push_hook()
+            return run_pre_push_hook(ledger)
+        if args.tag_receipt:
+            sys.stdout.write(tag_receipt(receipts_path(path=args.receipts_path, reading=True), *args.tag_receipt))
+            return 0
+        if args.receipts_summary:
+            sys.stdout.write(receipts_summary(receipts_path(path=args.receipts_path, reading=True)))
+            return 0
         if args.setup:
             sys.stdout.write(setup_skills())
             return 0
@@ -8608,7 +9014,7 @@ def main(argv=None) -> int:
             sys.stdout.write(uninstall_skills())
             return 0
         if args.install_hook:
-            sys.stdout.write(install_hook(args.install_hook, args.replace_workflow))
+            sys.stdout.write(install_hook(args.install_hook, args.replace_workflow, ledger))
             return 0
         if args.doctor:
             sys.stdout.write(run_doctor())
@@ -8705,7 +9111,12 @@ def main(argv=None) -> int:
             local = _load_ratified(root)
             pending = [x for x in approved_list if x.approved_in_change and not approval_for(x, local)]
             sys.stdout.write(approve_decisions(root, rows_of(unasked_list), pending, args.approve, args.reason))
+            if ledger:   # now, not at the next scan: that one may not cover this code
+                local = _load_ratified(root)
+                record_receipts(ledger, root, args.receipt_source, change, findings + deep_added,
+                                approved_list + [x for x in unasked_list if approval_for(x, local)], run=False)
             return 0
+        record_receipts(ledger, root, args.receipt_source, change, findings + deep_added, approved_list)
     except Fail as e:
         print(f"unasked: {e}", file=sys.stderr)
         return 2
