@@ -219,7 +219,7 @@ class Suppressions(unittest.TestCase):
     def test_a_suppression_that_names_its_rule_is_costly(self):
         self.check("costly", [
             *(("src/a.py", self.PY, f"x = f(1)  # {mark}\n") for mark in (
-                "noqa: E501", "noqa: BLE001 - never fail open", "type: ignore[import-untyped]", "nosec B603", "pylint: disable=broad-except")),
+                "noqa: E402", "noqa: F401", "noqa: W605", "noqa: E501, F821", "noqa: BLE001 - never fail open", "type: ignore[import-untyped]", "nosec B603", "pylint: disable=broad-except")),
             ("src/a.ts", self.TS, f"// eslint-disable-next-line no-undef -- set by the host page\n{self.TS}"),
             ("src/a.ts", self.TS, f"/* eslint-disable no-undef */\n{self.TS}"),
             ("src/a.ts", self.TS, f"// @ts-expect-error: TS2345, fixed in the next release\n{self.TS}"),
@@ -229,6 +229,18 @@ class Suppressions(unittest.TestCase):
             ("pkg/a.go", "x := f(1)\n", "x := f(1) //nolint:errcheck\n"),
             ("src/A.java", "int x;\n", '@SuppressWarnings("unchecked")\nint x;\n'),
         ])
+
+    def test_a_formatting_rule_is_easy(self):
+        self.check("easy", [
+            *(("src/a.py", self.PY, f"x = f(1)  # {mark}\n") for mark in (
+                "noqa: E501", "noqa: E501 - a long URL", "noqa: E203, W291", "pylint: disable=line-too-long")),
+            ("src/a.ts", self.TS, f"// eslint-disable-next-line max-len\n{self.TS}"),
+            ("src/a.rb", "x = 1\n", "x = 1 # rubocop:disable Layout/LineLength\n"),
+        ])
+
+    def test_a_formatting_rule_does_not_hide_a_costly_one_on_the_same_line(self):
+        self.check("costly", [("src/a.py", self.PY, "x = f(1)  # type: ignore[arg-type]  # noqa: E501\n"),
+                              ("src/a.py", self.PY, "x = f(1)  # noqa: E501  # type: ignore[arg-type]\n")])
 
     def test_a_narrow_one_does_not_hide_a_blanket_one_on_the_same_line(self):
         self.check("hard", [("src/a.py", self.PY, "x = f(1)  # type: ignore  # noqa: E501\n"),

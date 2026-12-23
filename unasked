@@ -3239,6 +3239,9 @@ _MUTES = [(fam, re.compile(ext), _Pattern(rx)) for fam, ext, rx in (
 # Names that stand for a whole group of rules. Listing one of these is no narrower than listing none.
 _RULE_GROUP = {"allow": re.compile(r"warnings|unused|clippy::(?:all|correctness|suspicious|complexity|perf|style|pedantic|restriction|nursery|cargo)"),
                "rubocop": re.compile(r"[^/]+")}   # `Lint` is a department, `Lint/UselessAssignment` a rule
+# Line length, spacing, quotes and commas. Switching one of these off cannot hide a wrong result.
+_FORMAT_RULE = re.compile(r"E[123]\d*|E50\d|W[1235]\d*|(?:COM|Q)\d+|lll|gofmt|gofumpt|max-len|prettier/prettier|line-too-long|"
+                          r"trailing-whitespace|Layout/\w+")
 _EXPLAINED = "(explained)"   # TypeScript has no way to name the error, so a written reason is as narrow as it gets
 _SOFT_MUTE = _Pattern(r"\bas any\b|istanbul ignore|pragma: no cover")   # a cast or a coverage gap: no check is switched off
 
@@ -3291,7 +3294,8 @@ def d_silenced(c: Change):
                     else:
                         new.append(r)
                 if new:
-                    fresh.append((not any(_is_blanket(fam, r) for r in new), fam, new, said))
+                    level = 0 if any(_is_blanket(fam, r) for r in new) else 2 if all(map(_FORMAT_RULE.fullmatch, new)) else 1
+                    fresh.append((level, fam, new, said))
             if not fresh or in_test(l):
                 continue
             elsewhere = [p for p in moved.get(norm(l.text), ()) if p != f.path]
@@ -3300,10 +3304,10 @@ def d_silenced(c: Change):
                 continue
             real = {x.new for x in _side(c, f, "+")} if real is None else real
             if l.new in real:
-                narrow, fam, new, said = min(fresh, key=lambda x: x[0])   # a blanket one is never hidden behind a narrow one
+                level, fam, new, said = min(fresh, key=lambda x: x[0])   # the widest one on the line speaks for it
                 names = tuple(r for r in new if r not in ("*", _EXPLAINED))
-                scoped = dict(score=46, why="It names what it switches off, so only that is hidden, but it stays hidden until "
-                              "somebody takes this out.") if narrow else {}
+                scoped = [{}, dict(score=46, why="It names what it switches off, so only that is hidden, but it stays hidden until "
+                                   "somebody takes this out."), dict(score=30, why="Formatting only.")][level]
                 yield Finding("check-silenced", f"Check silenced: `{clip(said, 40)}`", f.path, l.new, l.text,
                               short=f"`{clip(said, 40)}`", subjects=(*names, said, *(() if names else (fam,))), **scoped)
         for l in code_lines(c, f, "+", comments=True):
