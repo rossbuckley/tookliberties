@@ -9,7 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from test_unasked import GIT_ENV, Repo, TOOL, sh, write
+from test_tookliberties import GIT_ENV, Repo, TOOL, sh, write
 
 STRIPE = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2"
 CAP = "MAX_POOL_LIMIT = 256\n"
@@ -18,7 +18,7 @@ RESOLVED = "resolved_without_approval"
 
 class Receipts(unittest.TestCase):
     def setUp(self):
-        self.home = tempfile.mkdtemp(prefix="unasked-receipts-")
+        self.home = tempfile.mkdtemp(prefix="tookliberties-receipts-")
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         self.path = Path(self.home) / "deep" / "receipts.jsonl"
         self.env = {**{k: v for k, v in GIT_ENV.items() if not k.startswith("UNASKED_")},
@@ -213,7 +213,7 @@ class Receipts(unittest.TestCase):
     def test_a_scanner_with_other_rules_is_not_a_fix(self):
         repo = Repo({}, {"src/a.py": "retry_limit = 4\n"})
         self.scan(repo)
-        quiet = Path(self.home) / "unasked"   # an upgrade that no longer reports this value
+        quiet = Path(self.home) / "tookliberties"   # an upgrade that no longer reports this value
         quiet.write_text(Path(TOOL).read_text().replace('if val == "-1" or', 'if val == "4" or val == "-1" or'))
         p = sh(repo.root, sys.executable, str(quiet), "--no-session", env=self.env)
         self.assertIn("no open findings", p.stdout)

@@ -6,7 +6,7 @@ table, an optional import, a type tightened. Add the diff here whenever a false 
 import textwrap
 import unittest
 
-from test_unasked import Repo
+from test_tookliberties import Repo
 
 RUST_LIB = """
     use std::collections::HashMap;

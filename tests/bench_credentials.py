@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""bench_credentials.py [--tool PATH] [--json OUT]: an adversarial credential benchmark for unasked.
+"""bench_credentials.py [--tool PATH] [--json OUT]: an adversarial credential benchmark for tookliberties.
 
-Each case is one line in a file of its own, labelled either a credential unasked has to report (a positive) or a
+Each case is one line in a file of its own, labelled either a credential tookliberties has to report (a positive) or a
 lookalike it must not report (a negative). Many are written to get past a pattern: keys under misleading names,
 keys without quotes, keys split or encoded, fixtures that look like keys, digests and ids that look random.
 
@@ -43,7 +43,7 @@ DISCORD_HOOK = "https://discord.com/api/webhooks/" + "112233445566778899/Zq8vN2k
 PASSPHRASE = "correct-horse-battery-staple-orbit"
 
 # (category, expected, path, content, line of the case). expected: "key" must be reported as a credential;
-# "possible" may be reported either way, since unasked cannot tell a fixture from a passphrase; "clean" must not be.
+# "possible" may be reported either way, since tookliberties cannot tell a fixture from a passphrase; "clean" must not be.
 CASES = [
     # provider keys, where code keeps them
     ("provider key", "key", "src/billing.py", f'STRIPE_KEY = "{STRIPE}"\n', 1),
@@ -148,16 +148,16 @@ def git(root, *args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--tool", default=str(HERE.parent / "unasked"))
+    ap.add_argument("--tool", default=str(HERE.parent / "tookliberties"))
     ap.add_argument("--json", metavar="OUT")
     args = ap.parse_args()
     paths = [c[2] for c in CASES]
     assert len(paths) == len(set(paths)), "each case needs a file of its own"
 
-    with tempfile.TemporaryDirectory(prefix="unasked-bench-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tookliberties-bench-") as tmp:
         data = Path(args.tool).read_bytes()
         digest = hashlib.sha256(data).hexdigest()
-        pinned = Path(tmp) / "unasked" / "pinned" / f"unasked-bench-{digest[:12]}"
+        pinned = Path(tmp) / "unasked" / "pinned" / f"tookliberties-bench-{digest[:12]}"
         pinned.parent.mkdir(parents=True)
         pinned.write_bytes(data)
         pinned.chmod(0o555)
@@ -198,7 +198,7 @@ def main():
     scanner = result.get("scanner", {})
     assert scanner.get("sha256") == digest, "the scan did not come from the pinned copy"
 
-    print(f"scanner    unasked {scanner.get('version')} sha256:{digest[:12]} (pinned copy, verified)")
+    print(f"scanner    tookliberties {scanner.get('version')} sha256:{digest[:12]} (pinned copy, verified)")
     print(f"positives  {len(found)}/{len(pos)} reported as credentials ({100 * len(found) / len(pos):.0f}% recall)"
           + (f", {len(held)} more held as possible credentials" if held else ""))
     print(f"negatives  {len(false_alarms)}/{len(neg)} reported as credentials ({100 * len(false_alarms) / len(neg):.0f}% false positives)"

@@ -6,7 +6,7 @@ Provider-shaped keys are put together with `+`, so this file holds none.
 import sys
 import unittest
 
-from test_unasked import Repo, TOOL, kinds, sh, titles
+from test_tookliberties import Repo, TOOL, kinds, sh, titles
 
 STRIPE = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2"
 FAKE_STRIPE = "sk_live_" + "FAKEfakeFAKEfake1234567890ab"

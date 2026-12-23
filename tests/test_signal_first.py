@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from test_unasked import Repo, kinds, titles
+from test_tookliberties import Repo, kinds, titles
 
 EASY = {"src/a.py": 'currency = "EUR"\nretry_timezone = "UTC"\n'}
 

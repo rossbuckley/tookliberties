@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04   # the newest image that still has 3.9, the oldest Python unasked supports
+          - os: ubuntu-24.04   # the newest image that still has 3.9, the oldest Python tookliberties supports
             python: "3.9"
           - os: ubuntu-latest
             python: "3.14"
@@ -29,8 +29,8 @@ jobs:
       - run: python -m unittest discover -s tests
 
   release:
-    # Pushing a tag such as v0.5.0 publishes that version, once the tests above have passed on the tagged commit.
-    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'rossbuckley/unasked'
+    # Pushing a tag such as v0.6.0 publishes that version, once the tests above have passed on the tagged commit.
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'rossbuckley/tookliberties'
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -43,8 +43,8 @@ jobs:
       - name: Verify the tag
         run: |
           version="${GITHUB_REF_NAME#v}"
-          found="$(python3 unasked --version)"
-          if [ "$found" != "unasked $version" ]; then
+          found="$(python3 tookliberties --version)"
+          if [ "$found" != "tookliberties $version" ]; then
             echo "::error::the tag is $GITHUB_REF_NAME but the file says $found"
             exit 1
           fi
@@ -57,10 +57,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          shasum -a 256 unasked > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" unasked SHA256SUMS --verify-tag --latest \
-            --title "Unasked $version" --notes-file "docs/RELEASE-$version.md"
-          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/verify" --pattern unasked --pattern SHA256SUMS
-          cmp unasked "$RUNNER_TEMP/verify/unasked"
+          # Also under the old name: installs from before the rename download releases/latest/download/unasked.
+          shasum -a 256 tookliberties unasked > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" tookliberties unasked SHA256SUMS --verify-tag --latest \
+            --title "Tookliberties $version" --notes-file "docs/RELEASE-$version.md"
+          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/verify" --pattern tookliberties --pattern unasked --pattern SHA256SUMS
+          cmp tookliberties "$RUNNER_TEMP/verify/tookliberties"
           cd "$RUNNER_TEMP/verify"
           shasum -a 256 -c SHA256SUMS

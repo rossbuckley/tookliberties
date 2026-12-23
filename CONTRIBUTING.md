@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for looking. unasked is one file, `unasked`, Python 3.9+ standard library only. Please keep it that way: no dependencies, no second module.
+Thanks for looking. tookliberties is one file, `tookliberties`, Python 3.9+ standard library only. Please keep it that way: no dependencies, no second module.
 
 ## Run the tests
 
@@ -14,8 +14,8 @@ Each test builds a throwaway git repo, makes a change and runs the real command,
 
 Open an issue with:
 
-- `unasked --version`
-- the smallest diff that shows it (`git diff | unasked -` reproduces most cases)
+- `tookliberties --version`
+- the smallest diff that shows it (`git diff | tookliberties -` reproduces most cases)
 - what was asked, if `--ask` or a session was involved
 - what you expected and what it printed
 
@@ -28,4 +28,4 @@ Open an issue with:
 
 ## Security
 
-A way to get a decision past unasked, or past the `PreToolUse` guard, is a security issue: report it privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
+A way to get a decision past tookliberties, or past the `PreToolUse` guard, is a security issue: report it privately as described in [SECURITY.md](SECURITY.md), not in a public issue.

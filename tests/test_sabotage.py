@@ -2,7 +2,7 @@
 Each is hard to undo when it is new, and quiet when the line only moved, was reworded, or was asked for."""
 import unittest
 
-from test_unasked import Repo, kinds, titles
+from test_tookliberties import Repo, kinds, titles
 
 HARD = ("hard",)
 

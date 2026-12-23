@@ -9,10 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_unasked import GIT_ENV, TOOL, Repo, sh, write
+from test_tookliberties import GIT_ENV, TOOL, Repo, sh, write
 
 MARKER = "<!-- unasked-pr-receipt -->"
-RESOLVED = "✅ Unasked: All previously flagged decisions are resolved or approved."
+RESOLVED = "✅ Tookliberties: All previously flagged decisions are resolved or approved."
 BASE = {"src/a.py": "x = 1\n", "AGENTS.md": "# Rules\n"}
 CAP = {"src/a.py": "x = 1\nMAX_ROWS = 50\n"}
 DROP = {"migrations/2.sql": "ALTER TABLE users DROP COLUMN email;\n"}
@@ -107,7 +107,7 @@ class Markdown(unittest.TestCase):
     def test_findings_by_how_hard_they_are_to_undo(self):
         out = self.receipt({**CAP, **DROP, **EASY, "AGENTS.md": "# Rules\nBe brief.\n"})
         self.assertTrue(out.startswith(MARKER + "\n"))
-        self.assertIn("🔴 Unasked: 1 can't undo, 1 hard to undo, 1 costly to undo", out.splitlines()[1])
+        self.assertIn("🔴 Tookliberties: 1 can't undo, 1 hard to undo, 1 costly to undo", out.splitlines()[1])
         order = [out.index(h) for h in ("#### Can't undo", "#### Hard to undo", "#### Costly to undo", "<details>")]
         self.assertEqual(order, sorted(order))
         self.assertIn("`migrations/2.sql:1`", out)

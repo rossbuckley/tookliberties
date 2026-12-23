@@ -1,1 +1,1 @@
-id,status,install_seconds,git_n,unasked_n,git_median_seconds,unasked_median_seconds,git_misses,unasked_misses,discoveries,warnings,wrong_warnings,interruptions,wrong_clearances,missed_by_both,kept,voluntary,recommend
+id,status,install_seconds,git_n,tookliberties_n,git_median_seconds,tookliberties_median_seconds,git_misses,tookliberties_misses,discoveries,warnings,wrong_warnings,interruptions,wrong_clearances,missed_by_both,kept,voluntary,recommend
