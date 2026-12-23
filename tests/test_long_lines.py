@@ -3,6 +3,7 @@ credential in the middle of such a line still has to be found and redacted."""
 import importlib.machinery
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import time
@@ -38,9 +39,9 @@ class LongLines(unittest.TestCase):
         self.tool._value_credentials("")   # compiles the patterns
         for name, line in shapes.items():
             with self.subTest(name):
-                start = time.perf_counter()
+                start = time.process_time()   # not the clock on the wall: a busy machine is not a slow pattern
                 self.tool._value_credentials(line)
-                self.assertLess(time.perf_counter() - start, 1)
+                self.assertLess(time.process_time() - start, 1)
 
     def test_telling_named_from_real_is_not_slow_either(self):
         tool, js = self.tool, self.tool.FileDiff(new_path="a.js")
@@ -48,10 +49,10 @@ class LongLines(unittest.TestCase):
         for unit in ('"verify=False",', "f(verify=False);", "/verify=False/,", "'\"`", "=/a", "=/[", '"(', "{"):
             with self.subTest(unit):
                 line = unit * (200_000 // len(unit)) + ";f(verify=False)"
-                start = time.perf_counter()
+                start = time.process_time()
                 for _ in tool._uses(tls, line, None, js):
                     pass
-                self.assertLess(time.perf_counter() - start, 2)   # 0.2 s at most here; minutes if it re-reads the line
+                self.assertLess(time.process_time() - start, 2)   # 0.2 s at most here; minutes if it re-reads the line
 
     def test_a_credential_inside_a_long_line_is_found_wherever_it_is(self):
         for before, after in ((RUN + " ", " " + RUN), (RUN, "/" + RUN), ("a://b:c/" * 100_000, " " + "a://" * 100_000)):
@@ -73,9 +74,9 @@ class LongLines(unittest.TestCase):
         repo = Repo({"src/data.js": 'export const DATA = "";\n'}, {})
         with open(repo.root + "/src/data.js", "w", encoding="utf-8") as out:
             out.write(line)
-        start = time.perf_counter()
+        start = os.times().children_user
         r = repo.scan()
-        self.assertLess(time.perf_counter() - start, 20)   # about a second; a slow CI machine gets some room
+        self.assertLess(os.times().children_user - start, 20)   # about two seconds of work; it was over ten minutes
         self.assertEqual([(d["file"], d["tier"]) for d in r["decisions"] if d["kind"] == "secret-committed"], [("src/data.js", "cant")])
         self.assertNotIn(PASSWORD, json.dumps(r))
         folder = tempfile.TemporaryDirectory()

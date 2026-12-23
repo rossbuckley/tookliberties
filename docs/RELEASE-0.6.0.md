@@ -13,6 +13,11 @@ Unasked is now called **Tookliberties**. It is the same tool, with a name that s
 **Fixed**
 
 - Code that only names a danger is no longer reported as if it did it: a regex that looks for `DROP TABLE`, `"verify=False"` in a list, help text or a docstring. Strings that are run, or that hold a call such as `get(url, verify=False)`, still count.
+- An auth check moved into a helper in the same file is no longer reported as removed from the routes that now run that helper, in Python, JavaScript and TypeScript. Each route is judged on its own. A route that does not run the helper is still reported, and so is every route when the helper refuses nobody, asks for less, or has its answer ignored.
+- When two routes lost the same check and only one of them got the helper, the other one used to go unreported if the helper repeated the check word for word. It is now reported.
+- `bin/license.py` is no longer reported as a changed licence. `LICENSE-MIT`, `COPYING.LESSER`, `NOTICE` and `UNLICENSE` now are.
+- In Python tests, writing the same expected value another way (`f"ok"` to `"ok"`, `r"abc"` to `"abc"`) is no longer a rewritten expectation. Changing `1` to `True` now is one.
+- Suppressions that name their rule, such as `# noqa: E402`, take one row for all files together in the report and the pull request comment. `--all` lists each one, and `--json` is unchanged apart from the order of rows with the same score.
 - `token = m.group(0)` and `password = values[0]` in source code are no longer reported as hardcoded credentials. In a `.env` file, where the text itself could be the password, they still are.
 - A real key inside a regex, such as `re.compile("sk_live_…")`, is now reported. Earlier versions skipped it.
 - Deleting a test command from CI is now reported even when a shell comparison such as `test "$A" = "1"` stays behind. The two used to be taken for the same check.

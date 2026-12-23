@@ -555,7 +555,12 @@ _CI = _Pattern(r"(^|/)\.github/workflows/|(^|/)\.gitlab-ci\.yml$|(^|/)\.circleci
 _INFRA = _Pattern(r"(^|/)(Dockerfile[\w.\-]*|docker-compose[\w.\-]*\.ya?ml|compose\.ya?ml|Procfile|fly\.toml"
                     r"|vercel\.json|netlify\.toml|serverless\.ya?ml|render\.yaml|app\.yaml|Chart\.yaml)$"
                     r"|\.(tf|dockerfile)$|(^|/)(k8s|kubernetes|helm|terraform|infra)/", re.I)
-_LICENSE = re.compile(r"(^|/)(LICEN[SC]E|COPYING)(\.\w+)?$", re.I)
+# A legal document, by its whole name: LICENSE, LICENCE.txt, LICENSE-MIT, COPYING.LESSER, NOTICE. `license.py` is code,
+# and `license-check` a script.
+_LICENSE = _Pattern(
+    r"(^|/)(?:(?i:(?:UN)?LICEN[SC]E|COPYING)(?:[-_.](?i:MIT|APACHE|BSD|0BSD|[AL]?GPL|MPL|ISC|ZLIB|BOOST|BSL|EPL|OFL|PSF|CC0|CC-BY|UNLICENSE|"
+    r"WTFPL|LESSER|LIB|RUNTIME|EXCEPTION|THIRD[-_]?PARTY)(?:[-_.v]*(?i:\d[\d.]*|clause|only|or|later|sa|nc|nd))*|[-_][A-Z\d]+(?:[-_.][A-Z\d]+)*)?"
+    r"|NOTICE)(?i:\.(?:txt|md|markdown|rst|adoc|html?))?$")
 
 
 # Logs, traces and table dumps. A line in one is a record of something that happened, not a setting
@@ -575,7 +580,7 @@ _TEST_NAME = _Pattern(r"(^|/)test_[^/]*\.\w+$|_test\.\w+$|\.spec\.\w+$", re.I)
 
 def is_noise(p): return base(p) in LOCKS or bool(_NOISE.search(p))
 def is_test(p): return bool(_TEST.search(p))
-def is_doc(p): return bool(_DOC.search(p)) and not _LICENSE.search(p)
+def is_doc(p): return bool(_DOC.search(p)) and (base(p).startswith("NOTICE") or not _LICENSE.search(p))
 def is_dump(p): return bool(_DUMP.search(p))
 def is_code(p): return not is_noise(p) and not is_doc(p) and not is_dump(p)
 def is_app_code(p): return is_code(p) and not is_test(p)
@@ -1455,24 +1460,625 @@ def _went_with_its_code(c: Change, f: FileDiff, h, i) -> bool:
     return False
 
 
+# ── an auth check that moved into a helper of the same file ─────────────────
+# `if user.role != "admin": raise ...` leaves three routes for `_require_admin(user)`. Each route is judged on its own:
+# it keeps its check only when it now runs a helper that itself refuses people. The helper has to be in the file, has to
+# refuse on a condition, and has to ask for the same privilege; the route has to run it where the old check stood, not
+# after the work, inside a new `if`, or with its answer thrown away. Anything this cannot follow is reported as before.
+
+_REFUSED = re.compile(r"(?i)\b40[13]\b|forbidden|unauthori")
+_PRIVILEGE = {"admin", "owner", "role", "scope", "permission", "staff", "superuser", "tenant", "member", "csrf", "root"}
+_REFUSES = {"require", "requires", "ensure", "verify", "check", "assert", "authorize", "authorise", "authenticate", "enforce", "validate", "guard"}
+_ASKS = {"is", "has", "can", "get", "load", "find"}
+_WHO = {"user", "login", "logged", "session", "principal", "identity", "anonymou", "account", "signed"}   # without a last s, as _subjects() has them
+_NO_SUBJECT = {w.rstrip("s") for w in _REFUSES | _ASKS | set("""if not none null undefined true false and or in await async return raise throw new http exception error
+    request req response res header cookie arg param query body data state ctx context self cls this current value id len str bool int abort status""".split())}
+_WIRED = _Pattern(r"(?i)before|middleware")
+_RUN_FIRST = {"dispatch", "initial", "prepare", "__init__", "__call__", "get_permissions", "check_permissions", "get_queryset"}
+
+
+def _authy(text: str) -> bool:
+    return bool(_REFUSED.search(text)) or any(_auth_ident(t) for t in _IDENT.findall(text)) or bool(_privileges(text))
+
+
+def _privileges(text: str) -> set:
+    return {{"perms": "permission", "perm": "permission"}.get(w, w.rstrip("s")) for t in _IDENT.findall(text) for w in words(t)} & _PRIVILEGE
+
+
+def _subjects(text: str) -> set:
+    """What a check is about: {"token"} for `if not request.headers.get("token")`, {"who"} for `if not user.is_authenticated`."""
+    ws = {w.rstrip("s") for t in _IDENT.findall(text) for w in words(t)}
+    return {"who" if w in _WHO or w.startswith("auth") else "token" if w in ("jwt", "bearer") else w for w in ws if len(w) > 1} - _NO_SUBJECT
+
+
+def _asks_enough(old: str, helper: str, call: str) -> bool:
+    """Does the helper ask what the old check asked: about the same thing, for the same privilege, and with the values it
+    was compared with? A helper that turns away a malformed proof does not answer for the check that the outcome was allowed."""
+    have = _subjects(helper)
+    for part in re.split(r"\bor\b|\band\b|&&|\|\|", old):
+        about = _subjects(part)
+        if not (about - {"who"} or about) & have:
+            return False
+    helper += " " + call
+    want, have = _privileges(old), _privileges(helper)
+    values = {v.lower() for part in re.findall(r"""(?:[=!]=|\bin\b)\s*[\[({]?((?:\s*['"][^'"]*['"],?)+)""", old) for v in re.findall(r"""['"]([^'"]+)['"]""", part)}
+    return (want - {"role", "scope", "permission"} or want) <= have and all(v in helper.lower() for v in values)
+
+
+def _whole(c: Change, f: FileDiff, sign: str) -> list:
+    """Every line of one side of a file, or nothing when only part of it is known."""
+    fd = c.refetch(f.path) if c.refetch and f.status in ("modified", "renamed") else None
+    lines = [l for h in fd.hunks for l in h if l.sign in (" ", sign)] if fd else []
+    return lines if lines and all((l.old if sign == "-" else l.new) == n for n, l in enumerate(lines, 1)) else []
+
+
+class _PyShape:
+    """The functions of one side of a Python file, and what each of them does about access."""
+
+    def __init__(self, lines: list):
+        import ast
+        self.ast, self.lines, self.fns, self.memo, self.owner, self.loose = ast, lines, {}, {}, None, None
+        self.tree = _py_tree("\n".join(l.text for l in lines))
+        self.rebound = {n.id for st in self.tree.body for n in ast.walk(st) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                        and not isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        self.rebound |= {(n.asname or n.name) for st in self.tree.body if isinstance(st, (ast.Import, ast.ImportFrom)) for n in st.names}
+        self.collect(self.tree, "")
+        self.by_name = {}
+        for q in self.fns:
+            self.by_name.setdefault(q.rpartition(".")[2], []).append(q)
+
+    def collect(self, node, prefix):
+        for n in self.ast.iter_child_nodes(node):
+            if isinstance(n, (self.ast.FunctionDef, self.ast.AsyncFunctionDef, self.ast.ClassDef)):
+                self.fns.setdefault(prefix + n.name, []).append(n)
+                self.collect(n, prefix + n.name + ".")
+            elif isinstance(n, self.ast.stmt) or isinstance(n, self.ast.ExceptHandler):
+                self.collect(n, prefix)
+
+    def start(self, fn):
+        return min([fn.lineno, *(d.lineno for d in fn.decorator_list)])
+
+    def at(self, no: int) -> str:
+        """The innermost function around a line, decorators included."""
+        if self.owner is None:   # outer functions come first, so an inner one writes over them
+            self.owner = [""] * (len(self.lines) + 1)
+            for q, nodes in self.fns.items():
+                for n in nodes:
+                    if not isinstance(n, self.ast.ClassDef):
+                        self.owner[self.start(n):n.end_lineno + 1] = [q] * (n.end_lineno + 1 - self.start(n))
+        return self.owner[no]
+
+    def get(self, name: str):
+        nodes = self.fns.get(name, ())
+        return nodes[0] if len(nodes) == 1 and name not in self.rebound else None
+
+    def said(self, node) -> str:
+        try:
+            return self.ast.unparse(node)
+        except (AttributeError, RecursionError, ValueError):
+            return ""
+
+    def resolve(self, func, inside: str) -> str:
+        """The name of the function in this file that a reference means, or ""."""
+        a = self.ast
+        if isinstance(func, a.Name):
+            fn = self.get(inside)
+            if fn is not None and not isinstance(fn, a.ClassDef) and (f"{inside}.{func.id}" in self.fns or func.id in {
+                    x.arg if isinstance(x, a.arg) else x.id for x in a.walk(fn)
+                    if isinstance(x, a.arg) or isinstance(x, a.Name) and isinstance(x.ctx, a.Store)}):
+                return ""   # another thing of that name
+            return func.id if self.get(func.id) is not None else ""
+        if isinstance(func, a.Attribute) and isinstance(func.value, a.Name):
+            owner = inside.rpartition(".")[0] if func.value.id in ("self", "cls") else func.value.id
+            return f"{owner}.{func.attr}" if owner and self.get(f"{owner}.{func.attr}") is not None else ""
+        return ""
+
+    def leaves(self, body: list) -> str:
+        """How a branch ends: "stops" (raises, aborts), "answers" (returns something to look at), or ""."""
+        a = self.ast
+        for st in body:
+            if isinstance(st, a.Raise):
+                return "stops"
+            if isinstance(st, a.Expr) and isinstance(st.value, a.Call) and re.fullmatch(
+                    r"(?:[\w.]*\.)?(?:abort|exit|_exit|fail)", self.said(st.value.func)):
+                return "stops"
+            if isinstance(st, a.Return):
+                return "answers" if st.value is not None and not (isinstance(st.value, a.Constant) and st.value.value is None) else ""
+        return ""
+
+    def constant(self, test) -> bool:
+        return not any(isinstance(n, (self.ast.Name, self.ast.Attribute)) for n in self.ast.walk(test))
+
+    def swallows(self, st) -> bool:
+        return any(not self.leaves(h.body) for h in st.handlers)
+
+    def call(self, value):
+        """(the call a statement makes, is it awaited)."""
+        awaited = isinstance(value, self.ast.Await)
+        value = value.value if awaited else value
+        return (value if isinstance(value, self.ast.Call) else None), awaited
+
+    def does(self, name: str, depth: int = 0) -> tuple:
+        """(what running this function does about access, what wrapping something in it does)."""
+        if name in self.memo:
+            return self.memo[name]
+        self.memo[name] = ("", "")   # a cycle checks nothing
+        node = self.get(name)
+        if node is None or depth > 4:
+            return "", ""
+        if isinstance(node, self.ast.ClassDef):   # Depends(RoleChecker("admin"))
+            out = ("", self.does(name + ".__call__", depth + 1)[0])
+        else:
+            inner = [self.does(q, depth + 1) for q in self.fns if q.startswith(name + ".") and q.count(".") <= name.count(".") + 2]
+            wraps = {x for pair in inner for x in pair}
+            out = (self.scan(node.body, name, depth), "stops" if "stops" in wraps else "answers" if "answers" in wraps else "")
+        self.memo[name] = out
+        return out
+
+    def scan(self, body: list, name: str, depth: int) -> str:
+        a, found, passed = self.ast, "", False
+        for st in body:
+            if isinstance(st, a.If) and not self.constant(st.test):
+                how = self.leaves(st.body) or self.leaves(st.orelse)
+                if how and _authy(self.said(st.test) + " " + " ".join(self.said(x) for x in (*st.body, *st.orelse) if isinstance(x, (a.Raise, a.Return, a.Expr)))):
+                    if how == "stops":
+                        return "stops"
+                    found = "answers"
+                passed = passed or _authy(self.said(st.test)) and any(isinstance(x, a.Return) for x in st.body)
+            elif isinstance(st, a.Assert):
+                if not self.constant(st.test) and _authy(self.said(st.test)):
+                    return "stops"
+            elif isinstance(st, a.Raise):
+                return "stops" if passed else found   # `if admin: return`, then refuse
+            elif isinstance(st, a.Return):
+                v = st.value
+                call, _ = self.call(v) if v is not None else (None, False)
+                got = self.effect(call, name, depth) if call else ""
+                return got or found or ("answers" if v is not None and not self.constant(v) and not call and _authy(self.said(v)) else "")
+            elif isinstance(st, (a.Expr, a.Assign, a.AnnAssign)):
+                call, _ = self.call(st.value) if st.value is not None else (None, False)
+                if call and self.effect(call, name, depth) == "stops":
+                    return "stops"
+            elif isinstance(st, (a.With, a.AsyncWith)):
+                got = self.scan(st.body, name, depth)
+                if got == "stops":
+                    return got
+                found = found or got
+            elif isinstance(st, a.Try):
+                if any(self.leaves(h.body) == "stops" and _authy(self.said(h)) for h in st.handlers) and any(
+                        isinstance(n, a.Call) for x in st.body for n in a.walk(x)):
+                    return "stops"   # `try: decode(token)`, `except: raise 401`
+                if not self.swallows(st) and self.scan(st.body, name, depth) == "stops":
+                    return "stops"
+        return found
+
+    def effect(self, call, name: str, depth: int) -> str:
+        local = self.resolve(call.func, name)
+        if local:
+            return self.does(local, depth + 1)[0]
+        said = self.said(call.func)
+        last = said.rpartition(".")[2]
+        if last in self.fns or not _auth_ident(last):
+            return ""   # defined here in a way this cannot follow, or nothing to do with access
+        ws = set(words(last))
+        return "answers" if ws & _ASKS else "stops" if ws & _REFUSES else ""
+
+    def names(self, node) -> set:
+        a = self.ast
+        return {n.id if isinstance(n, a.Name) else n.attr for n in a.walk(node) if isinstance(n, (a.Name, a.Attribute))}
+
+    # -- the check that went, seen from the old side --
+
+    def around(self, name: str, no: int) -> tuple:
+        """(the old check, the conditions it stood under, what came after it in its block)."""
+        a, fn = self.ast, self.get(name)
+        if fn is None:
+            return None
+        for d in fn.decorator_list:
+            if d.lineno <= no <= d.end_lineno:
+                return self.said(d), set(), set()
+        body, under = fn.body, set()
+        while True:
+            i, st = next(((i, x) for i, x in enumerate(body) if x.lineno <= no <= x.end_lineno), (0, None))
+            if st is None:
+                return "", under, set()
+            inner = [b for b in (getattr(st, k, None) for k in ("body", "orelse", "finalbody")) if isinstance(b, list)]
+            inner += [h.body for h in getattr(st, "handlers", ())]
+            deeper = next((b for b in inner if b and b[0].lineno <= no <= b[-1].end_lineno), None)
+            exits = isinstance(st, a.If) and (self.leaves(st.body) or self.leaves(st.orelse))
+            if deeper is None or exits and st.lineno <= no <= st.end_lineno and deeper is not st.orelse:
+                said = self.said(st.test) if isinstance(st, (a.If, a.Assert)) else self.said(st)
+                return said, under, {self.said(x) for x in body[i + 1:]}
+            if isinstance(st, a.If):
+                under.add(self.said(st.test))
+            body = deeper
+
+    # -- the helper that replaced it, seen from the new side --
+
+    def helpers(self, name: str, under: set, after: set) -> list:
+        """[(helper, how the call reads)] for each helper of this file that this function runs, and that refuses."""
+        a, fn, out = self.ast, self.get(name), []
+        if fn is None:
+            return out
+        for d in fn.decorator_list:
+            direct = self.resolve(d.func if isinstance(d, a.Call) else d, "")
+            if direct and self.does(direct)[1]:
+                out.append((direct, self.said(d)))
+            elif not direct:
+                out += self.depends(d)
+        for x in (*fn.args.defaults, *(k for k in fn.args.kw_defaults if k), *(g.annotation for g in a.walk(fn.args) if isinstance(g, a.arg) and g.annotation)):
+            out += self.depends(x)
+        self.body_helpers(fn.body, name, under, after, set(), out)
+        return out
+
+    def depends(self, node) -> list:
+        a, out = self.ast, []
+        for n in a.walk(node):
+            if isinstance(n, a.Call) and n.args and self.said(n.func).rpartition(".")[2] in ("Depends", "Security"):
+                arg = n.args[0]
+                made = isinstance(arg, a.Call)
+                h = self.resolve(arg.func if made else arg, "")
+                if h and self.does(h)[1 if made else 0] == "stops":
+                    out.append((h, self.said(arg)))
+        return out
+
+    def body_helpers(self, body, name, under, after, waiting, out) -> bool:
+        """Walk what always runs, in order, up to the first thing the old check stood in front of."""
+        a = self.ast
+        for st in body:
+            if isinstance(st, (a.Expr, a.Assign, a.AnnAssign, a.Return)):
+                call, awaited = self.call(st.value) if st.value is not None else (None, False)
+                h = self.resolve(call.func, name) if call else ""
+                if h:
+                    does = self.does(h)[0]
+                    runs = isinstance(self.get(h), a.AsyncFunctionDef) == awaited
+                    if runs and (does == "stops" or does and isinstance(st, a.Return)):
+                        out.append((h, self.said(call)))
+                    elif runs and does and isinstance(st, a.Assign):
+                        waiting |= {(n.id, h, self.said(call)) for t in st.targets for n in a.walk(t) if isinstance(n, a.Name)}
+            elif isinstance(st, (a.If, a.Assert)):
+                exits = isinstance(st, a.Assert) or self.leaves(st.body) or self.leaves(st.orelse)
+                parts = st.test.values if isinstance(st.test, a.BoolOp) else [st.test]
+                helped = lambda p: any(isinstance(n, a.Call) and self.resolve(n.func, name) for n in a.walk(p))
+                if exits and all(_authy(self.said(p)) or helped(p) for p in parts):
+                    for n in a.walk(st.test):
+                        if isinstance(n, a.Call) and (h := self.resolve(n.func, name)) and self.does(h)[0]:
+                            if not isinstance(self.get(h), a.AsyncFunctionDef) or f"await {self.said(n)}" in self.said(st.test):
+                                out.append((h, self.said(n)))
+                if exits:
+                    used = self.names(st.test)
+                    out += [(h, said) for v, h, said in waiting if v in used]
+                if isinstance(st, a.If) and self.said(st.test) in under:
+                    self.body_helpers(st.body, name, under, after, waiting, out)
+            elif isinstance(st, (a.With, a.AsyncWith)) or isinstance(st, a.Try) and not self.swallows(st):
+                if self.body_helpers(st.body, name, under, after, waiting, out):
+                    return True
+            if self.said(st) in after or isinstance(st, (a.Return, a.Raise)):
+                return True
+        return False
+
+    def asks_for(self, helper: str) -> str:
+        """The code with which a helper decides. What its error message says is left out."""
+        a, said = self.ast, [helper]
+        for n in (n for q in {helper} | {q for q in self.reaches(helper) if any(self.does(q))} for f in self.fns[q] for n in a.walk(f)):
+            if isinstance(n, (a.If, a.Assert)):
+                said.append(self.said(n.test))
+            elif isinstance(n, (a.Assign, a.AnnAssign, a.Return, a.Compare)) or isinstance(n, a.Expr) and isinstance(n.value, (a.Call, a.Await)):
+                said.append(self.said(n))
+        return " ".join(said)
+
+    def wired(self, names: set) -> bool:
+        """Is one of these run for more than the functions that call it: a hook, a middleware, a router's dependency?"""
+        a = self.ast
+        if any(q.rpartition(".")[2] in _RUN_FIRST for q in names) or any(
+                _WIRED.search(self.said(d)) for q in names for n in self.fns.get(q, ()) for d in n.decorator_list):
+            return True
+        def outside(node):
+            for n in a.iter_child_nodes(node):
+                if not isinstance(n, (a.FunctionDef, a.AsyncFunctionDef)):
+                    yield n
+                    yield from outside(n)
+        if self.loose is None:
+            self.loose = {n.id if isinstance(n, a.Name) else n.attr for n in outside(self.tree)
+                          if isinstance(n, (a.Name, a.Attribute)) and isinstance(n.ctx, a.Load)}
+        return any(q.rpartition(".")[2] in self.loose for q in names)
+
+    def reaches(self, name: str) -> set:
+        """Every function of this file that this one names, directly or through another."""
+        seen, todo = set(), [name]
+        while todo and len(seen) < 200:
+            for n in self.fns.get(todo.pop(), ()):
+                for q in (q for x in self.names(n) for q in self.by_name.get(x, ())):
+                    if q not in seen:
+                        seen.add(q)
+                        todo.append(q)
+        return seen
+
+
+_JS_UNIT = _Pattern(r"^\s*(?:export\s+)?(?:default\s+)?(?:(?:async\s+)?function\s*\*?\s*([\w$]+)|(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=.*?(?:=>|\bfunction\b|\($)|"
+                    r"(?:(?:static|async|public|private|protected)\s+)*(?!(?:if|for|while|switch|catch|function|return|else|do|try)\b)([\w$]+)\s*\([^()]*\)[^{;=]*\{\s*$)")
+_JS_RETURNS_FN = re.compile(r"^\s*return\s+(?:async\s+)?(?:function\b|(?:\([^()]*\)|[\w$]+)\s*=>)")
+_JS_CALL = re.compile(r"^\s*(?:(?:const|let|var)\s+[^=]+=\s*|(return)\s+)?(await\s+)?(?:this\.)?([\w$.]+)\(")
+_JS_EXIT = re.compile(r"\b(?:(?P<stops>throw)\b|(?:return\b.*?)?(?P<responds>\bnext\(\s*\w|\b(?:status|sendStatus|writeHead)\(\s*4\d\d)|"
+                      r"(?P<answers>return)\s+(?!;|$|undefined|null|next\(\s*\))\S)")
+
+
+class _JsShape:
+    """The same questions about a JavaScript or TypeScript file, answered from its lines and braces."""
+
+    def __init__(self, lines: list, path: str):
+        text = _in_text(path, [l.text for l in lines])
+        self.raw = ["" if n in text or is_comment(l.text) else _strip_trailing_comment(l.text) for n, l in enumerate(lines)]
+        self.bare = [_bare_code(t) for t in self.raw]
+        self.net = [(t.count("(") - t.count(")"), t.count("{") - t.count("}")) for t in self.bare]
+        self.fns, self.memo, self.inside, self.owner, self.loose = {}, {}, {}, None, None
+        for n, t in enumerate(self.raw):
+            route, m = _routes(t, path), _JS_UNIT.match(self.bare[n])
+            if route or m:
+                name = " ".join(route) if route else next(g for g in m.groups() if g)
+                self.fns.setdefault(name, []).append((n, self.end(n)))
+
+    def end(self, start: int) -> int:
+        p = b = 0
+        for n in range(start, len(self.net)):
+            p, b = p + self.net[n][0], b + self.net[n][1]
+            if p <= 0 and b <= 0 and not (n == start and re.search(r"\)\s*$", self.bare[n]) and n + 1 < len(self.bare) and self.bare[n + 1].strip() == "{"):
+                return n
+        return len(self.net) - 1
+
+    def at(self, no: int) -> str:
+        if self.owner is None:
+            self.owner = [""] * (len(self.raw) + 1)
+            for a, b, q in sorted((a, -b, q) for q, ns in self.fns.items() for a, b in ns if b > a or " " in q):
+                self.owner[a + 1:2 - b] = [q] * (1 - b - a)
+        return self.owner[no]
+
+    def get(self, name: str):
+        ns = self.fns.get(name, ())
+        return ns[0] if len(ns) == 1 else None
+
+    def body(self, name: str) -> list:
+        """[(line, the lines whose blocks it stands in)] after the one that opens the function."""
+        if name in self.inside:
+            return self.inside[name]
+        a, b = self.get(name)
+        out, stack = [], []
+        for n in range(a, b + 1):
+            t = self.bare[n].strip()
+            if t.startswith("}") and stack:
+                stack.pop()
+                if t.rstrip().endswith("{"):
+                    stack.append(norm(self.raw[n]))
+                continue
+            if stack and t:
+                out.append((n, tuple(stack[1:])))
+            for _ in range(max(0, self.net[n][1])):
+                stack.append(norm(self.raw[n]))
+            for _ in range(min(len(stack), max(0, -self.net[n][1]))):
+                stack.pop()
+        self.inside[name] = out
+        return out
+
+    def exit(self, n: int) -> tuple:
+        """(how a condition on this line ends, the text of its end)."""
+        t = self.raw[n]
+        for k in range(n, min(n + 4, len(self.raw))):
+            said = t if k == n else self.raw[k]
+            if k > n and re.match(r"\s*\}", said):
+                break
+            m = _JS_EXIT.search(_bare_code(said))
+            if m:
+                return m.lastgroup, said
+        return "", ""
+
+    def does(self, name: str, depth: int = 0) -> tuple:
+        if name in self.memo:
+            return self.memo[name]
+        self.memo[name] = ("", "")
+        if self.get(name) is None or depth > 4:
+            return "", ""
+        a, b = self.get(name)
+        if a == b:   # const isAdmin = (u) => u.role === 'admin'
+            said = self.raw[a].partition("=>")[2]
+            self.memo[name] = ("answers" if said and _authy(said) else "", "")
+            return self.memo[name]
+        body = self.body(name)
+        made = [(n, u[1:]) for n, u in body if u and _JS_RETURNS_FN.match(u[0])]
+        self.memo[name] = (self.scan(body, depth), self.scan(made, depth))
+        return self.memo[name]
+
+    def scan(self, body: list, depth: int) -> str:
+        found, passed = "", False
+        for n, under in body:
+            if under:
+                continue
+            t, bare = self.raw[n], self.bare[n]
+            if re.match(r"\s*if\s*\(", bare):
+                how, end = self.exit(n)
+                cond = t.partition(end)[0] if end != t and end else _condition(bare)
+                if {x for x in _IDENT.findall(_condition(bare)) if x not in _KEYWORDS and x != "if"}:
+                    if how and _authy(t + " " + end):
+                        found = how if how in ("stops", "responds") else found or how
+                        if how == "stops":
+                            return how
+                    passed = passed or _authy(cond) and bool(re.search(r"\breturn\b", " ".join(self.raw[n:n + 3])))
+                continue
+            m = _JS_CALL.match(bare)
+            if m:
+                got = self.effect(m.group(3), bool(m.group(2)), depth)
+                if got == "stops" or m.group(1) and got:
+                    return got
+            how, end = self.exit(n) if _JS_EXIT.search(bare) else ("", "")
+            if re.match(r"\s*(?:throw|return)\b", bare) or how in ("stops", "responds"):
+                if passed and how in ("stops", "responds"):
+                    return how
+                return found or ("answers" if how == "answers" and not _JS_RETURNS_FN.match(bare) and _authy(bare) else "")
+            if re.match(r"\s*next\(\s*\)", bare):
+                return found
+        return found
+
+    def effect(self, said: str, awaited: bool, depth: int) -> str:
+        last = said.rpartition(".")[2]
+        if last in self.fns:
+            got = self.does(last, depth + 1)[0]
+            return got if awaited or not self.is_async(last) else ""
+        ws = set(words(last))
+        return "" if not _auth_ident(last) else "answers" if ws & _ASKS else "stops" if ws & _REFUSES else ""
+
+    def is_async(self, name: str) -> bool:
+        got = self.get(name)
+        return got is not None and bool(re.search(r"\basync\b", self.bare[got[0]]))
+
+    def names(self, name: str) -> set:
+        return {t for a, b in self.fns.get(name, ()) for n in range(a, b + 1) for t in _IDENT.findall(self.bare[n])} - {name}
+
+    def around(self, name: str, no: int):
+        body = self.body(name) if self.get(name) is not None else []
+        at = next((k for k, (n, _) in enumerate(body) if n == no - 1), None)
+        if at is None:
+            return self.raw[no - 1], set(), set()   # in the line that opens it: a middleware
+        n, under = body[at]
+        own = norm(self.raw[n])
+        rest = [m for m, u in body[at + 1:] if own not in u and not (m == n + 1 and _EXIT_LINE.match(self.raw[m]))]
+        return _condition(self.raw[n]) if "if" in self.bare[n] else self.raw[n], set(under), {norm(self.raw[m]) for m in rest}
+
+    def helpers(self, name: str, under: set, after: set) -> list:
+        got, out = self.get(name), []
+        if got is None:
+            return out
+        head = ""
+        for n in range(got[0], got[1] + 1):
+            head += self.bare[n] + " "
+            if "=>" in head or re.search(r"\bfunction\b", head) or n > got[0] + 12:
+                break
+        head = re.sub(r"(?:\([^()]*\)|[\w$]+)\s*(?::[^=()]*)?=>.*|\bfunction\b.*", "", head)
+        for m in re.finditer(r"([\w$]+)(\s*\()?", head):
+            h = m.group(1)
+            if h != name and self.get(h) is not None and self.does(h)[1 if m.group(2) else 0] in ("stops", "responds"):
+                out.append((h, " ".join(self.raw[got[0]:n + 1])))
+        for n, u in self.body(name):
+            if not set(u) <= under:
+                continue
+            t, m = self.bare[n], _JS_CALL.match(self.bare[n])
+            if m and m.group(3) in self.fns:
+                does = self.effect(m.group(3), bool(m.group(2)), 0)
+                if does == "stops" or does and m.group(1):
+                    out.append((m.group(3), self.raw[n]))
+            elif re.match(r"\s*if\s*\(", t) and re.search(r"\breturn\b|\bthrow\b", " ".join(self.bare[n:n + 3])):
+                cond = t[t.index("("):]
+                calls = lambda s: [h for h in re.findall(r"([\w$]+)\(", s) if self.get(h) is not None and self.does(h)[0]
+                                   and (not self.is_async(h) or re.search(r"\bawait\s+(?:this\.)?" + re.escape(h) + r"\(", s))]
+                if all(_authy(p) or calls(p) for p in re.split(r"&&|\|\|", _condition(cond))):
+                    out += [(h, self.raw[n]) for h in calls(cond)]
+            if norm(self.raw[n]) in after or not u and re.match(r"\s*(?:return|throw)\b", t):
+                break
+        return out
+
+    def asks_for(self, helper: str) -> str:
+        every = {helper} | {q for q in self.reaches(helper) if any(self.does(q))}
+        return helper + " " + " ".join(re.split(r"\bthrow\b|\bres\.|\bnext\(", self.raw[n])[0] for q in every for a, b in self.fns[q] for n in range(a, b + 1))
+
+    def wired(self, names: set) -> bool:
+        if names & _RUN_FIRST or any(_WIRED.search(q) for q in names):
+            return True
+        if self.loose is None:
+            within = {n for ns in self.fns.values() for a, b in ns for n in range(a, b + 1)}
+            self.loose = {i for n, t in enumerate(self.bare) for i in _IDENT.findall(t)
+                          if ".use(" in t or n not in within and not re.match(r"\s*(?:export\b|module\.exports|exports\.)", t)}
+        return bool(names & self.loose)
+
+    def reaches(self, name: str) -> set:
+        seen, todo = set(), [name]
+        while todo and len(seen) < 200:
+            for q in self.names(todo.pop()) & set(self.fns) - seen:
+                seen.add(q)
+                todo.append(q)
+        return seen
+
+
+def _shapes(c: Change, f: FileDiff):
+    """(the file before, the file after), or None where it cannot be read whole."""
+    cache = c.__dict__.setdefault("_shape_cache", {})
+    if id(f) not in cache:
+        pair = None
+        if f.path.endswith(".py") or _JS_FILE.search(f.path):
+            old, new = _whole(c, f, "-"), _whole(c, f, "+")
+            if old and new:
+                try:
+                    make = _PyShape if f.path.endswith(".py") else lambda lines: _JsShape(lines, f.path)
+                    pair = make(old), make(new)
+                except (SyntaxError, ValueError, RecursionError, MemoryError):
+                    pair = None   # cannot be followed, so no removed check in it is excused
+        cache[id(f)] = pair
+    return cache[id(f)]
+
+
+def _runs_helper(shapes: tuple, name: str, l) -> bool:
+    old, new = shapes
+    said, under, after = old.around(name, l.old) or ("", set(), set())
+    before = {q for q in old.reaches(name) if any(old.does(q))}   # it ran this one already: one check fewer is one fewer
+    return any(h not in before and _asks_enough(said or l.text, new.asks_for(h), how) for h, how in new.helpers(name, under, after))
+
+
+def _moved_to_helper(c: Change, f: FileDiff, l) -> bool:
+    """Does the function this check was taken out of now run a helper of the same file that makes the check?"""
+    shapes = _shapes(c, f)
+    name = shapes[0].at(l.old) if shapes else ""
+    try:
+        return bool(name) and shapes[1].get(name) is not None and _runs_helper(shapes, name, l)
+    except RecursionError:
+        return False
+
+
+def _left_behind(c: Change, f: FileDiff, l) -> bool:
+    """The check reappears in this file, but in another function, which this one does not run: two routes lost it
+    and only one got the helper."""
+    shapes = _shapes(c, f)
+    name = shapes[0].at(l.old) if shapes else ""
+    if not name or shapes[1].get(name) is None:
+        return False
+    new, text, mine = shapes[1], norm(l.text), _tokens(l.text)
+    cache = c.__dict__.setdefault("_homes_cache", {})
+    try:
+        if id(f) not in cache:
+            by, checks = {}, []
+            for x in f.lines("+"):
+                if x.text.strip() and not is_comment(x.text):
+                    q = new.at(x.new)
+                    by.setdefault(q, []).append(x)
+                    checks.append((norm(x.text), _tokens(x.text) if _GUARDISH.search(x.text) or _BARE_CHECK.match(x.text) else set(), q))
+            cache[id(f)] = by, checks, {}
+        by, checks, homes_of = cache[id(f)]
+        if text not in homes_of:   # forty routes lose the same line; look for it once
+            homes_of[text] = {q for t, theirs, q in checks if t == text or mine and theirs and len(mine & theirs) / min(len(mine), len(theirs)) >= 0.6}
+        homes = homes_of[text]
+        if not homes or "" in homes or name in homes or new.wired(homes) or any(name in new.reaches(q) for q in homes):
+            return False   # still here, run for everyone, or gone up to whoever calls this
+        if any(_authy(x.text) and not re.match(r"\s*(?:raise|throw|return)\b", x.text) and not any(t in new.fns for t in _IDENT.findall(x.text))
+               for x in by.get(name, ())):
+            return False   # another check took its place
+        return not _runs_helper(shapes, name, l)
+    except RecursionError:
+        return False
+
+
 def d_removed_checks(c: Change):
-    gone = {}       # auth identifier -> (is_definition, file, DLine)
-    stripped = {}   # auth identifier -> (file, DLine) where a line was edited to drop it
+    gone = {}       # auth identifier -> [(is_definition, file, DLine)]
+    stripped = {}   # auth identifier -> [(file, DLine)] where a line was edited to drop it
     for f in c.files:
         if not is_app_code(f.path) or f.status == "deleted" or manifest_kind(f.path):
             continue
         for h in f.hunks:
             for i, l in enumerate(h):
-                if l.sign != "-" or is_comment(l.text) or not l.text.strip() or norm(l.text) in c.added_norm:
+                if l.sign != "-" or is_comment(l.text) or not l.text.strip():
                     continue
-                if not _IMPORT.match(l.text):
+                reappears = norm(l.text) in c.added_norm
+                if not reappears and not _IMPORT.match(l.text):
                     for ident in _IDENT.findall(_strip_regex_lits(l.text)):
                         if _auth_ident(ident):
-                            cand = (bool(_DEF.match(l.text)), f.path, l)
-                            if ident not in gone or (gone[ident][0] and not cand[0]):
-                                gone[ident] = cand
-                            if ident not in stripped and _edited_without(ident, l.text, h):
-                                stripped[ident] = (f.path, l)
+                            gone.setdefault(ident, []).append((bool(_DEF.match(l.text)), f, l))
+                            if _edited_without(ident, l.text, h):
+                                stripped.setdefault(ident, []).append((f, l))
                 # A check is a condition whose very next step is to refuse: `if bad: raise`, `assert ok`,
                 # `raise X unless ok`, `validate(x)`. An `if` that merely has an error somewhere below it is not.
                 g = _GUARD.match(l.text)
@@ -1482,22 +2088,29 @@ def d_removed_checks(c: Change):
                                 or (_EXIT_LINE.match(nxt) and _FAIL.search(nxt))))
                         or _POSTFIX_GUARD.match(l.text) or _BARE_CHECK.match(l.text)):
                     continue
-                if _rewritten(l.text, h):
-                    continue
                 is_auth = (any(_auth_ident(t) for t in _IDENT.findall(_strip_regex_lits(body)))
                            or re.search(r"\b40[13]\b|forbidden|unauthori", _strip_regex_lits(body), re.I))
-                if not is_auth and _went_with_its_code(c, f, h, i):
+                if reappears or _rewritten(l.text, h):
+                    if not (is_auth and _left_behind(c, f, l)):
+                        continue
+                elif is_auth and _moved_to_helper(c, f, l) or not is_auth and _went_with_its_code(c, f, h, i):
                     continue
                 cond = clip(re.sub(r"[{:]\s*$", "", l.text), 60)
                 yield Finding("auth-removed" if is_auth else "validation-removed",
                               f"Removed {'auth ' if is_auth else ''}check: `{cond}`", f.path, l.old, l.text, sign="-",
                               short=f"`{clip(cond, 40)}`", subjects=tuple(sorted(_tokens(l.text))))
-    for ident, (_, path, l) in gone.items():
+    for ident, spots in gone.items():
         if ident in stripped:
-            path, l = stripped[ident]
+            at = next(((f, l) for f, l in stripped[ident] if not _moved_to_helper(c, f, l)), None)
         elif re.search(r"(?<![\w$])" + re.escape(ident) + r"(?![\w$])", c.added_code):
             continue   # still used somewhere in the new code
-        yield Finding("auth-removed", f"Removed auth check: `{ident}`", path, l.old, l.text, sign="-",
+        else:
+            used = [(f, l) for defines, f, l in spots if not defines]
+            at = next(((f, l) for f, l in used if not _moved_to_helper(c, f, l)), None) if used else spots[0][1:]
+        if at is None:
+            continue   # everything that used it now runs a helper that makes the check
+        f, l = at
+        yield Finding("auth-removed", f"Removed auth check: `{ident}`", f.path, l.old, l.text, sign="-",
                       short=f"`{ident}`", subjects=(ident,))
 
 
@@ -3873,7 +4486,28 @@ _X_START = _Pattern(r"\bassert|\bexpect\s*\(|\brequire\.\w+\(|^\s*if\b.*[!=]=")
 _GO_FAILS = _Pattern(r"\bt\.(?:Error|Fatal)")
 
 
-def _x_tokens(text: str) -> tuple:
+def _x_string(t: str) -> str:
+    """A Python string as the value it has when the test runs: `f"ok"`, `r"ok"` and `"\\x6fk"` are all "ok". Bytes stay
+    bytes, and an f-string that fills something in is left as it was written: "" says so."""
+    import ast
+    try:
+        node = _py_tree(t, mode="eval").body
+    except (ValueError, SyntaxError, RecursionError, MemoryError):
+        return ""
+    if isinstance(node, ast.JoinedStr):
+        if not all(isinstance(v, ast.Constant) for v in node.values):
+            return ""
+        value = "".join(v.value for v in node.values)
+    else:
+        value = getattr(node, "value", None)
+    if not isinstance(value, (str, bytes)):
+        return ""
+    chars = value if isinstance(value, str) else value.decode("latin-1")
+    return ("" if isinstance(value, str) else "b") + '"' + "".join(
+        ch if ch.isprintable() and ch != "\\" and (ch < "\x7f" or isinstance(value, str)) else ascii(ch)[1:-1] for ch in chars) + '"'
+
+
+def _x_tokens(text: str, python: bool = False) -> tuple:
     out = []
     for m in _X_TOKEN.finditer(text):
         kind, t = m.lastgroup, m.group(0)
@@ -3881,7 +4515,8 @@ def _x_tokens(text: str) -> tuple:
             head = re.match(r"[A-Za-z]*", t).group(0)
             body = t[len(head):]
             q = 3 if len(body) >= 6 and body[:3] in ('"""', "\'\'\'") else 1
-            t = head.lower().replace("u", "") + '"' + re.sub(r"""\\(["'])""", r"\1", body[q:-q]) + '"'
+            known = _x_string(t) if python and (head or "\\" in t or q == 3) else ""
+            t = known or head.lower().replace("u", "") + '"' + re.sub(r"""\\(["'])""", r"\1", body[q:-q]) + '"'
             if out and out[-1][0] == "s" and t[0] == '"' == out[-1][1][0]:
                 t = out.pop()[1][:-1] + t[1:]   # "a" "b" is "ab"
         elif kind == "i" and t == "format" and len(out) > 1 and out[-1] == ("o", ".") and out[-2][0] == "s":
@@ -3976,7 +4611,7 @@ def _x_compare(toks: tuple):
 
 def _x_claim(path: str, text: str, following: str):
     """What one assertion says: (operator, what is asked about, the answer), or None when it is not one this reads."""
-    toks = _x_tokens(text)
+    toks = _x_tokens(text, path.endswith(".py"))
     if not toks:
         return None
     if path.endswith(".py") and toks[0] == ("i", "assert"):
@@ -4095,7 +4730,7 @@ def _x_claims(path: str, body: list) -> tuple:
         m = _X_BIND.fullmatch(text)
         if m:
             twice |= {m.group(1)} & set(names)
-            names[m.group(1)] = (_x_tokens(m.group(2)), lines)
+            names[m.group(1)] = (_x_tokens(m.group(2), path.endswith(".py")), lines)
         else:   # `with open(path) as f:`, `for row in rows:`, `code, out = run(x)`
             m = re.match(r"(?:async\s+)?with\b.*\bas\s+(\w+)|(?:async\s+)?for\s*\(?(?:const\s+|let\s+)?(\w+)\b.*\b(?:in|of)\b|"
                          r"(?:let\s+|const\s+)?[\[({]?\s*(\w+(?:\s*,\s*\w+)+)\s*[\])}]?\s*:?=(?!=)", text)
@@ -4148,6 +4783,14 @@ def _x_changed(old: tuple, new: tuple, dropped) -> bool:
     at = next(n for n, (x, y) in enumerate(zip(old, new)) if x != y)
     return (len(values) == 1 and at >= 2 and old[at - 1][1] in (".", "::") and old[at][1][:1].isupper() and new[at][1][:1].isupper()
             and old[at][1] not in dropped())
+
+
+def _x_became_bool(op: str, e: tuple, lines: list, op2: str, e2: tuple, lines2: list) -> bool:
+    """`== 1` → `== True`, or back. Written out as an answer, which `assert x` is not."""
+    said = lambda ls: any(re.search(r"(?:[=!]=|\bis|,)\s*(?:True|False)\b", _bare_code(l.text)) for l in ls)
+    number = lambda x: len(x) == 1 and x[0][0] == "n"
+    return (op == "==" and number(e) and op2 in ("true", "false") and said(lines2)
+            or op2 == "==" and number(e2) and op in ("true", "false") and said(lines))
 
 
 def _x_say(toks: tuple) -> str:
@@ -4213,7 +4856,8 @@ def _rewrites(c: Change) -> list:
                 for n, (op2, q2, e2, local, lines2) in like:
                     if ((b, n) in used or q2 != q or (op2, q2, e2) in old_keys
                             or not (op2 == op and _x_changed(e, e2, dropped) or op2 != op and (op2 == _X_FLIP.get(op) and (e == e2 or not e))
-                                    or op2 != op and e == e2 and {op, op2} <= {"<", "<=", ">", ">="})):
+                                    or op2 != op and e == e2 and {op, op2} <= {"<", "<=", ">", ">="}
+                                    or _x_became_bool(op, e, lines, op2, e2, lines2))):
                         continue
                     if any(local & t for t in touched):
                         break
@@ -10870,8 +11514,39 @@ def rows_of(findings: list) -> list:
     for items in groups.values():
         items.sort(key=lambda x: (-x.score, x.line))
         rows.append(items)
-    rows.sort(key=lambda items: (-items[0].score, -len(items), items[0].file, items[0].line))
+    # Suppressions that name their rule stand together, so that `folded_rows` can show them as one without renumbering.
+    rows.sort(key=lambda items: (-items[0].score, _scoped_mute(items), -len(items), items[0].file, items[0].line))
     return rows
+
+
+def _scoped_mute(items: list) -> bool:
+    """Suppressions that each name the rule they switch off. A blanket one is hard to undo, and never in here."""
+    return items[0].kind == "check-silenced" and items[0].source == "pattern" and all(tier(x.score)[0] == "costly" for x in items)
+
+
+def folded_rows(rows: list) -> list:
+    """[(first number, last number, findings)] as the reports print them: `# noqa: E402` in thirteen files is one line,
+    not thirteen. The numbers are the ones `rows_of` gives, and those `--approve` takes."""
+    out = []
+    for n, items in enumerate(rows, 1):
+        if out and _scoped_mute(items) and _scoped_mute(out[-1][2]):
+            out[-1] = (out[-1][0], n, out[-1][2] + items)
+        else:
+            out.append((n, n, items))
+    return out
+
+
+def _mutes_by_file(items: list) -> tuple:
+    """(title, where) for suppressions in several files: how many of each, and the lines in every file."""
+    files, said = {}, {}
+    for x in items:
+        files.setdefault(x.file, []).append(x.line)
+        said[x.short] = said.get(x.short, 0) + 1
+    top = sorted(said.items(), key=lambda kv: (-kv[1], kv[0]))
+    title = (f"{len(items)} {KINDS[items[0].kind][1]} in {len(files)} files: " + ", ".join(f"{k} ×{n}" for k, n in top[:3])
+             + (" …" if len(top) > 3 else ""))
+    where = [f"{f}:{','.join(map(str, lines[:4]))}{',…' if len(lines) > 4 else ''}" for f, lines in files.items()]
+    return title, where[:8] + ([f"and {len(where) - 8} more files"] if len(where) > 8 else [])
 
 
 def row_title(items: list) -> str:
@@ -10924,7 +11599,8 @@ def blocked_hint(r: dict, args, floor: int) -> str:
                "--approve", *ids, "--no-session", "--reason", "why it is intended"]
         out.append("    " + shlex.join(cmd))
         out.append("  An agent should not approve its own change: name the decision in its reply and leave approving to a person.")
-    if not args.all and any(i > args.top for i, _ in over):
+    printed = folded_rows(rows_of(r["unasked"]))[:args.top]
+    if not args.all and printed and any(i > printed[-1][1] for i, _ in over):
         out.append(f"  Some of these are below the first {args.top} rows printed; --all shows every row.")
     out.append(f"  Checked by {scanner_stamp()}.")
     return "\n".join(out) + "\n"
@@ -10980,14 +11656,21 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
     else:
         out.append(paint("2", "ask      none given, so nothing could be ruled out as requested · pass --ask \"what you asked for\""))
 
-    shown = rows if show_all else rows[:top]
-    last_tier, rank = None, 0
-    for items in shown:
-        rank += 1
+    lines = [(i, i, items) for i, items in enumerate(rows, 1)] if show_all else folded_rows(rows)
+    shown = lines if show_all else lines[:top]
+    last_tier = None
+    for rank, last, items in shown:
         key, label = tier(items[0].score)
         if key != last_tier:
             out += ["", paint(tier_paint[key], label)]
             last_tier = key
+        if last > rank:
+            title, where = _mutes_by_file(items)
+            out.append(f"{rank:>2}  {paint('1', clip(title, width - 4))}")
+            out += [paint("2", "      " + chunk) for chunk in _wrap(" · ".join(where), width - 6)]
+            out += ["    " + chunk for chunk in _wrap(items[0].why, width - 4)]
+            out.append(paint("2", f"    rows {rank} to {last} · --all lists each"))
+            continue
         folder = len({x.file for x in items}) > 1   # whole files deleted from one folder
         title = row_title(items)
         loc = (os.path.dirname(items[0].file) or ".") + "/" if folder else f"{items[0].file}:{items[0].line}"
@@ -11017,7 +11700,7 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
             out.append(paint("2", f"    asked for: “{clip(items[0].asked, width - 20)}”"))
 
     out.append("")
-    rest = rows[len(shown):]
+    rest = [items for _, _, items in lines[len(shown):]]
     def foot(text):
         out.extend(paint("2", chunk) for chunk in _wrap(text, width))
 
@@ -11143,10 +11826,15 @@ def pr_markdown(r: dict, root, rev: str) -> str:
     if missing:
         out[2:] = ["", "This change was not fully checked: " + _md_prose(_what_was_missed(missing)) + ".", *(out[2:] if loud else [""])]
     size, shown, last = sum(map(len, out)), 0, None
+    loud = [items for _, _, items in folded_rows(loud)]
     for items in loud:
         x, key = items[0], tier(items[0].score)[0]
         part = [f"#### {_TIER_WORDS[key]}\n"] if key != last else []
-        part += [f"{_md_title(row_title(items))} · {_md_code(f'{x.file}:{x.line}', 200)}\n", _md_diff(items)]
+        if _scoped_mute(items) and len({y.file for y in items}) > 1:
+            title, where = _mutes_by_file(items)
+            part += [_md_title(title) + "\n", " · ".join(_md_code(w, 200) for w in where) + "\n"]
+        else:
+            part += [f"{_md_title(row_title(items))} · {_md_code(f'{x.file}:{x.line}', 200)}\n", _md_diff(items)]
         if x.example:
             e = x.example
             part.append("With " + _md_code(_example_inputs_said(e)) + f": {_md_code(e['before'])} before, {_md_code(e['after'])} now.\n")
@@ -11160,10 +11848,11 @@ def pr_markdown(r: dict, root, rev: str) -> str:
         if x.kind in _NEVER_ASKED:
             part.append("This kind cannot be approved; it has to be fixed.\n")
         else:
-            ids = list(dict.fromkeys("id:" + y.fid for y in items if not y.ambiguous and y.source == "pattern"))[:20]
+            ids = list(dict.fromkeys("id:" + y.fid for y in items if not y.ambiguous and y.source == "pattern"))
             if ids:
-                cmd = shlex.join(["tookliberties", *([rev] if rev and rev != "-" else []), "--approve", *ids])
-                part.append(f"If a person has decided it is intended: {_md_code(cmd, 600)}\n")
+                cmd = shlex.join(["tookliberties", *([rev] if rev and rev != "-" else []), "--approve", *ids[:20]])
+                part.append(f"If a person has decided it is intended: {_md_code(cmd, 600)}"
+                            + (f" (the first 20 of {len(ids)})" if len(ids) > 20 else "") + "\n")
         size += sum(map(len, part))
         if shown and (size > 40_000 or shown >= 25):
             break
