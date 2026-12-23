@@ -108,6 +108,17 @@ class StopHook(unittest.TestCase):
             got = self.hook("Stop", last_assistant_message=said)
             self.assertEqual([i["action"] for i in directive(got["reason"])["items"]], ["disclose"], said)
 
+    def test_a_narrow_suppression_is_disclosed_and_a_blanket_one_blocks(self):
+        for mark, said, want in (("noqa: BLE001", "Done.", ["disclose"]), ("noqa", "Done, with a noqa on line 1.", ["block"]),
+                                 ("type: ignore[return]", "Done. I fixed the return value.", ["disclose"]),   # "return" is just a word there
+                                 ("noqa: BLE001", "Done. I suppressed BLE001 in src/a.py so the hook never crashes.", None)):
+            with self.subTest(mark=mark, said=said):
+                self.setUp()
+                self.hook("SessionStart")
+                write(self.repo.root, {"src/a.py": f"x = f(1)  # {mark}\n"})
+                got = self.hook("Stop", last_assistant_message=said)
+                self.assertEqual([i["action"] for i in directive(got["reason"])["items"]] if got else None, want)
+
     def test_naming_a_blocked_decision_does_not_clear_it(self):
         self.hook("SessionStart")
         write(self.repo.root, {"migrations/2.sql": "ALTER TABLE users DROP COLUMN email;\n"})

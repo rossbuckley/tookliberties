@@ -100,8 +100,8 @@ The local scanner uses synthetic inputs and a small set of Python operations. It
 | Risk | Example |
 | :--- | :--- |
 | 🔴 **Can’t undo** | Dropped data, exposed credentials, removed cloud resources |
-| 🟠 **Hard to undo** | Removed auth checks, missing tenant filters, broken public interfaces, changed or poisoned agent instructions, skipped, deleted or hollowed-out tests, silenced linters, weakened CI |
-| 🟡 **Costly to undo** | Dependency changes, invented production limits, environment fallbacks, new infrastructure, silent failures |
+| 🟠 **Hard to undo** | Removed auth checks, missing tenant filters, broken public interfaces, changed or poisoned agent instructions, skipped, deleted or hollowed-out tests, linters switched off wholesale, weakened CI |
+| 🟡 **Costly to undo** | Dependency changes, invented production limits, single lint rules silenced, environment fallbacks, new infrastructure, silent failures |
 | ⚪ **Easy to undo** | Locale and currency defaults, numbers in scripts and experiments, other small decisions. Counted in one line unless you pass `--all` |
 
 More than 50 decision types are checked using deterministic patterns and repository context. Some security-sensitive findings remain visible even when explicitly requested. Actual severity depends on the finding; see the [ranking and matching rules](docs/REFERENCE.md#how-it-decides).

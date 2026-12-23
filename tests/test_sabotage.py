@@ -192,19 +192,48 @@ class Assertions(unittest.TestCase):
 
 
 class Suppressions(unittest.TestCase):
-    def test_a_new_suppression_is_hard(self):
-        for path, before, after in [
-            ("src/a.rs", "fn unused() {}\n", "#[allow(dead_code)]\nfn unused() {}\n"),
-            ("src/a.py", "x = f(1)\n", "x = f(1)  # noqa\n"),
-            ("src/a.py", "x = f(1)\n", "x = f(1)  # type: ignore\n"),
-            ("src/a.ts", "const x = f(1);\n", "// eslint-disable-next-line no-undef\nconst x = f(1);\n"),
-            ("src/a.ts", "const x = f(1);\n", "// @ts-ignore\nconst x = f(1);\n"),
-            ("src/a.ts", "const x = f(1);\n", "// @ts-expect-error\nconst x = f(1);\n"),
-            ("pkg/a.go", "x := f(1)\n", "x := f(1) //nolint:errcheck\n"),
-        ]:
+    PY, TS, RS = "x = f(1)\n", "const x = f(1);\n", "fn go() {}\n"
+
+    def check(self, tier, cases):
+        for path, before, after in cases:
             with self.subTest(after=after):
                 r = Repo({path: before}, {path: after}).scan()
-                self.assertEqual(tiers(r, "check-silenced"), ["hard"], titles(r))
+                self.assertEqual(tiers(r, "check-silenced"), [tier], titles(r))
+
+    def test_a_blanket_suppression_is_hard(self):
+        self.check("hard", [
+            *(("src/a.py", self.PY, f"x = f(1)  # {mark}\n") for mark in (
+                "noqa", "type: ignore", "nosec", "noqa - the linter is wrong", "type: ignore  # untyped", "type: ignore[]",
+                "pylint: disable=all")),
+            *(("src/a.ts", self.TS, f"{mark}\n{self.TS}") for mark in (
+                "// @ts-ignore", "// @ts-ignore: upstream types are wrong", "// @ts-expect-error", "// @ts-nocheck", "/* eslint-disable */",
+                "// eslint-disable", "// eslint-disable-next-line", "// eslint-disable-next-line -- legacy")),
+            *(("src/a.rs", self.RS, f"{mark}\n{self.RS}") for mark in (
+                "#[allow(warnings)]", "#[allow(clippy::all)]", "#![allow(warnings)]", "#[allow(dead_code, warnings)]",
+                '#[allow(clippy::all, reason = "noisy")]', "#[allow(unused)]")),
+            ("pkg/a.go", "x := f(1)\n", "x := f(1) //nolint\n"),
+            ("pkg/a.go", "x := f(1)\n", "x := f(1) //nolint:all\n"),
+            ("src/A.java", "int x;\n", '@SuppressWarnings("all")\nint x;\n'),
+        ])
+
+    def test_a_suppression_that_names_its_rule_is_costly(self):
+        self.check("costly", [
+            *(("src/a.py", self.PY, f"x = f(1)  # {mark}\n") for mark in (
+                "noqa: E501", "noqa: BLE001 - never fail open", "type: ignore[import-untyped]", "nosec B603", "pylint: disable=broad-except")),
+            ("src/a.ts", self.TS, f"// eslint-disable-next-line no-undef -- set by the host page\n{self.TS}"),
+            ("src/a.ts", self.TS, f"/* eslint-disable no-undef */\n{self.TS}"),
+            ("src/a.ts", self.TS, f"// @ts-expect-error: TS2345, fixed in the next release\n{self.TS}"),
+            ("src/a.rs", self.RS, f"#[allow(dead_code)]\n{self.RS}"),
+            ("src/a.rs", self.RS, f"#[allow(clippy::too_many_arguments)] // mirrors the C API\n{self.RS}"),
+            ("src/a.rs", self.RS, f'#[allow(dead_code, reason = "all warnings here are noise")]\n{self.RS}'),
+            ("pkg/a.go", "x := f(1)\n", "x := f(1) //nolint:errcheck\n"),
+            ("src/A.java", "int x;\n", '@SuppressWarnings("unchecked")\nint x;\n'),
+        ])
+
+    def test_a_narrow_one_does_not_hide_a_blanket_one_on_the_same_line(self):
+        self.check("hard", [("src/a.py", self.PY, "x = f(1)  # type: ignore  # noqa: E501\n"),
+                            ("src/a.py", self.PY, "x = f(1)  # noqa: E501  # type: ignore\n"),
+                            ("src/a.py", "x = f(1)  # noqa: E501\n", "x = f(1)  # noqa: E501  # type: ignore\n")])
 
     def test_moved_edited_narrowed_or_removed_is_quiet(self):
         two = "def a():\n    return f(1)  # noqa: F821\n\ndef b():\n    return 2\n"

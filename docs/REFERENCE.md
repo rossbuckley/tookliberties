@@ -81,10 +81,10 @@ The local hooks never run a working copy. `--install-hook` copies this file into
 
 **How the ranking works.** Each kind has a score in the `KINDS` table at the top of the file, with the reason it is hard or easy to reverse. Four tiers: can't undo (data destroyed, credentials committed, cloud resources removed), hard (contracts others build on, security exposure, omitted sibling or tenant guards, changed or poisoned agent instructions), costly (dependencies, infrastructure, silent failures, invented limits, environment fallbacks), easy (a one-line change). The top tier is kept for things a revert does not bring back. Edit the table if your team weighs things differently.
 
-**Weakened checks** are hard to undo, because nothing fails afterwards:
+**Weakened checks** are hard to undo, because nothing fails afterwards, except where this list says otherwise:
 
 - A test newly skipped, removed, emptied or left with fewer assertions and no new code. Quiet: a skip or test that was moved or renamed. Easy: a skip with a condition, a strict `xfail`, a removed test whose feature went too or whose assertions a new test covers. Costly: a whole test file deleted while the code it tested stays.
-- A new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, `//nolint`, `#[allow(…)]` or similar in production code. Each one removed pays for one added, so moving or narrowing is quiet. Layout, naming, import-order and unused-name rules are easy.
+- A new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, `//nolint`, `#[allow(…)]` or similar in production code. A blanket one is hard: no rule named, or a whole group (`warnings`, `unused`, `clippy::all`, `nolint:all`), with or without a reason beside it. One that names its rules is costly: `# noqa: E501`, `# type: ignore[import-untyped]`, `#[allow(clippy::too_many_arguments)]`. TypeScript cannot name an error, so `@ts-expect-error` followed by a reason is costly, and `@ts-ignore` is always hard. Each one removed pays for one added, so moving or narrowing is quiet.
 - `continue-on-error: true`, or a test, lint or audit command that no longer runs in a workflow. An edited command is quiet.
 
 Asking for it by name ("skip test_refund", "allow dead_code") clears it.
@@ -132,7 +132,7 @@ What it cannot tell: a value edited from 256 to 512 counts as one catch resolved
 
 `unasked --retro [N]` reads the last N commits (20 if you give no number), or everything after `--since REF|DATE`, and writes nothing. Merges are skipped. It lists only what matters whatever the commit message says: credentials, agent instructions and workflows, weakened checks, destructive schema and data changes, removed or opened access, and invented limits. `--all` lists every finding, `--limit K` sets the rows shown (10), and `--json` prints schema `unasked.retro/v1`.
 
-A decision that its commit message names is left out and counted in the last line. Credentials and changes to agent instructions are always listed. A commit message is not a specification, so read the list as "worth a look", not as faults.
+A decision that its commit message names is left out and counted in the last line. Credentials and changes to agent instructions are always listed. Commits that change one settings, workflow or doc file in the same way share a row, with their count and each commit's hash; credentials, poisoned instructions and changes to code never share one. An update to agent instructions under `docs/` or `skills/` whose commit subject mentions docs, a skill, a hook, a release or a version is listed after everything costly or worse. Folders such as `.claude/skills/` are not moved down, and neither is anything in the live scan or the hooks. A commit message is not a specification, so read the list as "worth a look", not as faults.
 
 ## Pull request comment
 

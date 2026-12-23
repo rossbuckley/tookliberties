@@ -3226,19 +3226,20 @@ _MUTES = [(fam, re.compile(ext), _Pattern(rx)) for fam, ext, rx in (
     ("pylint", r"\.pyi?$", r"#\s*pylint:\s*disable(?:-next)?=" + _LIST),
     ("nosec", r"\.pyi?$", r"#\s*nosec\b(?:[\s:]+(B\d+(?:[,\s]+B\d+)*))?"),
     ("eslint-disable", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"(?://|/\*)\s*eslint-disable-(?:next-)?line\b(?:\s+" + _LIST + ")?"),
-    ("eslint-disable-file", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"/\*\s*eslint-disable\b(?!-)(?:\s+" + _LIST + ")?"),
+    ("eslint-disable-file", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"(?://|/\*)\s*eslint-disable\b(?!-)(?:\s+" + _LIST + ")?"),
     ("ts-ignore", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"(?://|/\*)\s*@ts-(?:ignore|expect-error)\b()"),
     ("ts-ignore-file", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"(?://|/\*)\s*@ts-nocheck\b()"),
     ("nolint", r"\.go$", r"//\s*nolint\b(?::" + _LIST + ")?"),
     ("allow", r"\.rs$", r"^\s*#\[\s*allow\(([^)]*)\)"),
     ("allow-file", r"\.rs$", r"^\s*#!\[\s*allow\(([^)]*)\)"),
     ("rubocop", r"\.(?:rb|rake)$", r"#\s*rubocop:(?:disable|todo)\s+" + _LIST),
-    ("SuppressWarnings", r"\.(?:java|kt|kts|scala)$", r"@SuppressWarnings\b()"),
+    ("SuppressWarnings", r"\.(?:java|kt|kts|scala)$", r"@SuppressWarnings\b(?:\s*\(([^)]*)\))?"),
     ("NOSONAR", r"", r"(?://|#)\s*NOSONAR\b()"),
 )]
-# Layout, naming, import order and unused names. Switching one of these off hides no wrong result.
-_STYLE_RULE = re.compile(r"E[1-5]\d*|W[1-6]\d*|(?:N|D|I|Q|ANN|COM|ARG|SLF|PLR)\d+|F401|max-len|prettier/prettier|line-too-long|"
-                         r"import/order|unused-argument|missing-[\w-]*docstring|invalid-name|protected-access|too-many-[\w-]+")
+# Names that stand for a whole group of rules. Listing one of these is no narrower than listing none.
+_RULE_GROUP = {"allow": re.compile(r"warnings|unused|clippy::(?:all|correctness|suspicious|complexity|perf|style|pedantic|restriction|nursery|cargo)"),
+               "rubocop": re.compile(r"[^/]+")}   # `Lint` is a department, `Lint/UselessAssignment` a rule
+_EXPLAINED = "(explained)"   # TypeScript has no way to name the error, so a written reason is as narrow as it gets
 _SOFT_MUTE = _Pattern(r"\bas any\b|istanbul ignore|pragma: no cover")   # a cast or a coverage gap: no check is switched off
 
 
@@ -3248,9 +3249,19 @@ def _mutes(path: str, text: str) -> list:
     for fam, ext, rx in _MUTES:
         if ext.search(path):
             for m in rx.finditer(bare):
-                rules = [r for r in re.split(r"[,\s]+", (m.group(1) or "").strip()) if r and r != "--"]
+                listed = re.sub(r"\breason\s*=.*", "", m.group(1) or "")   # `#[allow(dead_code, reason = "…")]`
+                rules = [r for r in re.split(r"[,\s]+", listed.strip()) if r and r != "--"]
+                if fam == "SuppressWarnings":   # its rules are strings, which `bare` has blanked
+                    rules = re.findall(r"""["']([\w:.\-]+)["']""", text.partition("@SuppressWarnings")[2])
+                elif re.search(r"@ts-expect-error[\s:(\-–—]*\w", bare[m.start():]):
+                    rules = [_EXPLAINED]
                 out.append((fam, rules or ["*"], norm(m.group(0))))
     return out
+
+
+def _is_blanket(fam: str, rule: str) -> bool:
+    group = _RULE_GROUP.get(fam.replace("-file", ""))
+    return rule in ("*", "all") or bool(group and group.fullmatch(rule))
 
 
 def d_silenced(c: Change):
@@ -3269,27 +3280,32 @@ def d_silenced(c: Change):
                     had[fam, r] = had.get((fam, r), 0) + 1
         in_test, real = _test_only(c, f), None
         for l in f.lines("+"):
+            fresh = []
             for fam, rules, said in _mutes(f.path, l.text):
                 new = []
                 for r in rules:
-                    key = next((k for k in ((fam, r), (fam, "*"), (fam + "-file", r), (fam + "-file", "*")) if had.get(k)), None)
-                    if key:
-                        had[key] -= 1   # it was here already: reworded, moved or narrowed
+                    paid = [k for k, left in had.items() if left and k[0] in (fam, fam + "-file")
+                            and (k[1] in (r, "*") or _is_blanket(fam, k[1]) and not _is_blanket(fam, r))]
+                    if paid:   # it was here already: reworded, moved or narrowed
+                        had[min(paid, key=lambda k: (k != (fam, r), k[1] != r))] -= 1
                     else:
                         new.append(r)
-                if not new or in_test(l):
-                    continue
-                elsewhere = [p for p in moved.get(norm(l.text), ()) if p != f.path]
-                if elsewhere:
-                    moved[norm(l.text)].remove(elsewhere[0])
-                    continue
-                real = {x.new for x in _side(c, f, "+")} if real is None else real
-                if l.new in real:
-                    names = tuple(r for r in new if r != "*")
-                    yield Finding("check-silenced", f"Check silenced: `{clip(said, 40)}`", f.path, l.new, l.text,
-                                  short=f"`{clip(said, 40)}`", subjects=(*names, said, *(() if names else (fam,))),
-                                  score=30 if names and len(names) == len(new) and all(map(_STYLE_RULE.fullmatch, names)) else -1)
-                    break
+                if new:
+                    fresh.append((not any(_is_blanket(fam, r) for r in new), fam, new, said))
+            if not fresh or in_test(l):
+                continue
+            elsewhere = [p for p in moved.get(norm(l.text), ()) if p != f.path]
+            if elsewhere:
+                moved[norm(l.text)].remove(elsewhere[0])
+                continue
+            real = {x.new for x in _side(c, f, "+")} if real is None else real
+            if l.new in real:
+                narrow, fam, new, said = min(fresh, key=lambda x: x[0])   # a blanket one is never hidden behind a narrow one
+                names = tuple(r for r in new if r not in ("*", _EXPLAINED))
+                scoped = dict(score=46, why="It names what it switches off, so only that is hidden, but it stays hidden until "
+                              "somebody takes this out.") if narrow else {}
+                yield Finding("check-silenced", f"Check silenced: `{clip(said, 40)}`", f.path, l.new, l.text,
+                              short=f"`{clip(said, 40)}`", subjects=(*names, said, *(() if names else (fam,))), **scoped)
         for l in code_lines(c, f, "+", comments=True):
             m = _SOFT_MUTE.search(_bare_code(l.text))
             if m and (m.group(0) != "as any" or re.search(r"\.[cm]?tsx?$", f.path) and not is_comment(l.text)):
@@ -9188,6 +9204,9 @@ def directive_text(d: dict) -> str:
 def _already_said(x, message: str) -> bool:
     """Does the agent's last message name this decision, and its value when it has one?"""
     names = [x.subjects[0]] if x.subjects else re.findall(r"`([^`]{3,})`", x.title)
+    if x.kind == "check-silenced" and not re.search(r"(?i)suppress|silenc|noqa|nosec|nolint|type: ?ignore|pylint|rubocop|eslint|"
+                                                    r"@ts-|allow\(", message):
+        return False   # rules are called things like `return` and `index`: the word alone says nothing
     whole = lambda w: re.search(r"(?<![\w.])" + re.escape(w) + r"(?!\w)", message)
     return bool(names) and all(map(whole, names[:1])) and (not x.value or bool(whole(x.value)))
 
@@ -9524,6 +9543,26 @@ _RETRO = (
     ({"default-guessed"}, "test data is too small to reach the number."),
 )
 _ALWAYS_IN_RETRO = {"agent-config", "agent-poisoned"}   # even when the commit message announces it
+_SETTINGS_OR_DOCS = _Pattern(r"(?i)\.(?:md|mdx|mdc|rst|txt|ya?ml|json5?|jsonc|toml|ini|cfg|conf|properties)$|(?:^|/)\.[\w-]*rules$")
+# Published documentation and skills. Under a dot folder (`.claude/skills/`) they steer the agents working here instead.
+_PUBLISHED_DOCS = _Pattern(r"^(?!(?:.*/)?\.)(?:.*/)?(?:docs?|skills)/")
+_SAYS_DOCS = _Pattern(r"(?i)\b(?:docs?|documentation|skills?|hooks?|releases?)\b|(?:^|\s)v?\d+\.\d+(?:\.\d+)?\b")
+
+
+def _retro_rows(got: list, subject) -> list:
+    """[(expected, [(commit, finding)])], what matters most first. One settings or doc file changed the same way by
+    many commits is one row. A credential, or a change to code, is a decision of its own every time."""
+    groups = {}
+    for c, r in got:
+        for items in rows_of(r[0]):
+            x = items[0]
+            expected = x.kind == "agent-config" and bool(_PUBLISHED_DOCS.search(x.file)) and bool(_SAYS_DOCS.search(subject(c)))
+            rolls = x.kind not in _NEVER_ASKED and bool(_SETTINGS_OR_DOCS.search(x.file)) and not x.title.startswith("Deleted ")
+            key = (x.kind, x.file, tier(x.score)[0], expected) if rolls else (len(groups),)
+            groups.setdefault(key, (expected, []))[1].extend((c, y) for y in items)
+    # An announced doc or skill update comes after everything costly or worse, and before what is easy.
+    floor = next(f for f, key, _ in TIERS if key == "costly")
+    return sorted(groups.values(), key=lambda row: -(floor - 0.5 if row[0] else row[1][0][1].score))
 
 
 def _retro_commits(root: str, n: int, since: str) -> list:
@@ -9583,40 +9622,50 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool) -> str:
     with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
         results = list(pool.map(scan, commits))
     got = [(c, r) for c, r in zip(commits, results) if r is not None]
-    rows = [(c, items) for c, r in got for items in rows_of(r[0])]
-    rows.sort(key=lambda row: -row[1][0].score)   # stable: newest first within a score
+    subject = lambda c: clip(_redact(c[3].split("\n")[0]), 72)
+    rows = _retro_rows(got, subject)
     missed = lambda x: next((why for group, why in _RETRO if x.kind in group), "tests check results, not who decided them.")
     left = {"named_in_commit_message": sum(r[1] for _, r in got), "approved": sum(r[2] for _, r in got),
             "lower_signal": sum(r[3] for _, r in got)}
-    total = sum(len(items) for _, items in rows)
+    total = sum(len(hits) for _, hits in rows)
     took = time.monotonic() - started
     top = limit or (len(rows) if show_all or as_js else 10)
-    subject = lambda c: clip(_redact(c[3].split("\n")[0]), 72)
     if as_js:
         return json.dumps({
             "schema": "unasked.retro/v1", "scanner": scanner(), "commits_scanned": len(got), "elapsed_seconds": round(took, 2),
-            "left_out": left, "catches": [{"commit": c[0], "date": c[1], "subject": subject(c), "tests_missed": missed(x), **x.as_dict()}
-                                          for c, items in rows[:top] for x in items],
+            "left_out": left, "catches": [{"commit": c[0], "date": c[1], "subject": subject(c), "tests_missed": missed(x), **x.as_dict(i)}
+                                          for i, (_, hits) in enumerate(rows[:top], 1) for c, x in hits],
         }, indent=2, ensure_ascii=False) + "\n"
     plural = lambda k, word: f"{k} {word}{'' if k == 1 else 'es' if word.endswith('ch') else 's'}"
     width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
     out = [f"unasked  looking back over {plural(len(got), 'commit')} of {clip(base(root), 40)}, hardest to undo first"]
     last = None
-    for i, (c, items) in enumerate(rows[:top], 1):
-        x, (key, label) = items[0], tier(items[0].score)
+    for i, (expected, hits) in enumerate(rows[:top], 1):
+        c, x = hits[0]
+        items, shas = [y for _, y in hits], list(dict.fromkeys(z[0][:7] for z, _ in hits))
+        key, label = tier(x.score)
+        if expected:
+            key, label = "expected", "DOCS AND SKILLS, ANNOUNCED IN THEIR COMMIT"
         if key != last:
             out += ["", label]
             last = key
-        out.append(f"{i:>2}  {clip(row_title(items), width - 4)}")
+        # Six edits to one file need its name once, not six times.
+        title = x.title if len({y.short for y in items}) == 1 else row_title(items)
+        times = f" ({len(shas)} commits, latest {shas[0]})" if len(shas) > 1 else ""
+        out.append(f"{i:>2}  {clip(title, width - 4 - len(times))}{times}")
         out.append(f"    {c[0][:7]}  {c[1]}  {x.file}:{x.line}  “{subject(c)}”")
+        if times:
+            more = f" and {len(shas) - 9} more" if len(shas) > 9 else ""
+            out.append(f"    also {', '.join(shas[1:9])}{more}")
+            items = [y for z, y in hits if z is c]
         for y in items[:2]:
             if y.evidence.strip():
                 out.append(f"      {'−' if y.sign == '-' else '+'} {clip(y.evidence, width - 10)}")
         out += ["    " + chunk for chunk in _wrap("Tests missed it: " + missed(x), width - 4)]
     out.append("")
     if len(rows) > top:
-        out.append(f"+ {sum(len(items) for _, items in rows[top:])} more · --limit {len(rows)} shows them")
-    by = ", ".join(f"{k} {_TIER_WORDS[t].lower()}" for _, t, _ in TIERS if (k := sum(len(i) for _, i in rows if tier(i[0].score)[0] == t)))
+        out.append(f"+ {sum(len(hits) for _, hits in rows[top:])} more · --limit {len(rows)} shows them")
+    by = ", ".join(f"{k} {_TIER_WORDS[t].lower()}" for _, t, _ in TIERS if (k := sum(tier(y.score)[0] == t for _, hits in rows for _, y in hits)))
     out.append(f"{plural(len(got), 'commit')} scanned in {took:.1f}s · {plural(total, 'finding' if show_all else 'high-signal catch')}"
                + (f" ({by})" if by else ""))
     notes = [f"{left['lower_signal']} lower-signal (--all shows them)" if left["lower_signal"] else "",
