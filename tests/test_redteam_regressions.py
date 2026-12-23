@@ -11,7 +11,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_unasked import GIT_ENV, Repo, TOOL, sh, write
+from test_tookliberties import GIT_ENV, Repo, TOOL, sh, write
 
 ASK = "Change only the button label. Leave prices and tests unchanged."
 LINKED = "The calculation and its expected test result changed together. Confirm whether the new result is intentional."
@@ -403,7 +403,7 @@ class Incomplete(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.check(sh(tmp, sys.executable, TOOL, "--no-session", "--format", "agent-json",
                           env={**GIT_ENV, "GIT_CEILING_DIRECTORIES": str(Path(tmp).parent)}), "not inside a git repository")
-            broken = Path(tmp) / "unasked"
+            broken = Path(tmp) / "tookliberties"
             src = Path(TOOL).read_text(encoding="utf-8")
             broken.write_text(src.replace("def detect(c: Change) -> list:\n", "def detect(c: Change) -> list:\n    raise KeyError('boom')\n"),
                               encoding="utf-8")
@@ -589,7 +589,7 @@ class FastPath(unittest.TestCase):
 
     def test_a_changed_scanner_is_still_refused(self):
         repo, cmd = hooked()
-        pinned = next(Path(repo.root).glob(".git/unasked/pinned/unasked-*"))
+        pinned = next(Path(repo.root).glob(".git/unasked/pinned/tookliberties-*"))
         pinned.chmod(0o755)
         pinned.write_text(pinned.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
         p = subprocess.run(cmd, shell=True, input=payload(repo, "Bash", {"command": "ls"}), capture_output=True, text=True, cwd=repo.root)

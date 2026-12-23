@@ -1,0 +1,6 @@
+# Decisions approved with `tookliberties --approve`. Anyone who can edit this file can add a line,
+# so review changes to it like any other change (CODEOWNERS is a good fit).
+322887a6ac  test-expectation  tests/test_release.py:78  # Rewritten test expectation: `(self.dir / "store" / "SHA… — renamed to Tookliberties
+6f32d488e8  test-expectation  tests/test_release.py:90  # Rewritten test expectation: `WORKFLOW[WORKFLOW.index("\… — renamed to Tookliberties
+5f41f798ac  test-expectation  tests/test_release.py:99  # Rewritten test expectation: `re.findall(r"releases/down… — renamed to Tookliberties
+f7d3be0451  test-expectation  tests/test_pr_receipt.py:110  # Rewritten test expectation: `self.receipt({ ** CAP, **… — renamed to Tookliberties

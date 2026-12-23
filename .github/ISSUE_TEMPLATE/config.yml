@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: A way to get past unasked (security)
-    url: https://github.com/rossbuckley/unasked/security/advisories/new
+  - name: A way to get past tookliberties (security)
+    url: https://github.com/rossbuckley/tookliberties/security/advisories/new
     about: Report bypasses privately, not in a public issue.

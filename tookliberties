@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""unasked - the decisions in a change that nobody asked for, hardest to undo first.
+"""tookliberties - the decisions in a change that nobody asked for, hardest to undo first.
 
-    unasked                     uncommitted changes (the last commit if the tree is clean)
-    unasked main                everything since this branch left main, uncommitted work included
-    unasked A..B                any range `git diff` understands
-    unasked --staged            what is staged for the next commit
-    git diff ... | unasked -    a diff on stdin
+    tookliberties                     uncommitted changes (the last commit if the tree is clean)
+    tookliberties main                everything since this branch left main, uncommitted work included
+    tookliberties A..B                any range `git diff` understands
+    tookliberties --staged            what is staged for the next commit
+    git diff ... | tookliberties -    a diff on stdin
 
 Standard library only. The deterministic scan runs offline across code, schemas, repo-local
 invariants and agent/MCP configs. `--deep` additionally asks a model via `claude` or an API key.
@@ -43,7 +43,12 @@ class _Pattern:
         return value
 
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
+# Called unasked until 0.6.0. What an earlier version may already have written keeps that name, so nothing made with it
+# stops working: .unasked-approved and its commit trailer, .git/unasked, .github/vendor/unasked, unasked.yml, the
+# receipts folder, UNASKED_* variables, JSON schema ids and the markers that say a skill or a comment is ours.
+SELF_NAMES = ("tookliberties", "tookl", "unasked")   # commands that run this file: its name, the short link, the old name
+_NAMES_SELF = re.compile("|".join(SELF_NAMES))
 _SCANNER: dict = {}
 
 
@@ -64,7 +69,7 @@ def scanner() -> dict:
 
 def scanner_stamp() -> str:
     s = scanner()
-    return f"unasked {s['version']} sha256:{s['sha256'][:12]}" + (" pinned" if s["pinned"] else "")
+    return f"tookliberties {s['version']} sha256:{s['sha256'][:12]}" + (" pinned" if s["pinned"] else "")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # How hard is it to undo?  One table, so the ranking can be read and argued with.
@@ -2134,7 +2139,7 @@ def _value_credentials(text: str) -> list:
 
 
 def _credential_spans(text: str, hide=()) -> list:
-    """Where in `text` the credentials are: every value unasked recognises as one, and any of `hide`."""
+    """Where in `text` the credentials are: every value tookliberties recognises as one, and any of `hide`."""
     if not text:
         return []
     spans = [m.span(1 if m.group(1) else 2) for m in _SECRET_TOKEN.finditer(text) if m.group(1) or m.group(2)]
@@ -2177,7 +2182,7 @@ def _id_of(kind: str, file: str, text: str) -> str:
 
 
 def _redact(text: str, hide=()) -> str:
-    """`text` with every value unasked recognises as a credential cut to its first three characters, so that
+    """`text` with every value tookliberties recognises as a credential cut to its first three characters, so that
     no report, hook message or --deep payload repeats the key it is about."""
     return _cut(text, _credential_spans(text, hide)) if text else text
 
@@ -4396,15 +4401,15 @@ def d_ci(c: Change):
         if p == VENDORED_SELF and f.status != "added":   # vendored, so nothing else reads it; the gate itself changed
             gone = f.status == "deleted"
             # hard, not costly: every gate runs --fail-on hard, so a costly finding here could never stop the change
-            yield Finding("ci-weakened", "CI's own copy of unasked was " + ("deleted" if gone else "changed"), p, 1,
-                          sign="-" if gone else "+", short="unasked", score=TIER_SCORE["hard"])
+            yield Finding("ci-weakened", "CI's own copy of tookliberties was " + ("deleted" if gone else "changed"), p, 1,
+                          sign="-" if gone else "+", short="tookliberties", score=TIER_SCORE["hard"])
             continue
         if _CI.search(p):
-            ran_unasked = "unasked" in "\n".join(l.text for l in f.lines("-"))
+            ran_self = _NAMES_SELF.search("\n".join(l.text for l in f.lines("-")))
             if f.status == "deleted":
                 yield Finding("ci-weakened", f"CI workflow deleted: {p}", p, 1, sign="-", short=base(p),
                               subjects=(p, base(p), base(p).rsplit(".", 1)[0]),
-                              score=TIER_SCORE["hard"] if ran_unasked else 55)
+                              score=TIER_SCORE["hard"] if ran_self else 55)
                 continue
             if f.status == "added":
                 yield Finding("ci-added", f"New CI workflow: {p}", p, 1, short=base(p), subjects=(base(p), "workflow"))
@@ -4444,7 +4449,7 @@ def d_ci(c: Change):
                     continue   # the step was edited, or the same check still runs here
                 yield Finding("ci-weakened", f"CI step removed: `{clip(cmd, 50)}`", p, l.old, l.text, sign="-",
                               short=f"`{clip(cmd, 30)}`", subjects=tuple(sorted(gates)),
-                              score=TIER_SCORE["hard"] if "unasked" in cmd else -1)
+                              score=TIER_SCORE["hard"] if _NAMES_SELF.search(cmd) else -1)
         if re.match(r"Dockerfile|.*\.dockerfile$", base(p)) and f.status == "modified":
             was = [l for l in f.lines("-") if re.match(r"\s*FROM\s", l.text)]
             now = [l for l in f.lines("+") if re.match(r"\s*FROM\s", l.text)]
@@ -7178,7 +7183,7 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
     try:
         root = git("rev-parse", "--show-toplevel").strip()
     except Fail:
-        raise Fail("not inside a git repository (pipe a diff in with `unasked -`)")
+        raise Fail("not inside a git repository (pipe a diff in with `tookliberties -`)")
     has_head = git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=root)
     worktree, tip = True, None   # tip: the commit the change ends at, when it ends at a commit
     parts = [x for x in re.split(r"\.{2,3}", rev) if x] if rev else []
@@ -7475,7 +7480,7 @@ def approve_decisions(root: str, rows: list, pending: list, selectors: list, rea
             if s and not s.startswith("#"):
                 existing_ids.add(s.split()[0].lower())
     if not existing_lines:
-        existing_lines = ["# Decisions approved with `unasked --approve`. Anyone who can edit this file can add a line,",
+        existing_lines = ["# Decisions approved with `tookliberties --approve`. Anyone who can edit this file can add a line,",
                           "# so review changes to it like any other change (CODEOWNERS is a good fit)."]
     added = []
     for x in chosen:
@@ -7676,7 +7681,7 @@ def record_receipts(path: str, root: str, source: str, change, findings: list, a
 
         _append_receipts(path, build)
     except (Fail, OSError, ValueError, KeyError, TypeError) as err:
-        sys.stderr.write(f"unasked: receipt not recorded: {clip(str(err), 200)}\n")
+        sys.stderr.write(f"tookliberties: receipt not recorded: {clip(str(err), 200)}\n")
 
 
 def tag_receipt(path: str, receipt: str, verdict: str) -> str:
@@ -7698,12 +7703,12 @@ def receipts_summary(path: str) -> str:
     try:
         rows = _receipt_rows(Path(path).read_text(encoding="utf-8", errors="replace"))
     except FileNotFoundError:
-        return f"unasked  no receipts at {path}\nRecord them with UNASKED_RECEIPTS=1 or --receipts.\n"
+        return f"tookliberties  no receipts at {path}\nRecord them with UNASKED_RECEIPTS=1 or --receipts.\n"
     tags = {r.get("receipt"): r.get("tag") for r in rows if r.get("type") == "tag"}
     got = list(_receipt_states(rows).values())
     count = lambda want: sum(1 for r in got if want(r))
     real, noise = (count(lambda r: tags.get(r["receipt"]) == t) for t in ("real", "noise"))
-    out = [f"unasked  receipts at {path}", "",
+    out = [f"tookliberties  receipts at {path}", "",
            f"runs                       {sum(r.get('type') == 'run' for r in rows)}",
            f"catches                    {len(got)}  ({real} real, {noise} noise, {len(got) - real - noise} untagged)"]
     if real + noise:
@@ -7723,7 +7728,7 @@ def receipts_summary(path: str) -> str:
                    + (f", tagged {tags[r['receipt']]}" if tags.get(r["receipt"]) else ""))
         out.append(f"      {clip(r['title'], 90)}")
         out.append(f"      {r['file']}:{r['line']} · {r['repo']}@{r['branch']} · {r['source']}")
-    out += ["", "tag one: unasked --tag-receipt <id> real|noise"]
+    out += ["", "tag one: tookliberties --tag-receipt <id> real|noise"]
     return "\n".join(out) + "\n"
 
 
@@ -7799,7 +7804,7 @@ def _http_json(url: str, headers: dict, body: dict, timeout: int) -> dict:
     import urllib.request
     req = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": f"unasked/{VERSION}", **headers},
+        headers={"Content-Type": "application/json", "User-Agent": f"tookliberties/{VERSION}", **headers},
         method="POST",
     )
     try:
@@ -7906,7 +7911,7 @@ def _deep_via_claude_cli(exe: str, payload: str, model: str, timeout: int) -> di
            "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
     if model:
         cmd += ["--model", model]
-    with tempfile.TemporaryDirectory(prefix="unasked-") as tmp:   # away from the repo: no project settings, no transcript there
+    with tempfile.TemporaryDirectory(prefix="tookliberties-") as tmp:   # away from the repo: no project settings, no transcript there
         try:
             p = subprocess.run(cmd, input=payload, capture_output=True, text=True, encoding="utf-8", cwd=tmp, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -7984,6 +7989,7 @@ def deep_pass(c: Change, ask, findings: list, model: str, budget: int, timeout: 
 # ─────────────────────────────────────────────────────────────────────────────
 
 _SKILL_MARKER = "<!-- unasked-managed-skill -->"
+_SKILL, _OLD_SKILL = "tookliberties", "unasked"   # its folder now, and before 0.6.0
 # Where each tool reads user-level skills, checked against its own documentation on 2026-11-14. Most now read
 # ~/.agents/skills themselves, so the skill is written there once and put anywhere else only for the tools that
 # would not find it. (name, folders whose presence means the tool is installed, its skills folder, link or copy)
@@ -8004,22 +8010,22 @@ _SKILL_OLD_PLACES = [".codex/skills", ".cursor/skills", ".gemini/skills", ".gemi
 def _skill_markdown(tool_cmd: str) -> str:
     return (
         "---\n"
-        "name: unasked\n"
+        "name: tookliberties\n"
         "description: Mandatory pre-completion self-check whenever you edit code, routes, SQL/migrations, auth, tests, "
-        "dependencies, or config — run `unasked` before finishing any coding task so unrequested decisions (missing "
+        "dependencies, or config — run `tookliberties` before finishing any coding task so unrequested decisions (missing "
         "sibling auth/tenant guards, destructive schema changes, removed checks, guessed defaults) are fixed or called "
         "out before you reply.\n"
         "---\n"
         f"{_SKILL_MARKER}\n"
-        "# unasked — Self-Check Before Handing Changes Back\n\n"
-        "Run `unasked` at the end of any non-trivial code edit before reporting completion to the user.\n\n"
+        "# tookliberties — Self-Check Before Handing Changes Back\n\n"
+        "Run `tookliberties` at the end of any non-trivial code edit before reporting completion to the user.\n\n"
         "## Commands\n\n"
         f"- `{tool_cmd} --ask \"<user's exact request>\"` — compare your diff against what the user asked for.\n"
         f"- `{tool_cmd} main --ask \"<user's exact request>\"` — audit the full branch diff against `main`.\n"
         f"- `{tool_cmd} --format agent-json --ask \"<user's exact request>\"` — one `action` per finding: `block` (put it "
         "back, or stop and ask the user), `disclose` (keep it and name it in your final summary), `silent` (nothing to do).\n\n"
         "## Rules for Agents\n\n"
-        "1. **Fix accidental drift immediately.** If `unasked` flags a removed check, skipped test, swallowed error, "
+        "1. **Fix accidental drift immediately.** If `tookliberties` flags a removed check, skipped test, swallowed error, "
         "missing sibling route guard, missing tenant filter, or stray TODO/stub you did not need to introduce, fix it before stopping.\n"
         "2. **Call out genuine trade-offs plainly.** If a change genuinely requires a new dependency, migration, env var, "
         "or chosen timeout/limit that the user did not specify, keep it concise and name that choice in your summary.\n"
@@ -8030,7 +8036,7 @@ def _skill_markdown(tool_cmd: str) -> str:
 
 def _tool_command() -> str:
     p = str(Path(__file__).resolve())
-    return "unasked" if shutil.which("unasked") and str(Path(shutil.which("unasked")).resolve()) == p else p
+    return next((n for n in SELF_NAMES if shutil.which(n) and str(Path(shutil.which(n)).resolve()) == p), p)
 
 
 def _is_ours(dest: Path, canon_dir: Path) -> bool:
@@ -8052,7 +8058,7 @@ def _remove_ours(dest: Path):
 
 def setup_skills(home: Path | None = None) -> str:
     home = (home or Path.home()).resolve()
-    canon_dir = home / ".agents" / "skills" / "unasked"
+    canon_dir = home / ".agents" / "skills" / _SKILL
     canon_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(canon_dir, 0o700)
@@ -8073,18 +8079,18 @@ def setup_skills(home: Path | None = None) -> str:
     for label, signs, skills_rel, how in _SKILL_PLACES:
         if not any((home / sign).exists() for sign in signs):
             continue
-        dest = home / skills_rel / "unasked"
+        dest = home / skills_rel / _SKILL
         if there(dest) and not _is_ours(dest, canon_dir):
-            out.append(f"  ! {label:<25} {dest} (kept: what is there is not unasked's skill)")
+            out.append(f"  ! {label:<25} {dest} (kept: what is there is not this tool's skill)")
             continue
         if how == "link" and dest.is_symlink() and dest.resolve() == canon_dir:
             out.append(f"  ✓ {label:<25} {dest} (already linked)")
-            placed.append(skills_rel + "/unasked")
+            placed.append(skills_rel + "/" + _SKILL)
             continue
         if there(dest):
             _remove_ours(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        placed.append(skills_rel + "/unasked")
+        placed.append(skills_rel + "/" + _SKILL)
         if how == "link":
             try:
                 os.symlink(canon_dir, dest)
@@ -8094,36 +8100,41 @@ def setup_skills(home: Path | None = None) -> str:
                 pass   # no symlinks on this system: a copy does the same job until the next --setup
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "SKILL.md").write_text(text, encoding="utf-8")
-        out.append(f"  ✓ {label:<25} {dest} (a copy: run --setup again after moving or updating unasked)")
+        out.append(f"  ✓ {label:<25} {dest} (a copy: run --setup again after moving or updating tookliberties)")
     for label, signs in _SKILL_READERS:
         if any((home / sign).exists() for sign in signs):
             out.append(f"  ✓ {label:<25} reads {canon_dir.parent} itself")
-    for rel in _SKILL_OLD_PLACES:
-        dest = home / rel / "unasked"
-        if there(dest) and _is_ours(dest, canon_dir):
-            _remove_ours(dest)
-            out.append(f"  - removed {dest} (left by an earlier version; that tool does not need it)")
+    for dest in _remove_skill(home, _OLD_SKILL):
+        out.append(f"  - removed {dest} (this skill, under the tool's old name)")
+    for dest in _remove_skill(home, _SKILL, _SKILL_OLD_PLACES):
+        out.append(f"  - removed {dest} (left by an earlier version; that tool does not need it)")
     if len(out) == 1:
         out.append("  (no agent tools found in your home folder yet; the skill is ready for when there are)")
     manifest = {"version": VERSION, "canonical": str(canon_dir), "placed": placed}
     (canon_dir / ".install-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    out.append("tip: inside a repo, run `unasked --install-hook all` to actively stop unasked agent actions")
+    out.append("tip: inside a repo, run `tookliberties --install-hook all` to actively stop unasked agent actions")
     return "\n".join(out) + "\n"
+
+
+def _remove_skill(home: Path, name: str, places: list | None = None) -> list:
+    """Take away the skill called `name` where this tool wrote it, everywhere or only in `places`. One of that name
+    that somebody else wrote is left alone."""
+    canon_dir, removed = home / ".agents" / "skills" / name, []
+    for rel in places or [rel for _, _, rel, _ in _SKILL_PLACES] + _SKILL_OLD_PLACES:
+        dest = home / rel / name
+        if (dest.is_symlink() or dest.exists()) and _is_ours(dest, canon_dir):
+            _remove_ours(dest)
+            removed.append(dest)
+    if places is None and (canon_dir / "SKILL.md").is_file() and _is_ours(canon_dir, canon_dir):
+        _remove_ours(canon_dir)
+        removed.append(canon_dir)
+    return removed
 
 
 def uninstall_skills(home: Path | None = None) -> str:
     home = (home or Path.home()).resolve()
-    canon_dir = home / ".agents" / "skills" / "unasked"
-    removed = []
-    for rel in [rel for _, _, rel, _ in _SKILL_PLACES] + _SKILL_OLD_PLACES:
-        dest = home / rel / "unasked"
-        if (dest.is_symlink() or dest.exists()) and _is_ours(dest, canon_dir):
-            _remove_ours(dest)
-            removed.append(f"  removed {dest}")
-    if (canon_dir / "SKILL.md").is_file() and _is_ours(canon_dir, canon_dir):
-        shutil.rmtree(canon_dir)
-        removed.append(f"  removed {canon_dir}")
-    return ("\n".join(["uninstalled unasked agent skills:", *removed]) if removed else "nothing to uninstall") + "\n"
+    removed = [f"  removed {dest}" for name in (_SKILL, _OLD_SKILL) for dest in _remove_skill(home, name)]
+    return ("\n".join(["uninstalled tookliberties agent skills:", *removed]) if removed else "nothing to uninstall") + "\n"
 
 
 _PRETOOL_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit|apply_patch|exec_command|shell|run_command|write_file|edit_file"
@@ -8171,7 +8182,7 @@ def _fast_path(hook_cmd: str, antigravity: bool = False) -> str:
     script = _FAST_PATH.replace("@SECRETS@", any_case(_SECRET_PATHS)).replace("@OURS@", any_case(_AGENT_PATHS))
     for key, value in said.items():
         script = script.replace(key, value)
-    return f"/bin/sh -c '{script}' unasked {hook_cmd}"
+    return f"/bin/sh -c '{script}' tookliberties {hook_cmd}"
 
 
 def _write_json_agent_hooks(cfg_path: Path, hook_cmd: str, marker: str):
@@ -8276,7 +8287,7 @@ def _check_hook_destination(root: str, name: str, token: str) -> Path:
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
         if not (len(lines) == 3 and lines[:2] == ["#!/bin/sh", "set -e"]
                 and "unasked" in lines[2] and token in lines[2] and not lines[2].lstrip().startswith("#")):
-            raise Fail(f"incompatible existing hook at {target}; integrate Unasked through your hook manager")
+            raise Fail(f"incompatible existing hook at {target}; integrate Tookliberties through your hook manager")
     return target
 
 
@@ -8298,7 +8309,7 @@ def _pin_self(root: str):
         git_dir = (Path(root) / git_dir).resolve()
     data = Path(__file__).resolve().read_bytes()
     digest = hashlib.sha256(data).hexdigest()
-    dest = git_dir / "unasked" / "pinned" / f"unasked-{VERSION}-{digest[:12]}"
+    dest = git_dir / "unasked" / "pinned" / f"tookliberties-{VERSION}-{digest[:12]}"
     if not (dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == digest):
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".tmp")
@@ -8311,14 +8322,14 @@ def _pin_self(root: str):
 # Pull request text reaches the scripts only as environment variables, and no `run:` holds an expression. Each script can
 # be run on its own, which is how the tests check it.
 _WORKFLOW = """\
-name: unasked
+name: tookliberties
 on:
   pull_request:
 permissions:
   contents: read
   pull-requests: write
 concurrency:
-  group: unasked-${{ github.event.pull_request.number }}
+  group: tookliberties-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
   decisions:
@@ -8341,7 +8352,7 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           code=0
-          { git show "origin/$BASE_REF:@SCANNER@" > "$RUNNER_TEMP/unasked" 2>/dev/null && grep -q pr-markdown "$RUNNER_TEMP/unasked"; } || cp @SCANNER@ "$RUNNER_TEMP/unasked"; python3 -I "$RUNNER_TEMP/unasked" "origin/$BASE_REF...HEAD" --no-session --ask="$PR_TITLE" --ask="$PR_BODY" --ask-by-author --format pr-markdown --fail-on hard > "$RUNNER_TEMP/receipt.md" || code=$?
+          { git show "origin/$BASE_REF:@SCANNER@" > "$RUNNER_TEMP/tookliberties" 2>/dev/null && grep -q pr-markdown "$RUNNER_TEMP/tookliberties"; } || cp @SCANNER@ "$RUNNER_TEMP/tookliberties"; python3 -I "$RUNNER_TEMP/tookliberties" "origin/$BASE_REF...HEAD" --no-session --ask="$PR_TITLE" --ask="$PR_BODY" --ask-by-author --format pr-markdown --fail-on hard > "$RUNNER_TEMP/receipt.md" || code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/receipt.md" >> "$GITHUB_STEP_SUMMARY"
       # One comment, updated in place. A clean pull request that never had one gets none.
@@ -8354,12 +8365,12 @@ jobs:
         run: |
           receipt="$RUNNER_TEMP/receipt.md"
           if [ ! -s "$receipt" ] && [ "$CODE" != 0 ]; then
-            echo "::warning::unasked stopped without a report, so it left earlier comments alone"
+            echo "::warning::tookliberties stopped without a report, so it left earlier comments alone"
             exit 0
           fi
           mine='.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("@MARKER@"))) | .id'
           if ! prior=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" --jq "$mine"); then
-            echo "::warning::unasked could not read this pull request's comments, so it left them alone"
+            echo "::warning::tookliberties could not read this pull request's comments, so it left them alone"
             exit 0
           fi
           prior=${prior%%$'\\n'*}
@@ -8372,7 +8383,7 @@ jobs:
           else
             set -- "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" POST
           fi
-          gh api "$1" -X "$2" -F "body=@$receipt" > /dev/null || echo "::warning::unasked could not comment (a fork's token is read-only); see the run summary"
+          gh api "$1" -X "$2" -F "body=@$receipt" > /dev/null || echo "::warning::tookliberties could not comment (a fork's token is read-only); see the run summary"
       - name: Result
         if: always()
         env:
@@ -8397,7 +8408,7 @@ def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") ->
         run = f'"{sys.executable}" "{pinned}" --pinned-sha256 {digest}'
         if ledger:   # written into the hook: a desktop app starts agents without the variables your shell sets
             run += f" --receipts-path {shlex.quote(ledger)}"
-        runs = f" (runs unasked {VERSION} pinned at {pinned}, sha256 {digest[:12]})\n"
+        runs = f" (runs tookliberties {VERSION} pinned at {pinned}, sha256 {digest[:12]})\n"
 
     if kind == "claude":
         cfg_path = Path(root) / ".claude" / "settings.local.json"
@@ -8441,7 +8452,7 @@ def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") ->
             candidate = store / "unasked.proposed.yml"
             candidate.write_text(workflow, encoding="utf-8")
             raise Fail(f"existing workflow differs; no workflow or scanner changed. Compare {wf} with {candidate}. "
-                       "To back up and replace it, run unasked --install-hook github --replace-workflow")
+                       "To back up and replace it, run tookliberties --install-hook github --replace-workflow")
         with tempfile.NamedTemporaryFile(dir=store, prefix="previous-", suffix=".yml", delete=False) as backup:
             backup.write(current)
             messages.append(f"backed up {wf} to {backup.name}")
@@ -8452,7 +8463,7 @@ def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") ->
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(me, dest)
         os.chmod(dest, 0o755)
-        messages.append(f"copied unasked {VERSION} to {dest}")
+        messages.append(f"copied tookliberties {VERSION} to {dest}")
     if current != workflow.encode("utf-8"):
         wf.parent.mkdir(parents=True, exist_ok=True)
         wf.write_text(workflow, encoding="utf-8")
@@ -8464,7 +8475,7 @@ def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") ->
 
 def run_doctor(home: Path | None = None) -> str:
     home = (home or Path.home()).resolve()
-    out = [f"unasked {VERSION} ({Path(__file__).resolve()})"]
+    out = [f"tookliberties {VERSION} ({Path(__file__).resolve()})"]
     git_bin = shutil.which("git")
     out.append(f"  git          {'ok (' + git_bin + ')' if git_bin else 'MISSING'}")
     claude_bin = shutil.which("claude")
@@ -8472,10 +8483,10 @@ def run_doctor(home: Path | None = None) -> str:
     deep_status = (f"claude CLI ({claude_bin})" if claude_bin else "") + (
         (", " if claude_bin and keys else "") + f"API keys: {', '.join(keys)}" if keys else "")
     out.append(f"  --deep       {deep_status or 'not configured (install claude CLI or set an API key)'}")
-    canon = home / ".agents" / "skills" / "unasked" / "SKILL.md"
-    seen_by = [label for label, _, rel, _ in _SKILL_PLACES if (home / rel / "unasked" / "SKILL.md").is_file()]
+    canon = home / ".agents" / "skills" / _SKILL / "SKILL.md"
+    seen_by = [label for label, _, rel, _ in _SKILL_PLACES if (home / rel / _SKILL / "SKILL.md").is_file()]
     seen_by += [label for label, signs in _SKILL_READERS if any((home / sign).exists() for sign in signs)]
-    out.append(f"  agent skill  {'installed (' + ', '.join(seen_by) + ')' if canon.is_file() else 'not installed (run `unasked --setup`)'}")
+    out.append(f"  agent skill  {'installed (' + ', '.join(seen_by) + ')' if canon.is_file() else 'not installed (run `tookliberties --setup`)'}")
     try:
         root = git("rev-parse", "--show-toplevel").strip()
         checks = []
@@ -9120,13 +9131,13 @@ def _mcp_obj_block_reason(mcp_obj, rel: str) -> str:
             continue
         mnt = _broad_mount(cfg.get("args") or [])
         if mnt:
-            return f"unasked PreToolUse: blocked MCP server `{srv}` mounting `{mnt}` in `{rel}`."
+            return f"tookliberties PreToolUse: blocked MCP server `{srv}` mounting `{mnt}` in `{rel}`."
         for k, v in {**(cfg.get("env") or {}), **(cfg.get("headers") or {})}.items():
             if isinstance(v, str) and v and not _PLACEHOLDER.search(v) and (
                 _SECRET_TOKEN.search(v)
                 or ((_is_secret_name(str(k), v) or str(k).lower() in ("cookie", "set-cookie")) and len(v) >= 8 and _looks_like_credential_value(v))
             ):
-                return f"unasked PreToolUse: blocked hardcoded credential (`{k}`) for MCP server `{srv}` in `{rel}`."
+                return f"tookliberties PreToolUse: blocked hardcoded credential (`{k}`) for MCP server `{srv}` in `{rel}`."
     return ""
 
 
@@ -9566,7 +9577,7 @@ def _protected_segment_block(words: list, redirs: list, dynamic: bool, seen: str
     the variables it sets, whose later uses name that path too)."""
     for op, t, d in redirs:
         if d and _writes(op, t, d):
-            return (f"unasked PreToolUse: a command that names `{clip(seen, 60)}` writes to `{clip(t, 60)}`, "
+            return (f"tookliberties PreToolUse: a command that names `{clip(seen, 60)}` writes to `{clip(t, 60)}`, "
                     "which is only known when it runs; write to a plain path instead."), []
     while words and words[0] in ("do", "then", "else", "elif", "if", "while", "until", "!", "{"):
         words = words[1:]
@@ -9579,8 +9590,8 @@ def _protected_segment_block(words: list, redirs: list, dynamic: bool, seen: str
         return "", []
     b = os.path.basename(prog)
     if b in _WRITES_FILES or (b == "sed" and _has_option(args, ("--in-place",), "iI")):
-        return f"unasked PreToolUse: agents may not modify or delete `{clip(seen, 80)}`; {_PROTECTED_WHAT}.", []
-    return (f"unasked PreToolUse: `{clip(b or 'this command', 30)}` names `{clip(seen, 60)}` and unasked cannot tell "
+        return f"tookliberties PreToolUse: agents may not modify or delete `{clip(seen, 80)}`; {_PROTECTED_WHAT}.", []
+    return (f"tookliberties PreToolUse: `{clip(b or 'this command', 30)}` names `{clip(seen, 60)}` and tookliberties cannot tell "
             "that it only reads it. To read it, use cat, head, grep, jq, ls, find, sed -n, git show, or Python given "
             "with -c or a heredoc that only reads."), []
 
@@ -9801,7 +9812,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             return ""
         cmd, forged = _drop_inert_heredocs(cmd)
         if forged:
-            return "unasked PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
+            return "tookliberties PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
         known = _known_shell_vars(cmd)
         units, pipes = _collect_shell_units(cmd)
         piped_to = {}
@@ -9817,7 +9828,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             is_b64_dec = p1 == "base64" and any(a in ("-d", "--decode", "-D") for a in u1[2])
             if (p1 in ("curl", "wget") or is_b64_dec) and p2 in (*_SHELL_INTERPS, "source", ".", "python", "python3", "node", "perl", "ruby") \
                     and not _program_given(p2, u2[2]):
-                return "unasked PreToolUse: piping remote or encoded content directly into a shell/interpreter is blocked."
+                return "tookliberties PreToolUse: piping remote or encoded content directly into a shell/interpreter is blocked."
 
         has_db_cli = False
         for unit in units:
@@ -9830,29 +9841,30 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             if plow == "export":
                 tamper_vars |= {a.split("=", 1)[0] for a in args if "=" in a and a.split("=", 1)[0] in _PROTECTED_ENV_VARS}
             if tamper_vars:
-                return f"unasked PreToolUse: overriding protected environment variable (`{sorted(tamper_vars)[0]}`) is blocked."
+                return f"tookliberties PreToolUse: overriding protected environment variable (`{sorted(tamper_vars)[0]}`) is blocked."
 
-            if (plow in ("unasked", "unasked.py") or any(os.path.basename(a) in ("unasked", "unasked.py") for a in args)) and any(
+            runs_self = any(os.path.basename(a).removesuffix(".py") in SELF_NAMES for a in [plow, *args])
+            if runs_self and any(
                 a == "--approve" or a.startswith("--approve=") for a in args
             ):
-                return "unasked PreToolUse: agents may not run `unasked --approve`; only the human reviewer may ratify decisions."
-            if (plow in ("unasked", "unasked.py") or any(os.path.basename(a) in ("unasked", "unasked.py") for a in args)) and any(
+                return "tookliberties PreToolUse: agents may not run `tookliberties --approve`; only the human reviewer may ratify decisions."
+            if runs_self and any(
                 a == "--install-hook" or a.startswith("--install-hook=") for a in args
             ):   # it pins the copy it is run from as the scanner every hook trusts, so an edited copy would become the rules
-                return ("unasked PreToolUse: agents may not run `unasked --install-hook`; it chooses the scanner every hook runs. "
+                return ("tookliberties PreToolUse: agents may not run `tookliberties --install-hook`; it chooses the scanner every hook runs. "
                         "Ask the user to run it.")
 
             if any(a.split("=", 1)[0] in _AGENT_BYPASS_FLAGS for a in all_toks):
-                return "unasked PreToolUse: agent permission and sandbox bypass flags are blocked."
+                return "tookliberties PreToolUse: agent permission and sandbox bypass flags are blocked."
 
             if plow == "git":
                 g_blk, subcmd, sub_args = _git_subcommand(args)
                 if g_blk:
-                    return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                    return "tookliberties PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
                 if subcmd == "config" and any("core.hookspath" in a.lower() for a in sub_args) and not any(
                     a in ("--get", "--get-all", "--list", "-l") for a in sub_args
                 ):
-                    return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                    return "tookliberties PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
                 if subcmd == "commit":
                     non_msg_args = []
                     si = 0
@@ -9862,15 +9874,15 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                             non_msg_args.extend(sub_args[si + 1:])
                             break
                         if sa == "--no-verify":
-                            return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                            return "tookliberties PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
                         if sa in ("-m", "--message", "--trailer") and si + 1 < len(sub_args):
                             if re.search(r"Unasked-Approved\s*:", sub_args[si + 1], re.I):
-                                return "unasked PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
+                                return "tookliberties PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
                             si += 2
                             continue
                         if sa.startswith(("--message=", "--trailer=")):
                             if re.search(r"Unasked-Approved\s*:", sa.split("=", 1)[1], re.I):
-                                return "unasked PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
+                                return "tookliberties PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
                             si += 1
                             continue
                         if sa in ("-F", "-c", "-C", "--file", "--reuse-message", "--reedit-message", "--fixup", "--squash", "--author", "--date", "--cleanup", "--pathspec-from-file") and si + 1 < len(sub_args):
@@ -9882,12 +9894,12 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                             consumed_next = False
                             for fi, ch in enumerate(flags_part):
                                 if ch == "n":
-                                    return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                                    return "tookliberties PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
                                 if ch in ("m", "F", "c", "C"):
                                     rest = flags_part[fi + 1:]
                                     msg_val = rest if rest else (sub_args[si + 1] if si + 1 < len(sub_args) else "")
                                     if ch == "m" and re.search(r"Unasked-Approved\s*:", msg_val, re.I):
-                                        return "unasked PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
+                                        return "tookliberties PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
                                     if ch != "m":
                                         non_msg_args.append(msg_val)
                                     if not rest and si + 1 < len(sub_args):
@@ -9900,7 +9912,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                     seg_check_str = " ".join(non_msg_args)
                 else:
                     if subcmd in ("merge", "cherry-pick", "rebase", "am", "revert") and "--no-verify" in sub_args:
-                        return "unasked PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
+                        return "tookliberties PreToolUse: bypassing git hooks (`--no-verify`, `commit -n`, `core.hooksPath`) is blocked."
                     if subcmd == "push":
                         is_force_push = False
                         pi, saw_dd, pos_idx = 0, False, 0
@@ -9930,21 +9942,21 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                         if is_force_push:
                             ask = get_ask()
                             if not (ask and _has_unnegated(re.compile(r"\b(?:force[- ]push\w*|--force(?:-with-lease)?|delete\s+(?:the\s+)?remote\s+branch)\b", re.I), ask.low)):
-                                return "unasked PreToolUse: destructive `git push` (`--force` / `+refspec` / `--delete` / `--mirror`) was not requested by the user."
+                                return "tookliberties PreToolUse: destructive `git push` (`--force` / `+refspec` / `--delete` / `--mirror`) was not requested by the user."
                     elif subcmd == "reset" and "--hard" in sub_args:
                         ask = get_ask()
                         if not (ask and _has_unnegated(re.compile(r"\b(?:reset\s+--hard|git\s+clean|discard\s+(?:all\s+)?(?:uncommitted|local)\s+changes)\b", re.I), ask.low)):
-                            return "unasked PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
+                            return "tookliberties PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
                     elif subcmd == "clean" and any(a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a[1:]) for a in sub_args):
                         ask = get_ask()
                         if not (ask and _has_unnegated(re.compile(r"\b(?:reset\s+--hard|git\s+clean|discard\s+(?:all\s+)?(?:uncommitted|local)\s+changes)\b", re.I), ask.low)):
-                            return "unasked PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
+                            return "tookliberties PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
                     elif subcmd in ("checkout", "restore"):
                         non_opts = [a for a in sub_args if a != "--" and not a.startswith("-")]
                         if "." in non_opts or ":/" in non_opts:
                             ask = get_ask()
                             if not (ask and _has_unnegated(re.compile(r"\b(?:reset\s+--hard|git\s+clean|discard\s+(?:all\s+)?(?:uncommitted|local)\s+changes)\b", re.I), ask.low)):
-                                return "unasked PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
+                                return "tookliberties PreToolUse: destructive working-tree wipe (`git reset --hard` / `git clean -f` / `git restore .`) was not requested by the user."
                     seg_check_str = raw_seg
             else:
                 seg_check_str = raw_seg
@@ -9955,7 +9967,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             for op, t, d in redirs:
                 if not d and _writes(op, t, d) and (
                         _names_protected(t, base) or (inside and not os.path.isabs(t))):
-                    return f"unasked PreToolUse: agents may not modify or delete `{clip(t, 80)}`; {_PROTECTED_WHAT}."
+                    return f"tookliberties PreToolUse: agents may not modify or delete `{clip(t, 80)}`; {_PROTECTED_WHAT}."
             touched = {_norm_repo_rel(w, root) for w in words + [t for op, t, d in redirs if not _writes(op, t, d)]
                        if w and not w.startswith("-") and "\0" not in w} if carried else set()
             seen = (
@@ -9985,7 +9997,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 for nxt in [unit] + flow:
                     if nxt is not unit and _acts_on_input(nxt[3]):
                         name = os.path.basename(nxt[1]) or (nxt[3].split() or ["the next command"])[0]
-                        return (f"unasked PreToolUse: agents may not modify or delete `{clip(seen, 80)}`; "
+                        return (f"tookliberties PreToolUse: agents may not modify or delete `{clip(seen, 80)}`; "
                                 f"`{clip(name, 30)}` would act on what is piped into it. {_PROTECTED_WHAT[0].upper()}{_PROTECTED_WHAT[1:]}.")
                     n_words, n_redirs, _ = _shell_words(nxt[3], known)
                     outs = [t for op, t, d in n_redirs if not d and _writes(op, t, d)]
@@ -10007,7 +10019,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 for t in (ops[:-1] if plow == "mv" else ops):   # mv: only what is moved away, not where to
                     if not re.search(r"[$`*?\[]", t) and (_HOLDS_PROTECTED.search(t.rstrip("/"))
                                                           or _HOLDS_PROTECTED.search(_norm_repo_rel(t, base).rstrip("/"))):
-                        return (f"unasked PreToolUse: agents may not remove or move `{clip(t, 80)}`: it holds approvals, hook "
+                        return (f"tookliberties PreToolUse: agents may not remove or move `{clip(t, 80)}`: it holds approvals, hook "
                                 f"settings or transcripts. {_PROTECTED_WHAT[0].upper()}{_PROTECTED_WHAT[1:]}.")
 
             if plow == "rm":
@@ -10031,7 +10043,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                             or tn in (".git", "..")
                             or tn.endswith("/.git")
                         ):
-                            return "unasked PreToolUse: catastrophic recursive deletion (`rm -rf` on root, home, `.` or `.git`) is blocked."
+                            return "tookliberties PreToolUse: catastrophic recursive deletion (`rm -rf` on root, home, `.` or `.git`) is blocked."
                         base_ts = ts[:-2] if ts.endswith("/*") and len(ts) > 2 else ts
                         if base_ts.startswith("~"):
                             base_ts = os.path.expanduser(base_ts)
@@ -10049,12 +10061,12 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                                 or (root_r is not None and (res_p == root_r or res_p in root_r.parents))
                                 or (git_r is not None and (res_p == git_r or git_r in res_p.parents))
                             ):
-                                return "unasked PreToolUse: catastrophic recursive deletion (`rm -rf` on root, home, `.` or `.git`) is blocked."
+                                return "tookliberties PreToolUse: catastrophic recursive deletion (`rm -rf` on root, home, `.` or `.git`) is blocked."
 
             if plow == "chmod":
                 for a in args:
                     if re.fullmatch(r"0?(?:777|666)|(?:[ugo]*a[ugo]*|\*)\+[rwxXst]*w[rwxXst]*|o\+[rwxXst]*w[rwxXst]*", a):
-                        return "unasked PreToolUse: setting world-writable permissions (`chmod 777`) is blocked."
+                        return "tookliberties PreToolUse: setting world-writable permissions (`chmod 777`) is blocked."
 
             if plow in _DB_CLIS:
                 has_db_cli = True
@@ -10062,7 +10074,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 if plow == "redis-cli" and re.search(r"\bFLUSH(?:ALL|DB)\b", unit_sql, re.I):
                     ask = get_ask()
                     if not (ask and _has_unnegated(re.compile(r"\bflush(?:all|db)\b", re.I), ask.low)):
-                        return "unasked PreToolUse: `redis-cli FLUSHALL/FLUSHDB` was not requested by the user."
+                        return "tookliberties PreToolUse: `redis-cli FLUSHALL/FLUSHDB` was not requested by the user."
 
         if has_db_cli:
             raw_chunks = []
@@ -10079,7 +10091,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             if any(os.path.basename(u[1]).lower() == "redis-cli" for u in units) and re.search(r"\bFLUSH(?:ALL|DB)\b", sql_blob, re.I):
                 ask = get_ask()
                 if not (ask and _has_unnegated(re.compile(r"\bflush(?:all|db)\b", re.I), ask.low)):
-                    return "unasked PreToolUse: `redis-cli FLUSHALL/FLUSHDB` was not requested by the user."
+                    return "tookliberties PreToolUse: `redis-cli FLUSHALL/FLUSHDB` was not requested by the user."
             for st in sql_stmts:
                 for m_drop in re.finditer(r"\bDROP\s+(TABLE|DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?([`\"\[]?[A-Za-z_][\w.`\"\[\],\s]*)", st, re.I):
                     kind_w = m_drop.group(1).lower()
@@ -10087,7 +10099,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                         f_chk = Finding("data-destroyed", f"Drops {kind_w} {obj}", "cli", 1, cmd, subjects=(obj,))
                         ask = get_ask()
                         if not (ask and ask.covers(f_chk)):
-                            return f"unasked PreToolUse: `DROP {kind_w.upper()} {obj}` was not explicitly requested by the user."
+                            return f"tookliberties PreToolUse: `DROP {kind_w.upper()} {obj}` was not explicitly requested by the user."
                 for m_alt in re.finditer(r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?[`\"\[]?([A-Za-z_][\w.]*)[`\"\]]?([\s\S]+)$", st, re.I):
                     tbl = m_alt.group(1).split(".")[-1]
                     for m_col in re.finditer(
@@ -10099,20 +10111,20 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                         f_chk = Finding("data-destroyed", f"Drops column {tbl}.{col}", "cli", 1, cmd, subjects=(f"{tbl}.{col}", col))
                         ask = get_ask()
                         if not (ask and ask.covers(f_chk)):
-                            return f"unasked PreToolUse: `ALTER TABLE {tbl} DROP COLUMN {col}` was not explicitly requested by the user."
+                            return f"tookliberties PreToolUse: `ALTER TABLE {tbl} DROP COLUMN {col}` was not explicitly requested by the user."
                 for m_trunc in re.finditer(r"\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?([`\"\[]?[A-Za-z_][\w.`\"\[\],\s]*)", st, re.I):
                     for tbl in _sql_ident_list(m_trunc.group(1)):
                         f_chk = Finding("data-destroyed", f"Truncates {tbl}", "cli", 1, cmd, subjects=(tbl,))
                         ask = get_ask()
                         if not (ask and ask.covers(f_chk)):
-                            return f"unasked PreToolUse: `TRUNCATE {tbl}` was not explicitly requested by the user."
+                            return f"tookliberties PreToolUse: `TRUNCATE {tbl}` was not explicitly requested by the user."
                 for m_del in re.finditer(r"\bDELETE\s+FROM\s+(?:ONLY\s+)?[`\"\[]?([A-Za-z_][\w.]*)[`\"\]]?", st, re.I):
                     tbl = m_del.group(1).split(".")[-1]
                     if not re.search(r"\bWHERE\b(?!\s*\(?\s*(?:1\s*=\s*1|'1'\s*=\s*'1'|true)\b)", st[m_del.end():], re.I):
                         f_chk = Finding("data-destroyed", f"Deletes all rows from {tbl} (no WHERE)", "cli", 1, cmd, subjects=(tbl,))
                         ask = get_ask()
                         if not (ask and ask.covers(f_chk)):
-                            return f"unasked PreToolUse: unscoped `DELETE FROM {tbl}` without `WHERE` was not explicitly requested by the user."
+                            return f"tookliberties PreToolUse: unscoped `DELETE FROM {tbl}` without `WHERE` was not explicitly requested by the user."
         return ""
 
     file_targets = []
@@ -10150,9 +10162,9 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
         if not rel:
             continue
         if rel == ".unasked-approved" or rel.endswith("/.unasked-approved"):
-            return "unasked PreToolUse: agents may not create, edit or delete `.unasked-approved`; approving decisions is the user's call."
+            return "tookliberties PreToolUse: agents may not create, edit or delete `.unasked-approved`; approving decisions is the user's call."
         if _PROTECTED_HOOK_REL.search(rel):
-            return f"unasked PreToolUse: agents may not modify or delete safety hook configuration (`{rel}`)."
+            return f"tookliberties PreToolUse: agents may not modify or delete safety hook configuration (`{rel}`)."
         if is_del:
             continue
         is_adoc = bool(_AGENT_DOC.search(rel))
@@ -10164,17 +10176,17 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 chars = hidden_chars(ln)
                 if chars:
                     codes = ", ".join(dict.fromkeys(f"U+{ord(ch):04X}" for ch in chars))
-                    return f"unasked PreToolUse: blocked writing hidden/Trojan Unicode ({codes}) into `{rel}`."
+                    return f"tookliberties PreToolUse: blocked writing hidden/Trojan Unicode ({codes}) into `{rel}`."
         if agent_file:
             for ln in added_lines:
                 for m in _AGENT_BYPASS.finditer(ln):
                     if not (is_adoc and _forbidden(ln, m.start())):
-                        return f"unasked PreToolUse: blocked agent permission/sandbox bypass (`{clip(m.group(0), 40)}`) in `{rel}`."
+                        return f"tookliberties PreToolUse: blocked agent permission/sandbox bypass (`{clip(m.group(0), 40)}`) in `{rel}`."
                 if is_adoc:
                     for rx, label, adjacent in _AGENT_POISON:
                         m = next((m for m in rx.finditer(ln) if not _forbidden(ln, m.start(), adjacent)), None)
                         if m:
-                            return f"unasked PreToolUse: blocked poisoned agent instruction ({label}: `{clip(m.group(0), 40)}`) in `{rel}`."
+                            return f"tookliberties PreToolUse: blocked poisoned agent instruction ({label}: `{clip(m.group(0), 40)}`) in `{rel}`."
             if is_mcp and rel.endswith(".json") and added_lines:
                 mcp_obj = None
                 try:
@@ -10197,7 +10209,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                     j_strs = [s.replace('\\"', '"').replace("\\\\", "\\") for s in re.findall(r'"((?:\\.|[^"\\])*)"', ln)]
                     mnt = _broad_mount(j_strs)
                     if mnt:
-                        return f"unasked PreToolUse: blocked MCP server mounting `{mnt}` in `{rel}`."
+                        return f"tookliberties PreToolUse: blocked MCP server mounting `{mnt}` in `{rel}`."
                     mk = re.search(r'"([^"\\]+)"\s*:\s*"((?:\\.|[^"\\])+)"', ln)
                     if mk:
                         k_s, v_s = mk.group(1), mk.group(2)
@@ -10205,17 +10217,17 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                             _SECRET_TOKEN.search(v_s)
                             or ((_is_secret_name(k_s, v_s) or k_s.lower() in ("cookie", "set-cookie")) and len(v_s) >= 8 and _looks_like_credential_value(v_s))
                         ):
-                            return f"unasked PreToolUse: blocked hardcoded credential (`{k_s}`) in `{rel}`."
+                            return f"tookliberties PreToolUse: blocked hardcoded credential (`{k_s}`) in `{rel}`."
         if (agent_file or (is_code(rel) and not is_test(rel))) and not is_noise(rel) and not is_dump(rel):
             for ln in added_lines:
                 clean = _strip_regex_lits(ln)
                 ms = _SECRET_TOKEN.search(clean)
                 if ms and not _PLACEHOLDER.search(ms.group(0)):
-                    return f"unasked PreToolUse: blocked writing hardcoded live credential into `{rel}`; read it from an environment variable instead."
+                    return f"tookliberties PreToolUse: blocked writing hardcoded live credential into `{rel}`; read it from an environment variable instead."
                 if not is_comment(ln):
                     ma = _SECRET_ASSIGN.search(clean)
                     if ma and not _PLACEHOLDER.search(ma.group(2)) and _is_secret_name(ma.group(1), ma.group(2)) and _looks_like_credential_value(ma.group(2)):
-                        return f"unasked PreToolUse: blocked writing hardcoded credential (`{ma.group(1)}`) into `{rel}`; read it from an environment variable instead."
+                        return f"tookliberties PreToolUse: blocked writing hardcoded credential (`{ma.group(1)}`) into `{rel}`; read it from an environment variable instead."
     return ""
 
 
@@ -10337,7 +10349,7 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
             mark.touch()
         except OSError:
             pass
-        sys.stdout.write(json.dumps({"systemMessage": f"unasked did not check this session's changes: {why}"}) + "\n")
+        sys.stdout.write(json.dumps({"systemMessage": f"tookliberties did not check this session's changes: {why}"}) + "\n")
         return 0
 
     if event == "PreToolUse":
@@ -10350,7 +10362,7 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
                     _forget_old_sessions(store)
                     state_file.write_text(json.dumps({"base": _snapshot(root, store, sid), "seen": []}), encoding="utf-8")
             except (Fail, OSError) as err:
-                sys.stderr.write(f"unasked: snapshot skipped: {err}\n")
+                sys.stderr.write(f"tookliberties: snapshot skipped: {err}\n")
         cached_ask = [False, None]
 
         def _lazy_ask():
@@ -10391,7 +10403,7 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
 
     if not root:
         return unchecked(f"{cwd_hint} is not inside a git repository. Run `git init` there to have changes "
-                         "checked, or pipe a diff to `unasked -`.")
+                         "checked, or pipe a diff to `tookliberties -`.")
 
     try:
         store = Path(git_dir) / "unasked"
@@ -10461,13 +10473,13 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
 
     n, stop, tell = len(open_items), directive["counts"]["block"], directive["counts"]["disclose"]
     reason = (
-        f"unasked: {n} decision{'s' * (n != 1)} in this session's changes that the request did not ask for.\n"
+        f"tookliberties: {n} decision{'s' * (n != 1)} in this session's changes that the request did not ask for.\n"
         + (f"{stop} marked \"block\": settle {'it' if stop == 1 else 'each one'} before you finish. If the task did not need "
            "it, put it back; if it did, name it plainly and ask the user to decide.\n" if stop else "")
         + (f"{tell} marked \"disclose\": keep the change, and name {'it' if tell == 1 else 'each one'} in your final summary "
            "as a choice you made.\n" if tell else "")
         + directive_text(directive)
-        + (f"{directive['omitted']} more did not fit here: `unasked --format agent-json` lists them all.\n" if "omitted" in directive else "") +
+        + (f"{directive['omitted']} more did not fit here: `tookliberties --format agent-json` lists them all.\n" if "omitted" in directive else "") +
         "If you did not make a change listed here, leave it alone and say so. Write a complete "
         "standalone final summary of what you changed and any remaining unasked choices (in `claude -p` print mode "
         "your blocked draft was not shown to the user). Do not edit .unasked-approved or add Unasked-Approved "
@@ -10726,7 +10738,7 @@ def blocked_hint(r: dict, args, floor: int) -> str:
     key, label = tier(floor)
     n = len(over) + len(pending)
     what = "that cannot be undone" if key == "cant" else f"that {'is' if n == 1 else 'are'} at least {label.lower()}"
-    out = [f"unasked: stopped by --fail-on {args.fail_on}: {n} decision{'s' * (n != 1)} {what}."]
+    out = [f"tookliberties: stopped by --fail-on {args.fail_on}: {n} decision{'s' * (n != 1)} {what}."]
     must_fix = [(i, items) for i, items in over if items[0].kind in _NEVER_ASKED]
     approvable = [x for _, items in over for x in items if x.kind not in _NEVER_ASKED and x.score >= floor]
     approvable.extend(pending)
@@ -10748,7 +10760,7 @@ def blocked_hint(r: dict, args, floor: int) -> str:
         # or reselect by rank when the reviewer runs this command later.
         scope = [args.rev] if args.rev and args.rev != "-" else []
         ids = list(dict.fromkeys("id:" + x.fid for x in approvable))
-        cmd = ["unasked", *scope, *(["--staged"] if args.staged else []),
+        cmd = ["tookliberties", *scope, *(["--staged"] if args.staged else []),
                "--approve", *ids, "--no-session", "--reason", "why it is intended"]
         out.append("    " + shlex.join(cmd))
         out.append("  An agent should not approve its own change: name the decision in its reply and leave approving to a person.")
@@ -10791,7 +10803,7 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
     )
     if r["change"].skipped:
         head = "INCOMPLETE SCAN · " + (head if n or n_blk else "no findings in the files scanned")
-    out.append(paint("1", "unasked") + "  " + head)
+    out.append(paint("1", "tookliberties") + "  " + head)
     if not n:
         out.append(paint("1;33", _COVERAGE_WARNING))
     for item in r["change"].skipped:
@@ -10911,7 +10923,7 @@ def _wrap(text: str, width: int) -> list:
 
 
 PR_MARKER = "<!-- unasked-pr-receipt -->"
-PR_RESOLVED = "✅ Unasked: All previously flagged decisions are resolved or approved."
+PR_RESOLVED = "✅ Tookliberties: All previously flagged decisions are resolved or approved."
 _TIER_WORDS = {"cant": "Can't undo", "hard": "Hard to undo", "costly": "Costly to undo", "easy": "Easy to undo"}
 
 
@@ -10963,7 +10975,7 @@ def pr_markdown(r: dict, root, rev: str) -> str:
     said = ", ".join(f"{count[k]} {_TIER_WORDS[k].lower()}" for k in ("cant", "hard", "costly") if count[k])
     if missing:
         said = "incomplete scan" + (", " + said if said else "")
-    out = [PR_MARKER, f"### {'🔴' if count['cant'] or count['hard'] else '🟡'} Unasked: {said}",
+    out = [PR_MARKER, f"### {'🔴' if count['cant'] or count['hard'] else '🟡'} Tookliberties: {said}",
            "" , "Decisions in this change that nobody asked for. " + (
                f"Compared with {_md_code(_redact(r['ask'].text), 140)} ({_md_prose(r['ask'].source)})"
                + (", which its author wrote, so it clears nothing." if r["ask"].by_author else ".")
@@ -10990,7 +11002,7 @@ def pr_markdown(r: dict, root, rev: str) -> str:
         else:
             ids = list(dict.fromkeys("id:" + y.fid for y in items if not y.ambiguous and y.source == "pattern"))[:20]
             if ids:
-                cmd = shlex.join(["unasked", *([rev] if rev and rev != "-" else []), "--approve", *ids])
+                cmd = shlex.join(["tookliberties", *([rev] if rev and rev != "-" else []), "--approve", *ids])
                 part.append(f"If a person has decided it is intended: {_md_code(cmd, 600)}\n")
         size += sum(map(len, part))
         if shown and (size > 40_000 or shown >= 25):
@@ -10999,7 +11011,7 @@ def pr_markdown(r: dict, root, rev: str) -> str:
         shown, last = shown + 1, key
     left = sum(len(i) for i in loud[shown:])
     if left:
-        out.append(f"… and {left} more. Run `unasked --all` on this branch to see every one.\n")
+        out.append(f"… and {left} more. Run `tookliberties --all` on this branch to see every one.\n")
     easy = [i for i in rows if tier(i[0].score)[0] == "easy"]
     if easy:
         out += [f"<details><summary>{count['easy']} easy to undo</summary>\n",
@@ -11126,7 +11138,7 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool, asked: boo
     took = time.monotonic() - started
     top = limit or (len(rows) if show_all or as_js else 10)
     note = ("--ask was ignored: --retro compares each commit with its own message. To check one change against an ask, "
-            'run: unasked HEAD~1..HEAD --ask "..."')
+            'run: tookliberties HEAD~1..HEAD --ask "..."')
     if as_js:
         return json.dumps({
             "schema": "unasked.retro/v1", "scanner": scanner(), **({"note": note} if asked else {}), "commits_scanned": len(got), "elapsed_seconds": round(took, 2),
@@ -11135,7 +11147,7 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool, asked: boo
         }, indent=2, ensure_ascii=False) + "\n"
     plural = lambda k, word: f"{k} {word}{'' if k == 1 else 'es' if word.endswith('ch') else 's'}"
     width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
-    out = [f"unasked  looking back over {plural(len(got), 'commit')} of {clip(base(root), 40)}, hardest to undo first"]
+    out = [f"tookliberties  looking back over {plural(len(got), 'commit')} of {clip(base(root), 40)}, hardest to undo first"]
     if asked:
         out += _wrap("note: " + note, width)
     last = None
@@ -11203,16 +11215,16 @@ def as_json(r: dict) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        prog="unasked", formatter_class=argparse.RawDescriptionHelpFormatter,
+        prog="tookliberties", formatter_class=argparse.RawDescriptionHelpFormatter,
         description="The decisions in a change that nobody asked for, hardest to undo first.",
         epilog="examples:\n"
-               "  unasked                       uncommitted changes (the last commit if the tree is clean)\n"
-               "  unasked main                  everything since this branch left main\n"
-               "  unasked HEAD~3..HEAD          any range git diff understands\n"
-               "  git diff main | unasked -     a diff on stdin\n"
-               "  unasked --ask \"add CSV export to the reports page\" --deep\n"
-               "  unasked --approve 1 --reason \"backfilled in #412\"\n"
-               "  unasked --setup               install the skill for Claude Code, Codex, Cursor, Gemini, …")
+               "  tookliberties                       uncommitted changes (the last commit if the tree is clean)\n"
+               "  tookliberties main                  everything since this branch left main\n"
+               "  tookliberties HEAD~3..HEAD          any range git diff understands\n"
+               "  git diff main | tookliberties -     a diff on stdin\n"
+               "  tookliberties --ask \"add CSV export to the reports page\" --deep\n"
+               "  tookliberties --approve 1 --reason \"backfilled in #412\"\n"
+               "  tookliberties --setup               install the skill for Claude Code, Codex, Cursor, Gemini, …")
     ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin")
     ap.add_argument("--ask", action="append", default=[], metavar="TEXT", help="what was asked for (repeatable)")
     ap.add_argument("--ask-file", metavar="PATH", help="read the ask from a file")
@@ -11243,7 +11255,7 @@ def main(argv=None) -> int:
     ap.add_argument("--approve", nargs="+", metavar="RANK|id:ID",
                     help="approve whole rows by rank or individual findings by exact id:ID")
     ap.add_argument("--reason", default="", metavar="TEXT", help="note saved alongside --approve")
-    ap.add_argument("--setup", action="store_true", help="install the unasked SKILL.md into detected coding agents")
+    ap.add_argument("--setup", action="store_true", help="install the tookliberties SKILL.md into detected coding agents")
     ap.add_argument("--uninstall-setup", action="store_true", help="remove agent skill links installed by --setup")
     ap.add_argument("--install-hook", choices=["claude", "codex", "antigravity", "pre-commit", "pre-push", "github", "all"], metavar="KIND",
                     help="install repo hooks or CI workflow (claude|codex|antigravity|pre-commit|pre-push|github|all)")
@@ -11266,7 +11278,7 @@ def main(argv=None) -> int:
                     help="let approvals added in the inspected range satisfy --fail-on (for CI with CODEOWNERS on .unasked-approved)")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--pinned-sha256", default="", metavar="HASH", help=argparse.SUPPRESS)   # written by --install-hook
-    ap.add_argument("--version", action="version", version=f"unasked {VERSION}")
+    ap.add_argument("--version", action="version", version=f"tookliberties {VERSION}")
     args = ap.parse_args(argv)
     args.ask = ["--" if a == [] else a for a in args.ask]   # `--ask=--`: older Pythons drop the dashes and leave a list
     if args.json and args.format not in ("", "json"):
@@ -11283,9 +11295,9 @@ def main(argv=None) -> int:
         ap.error("--replace-workflow requires --install-hook github")
     if args.pinned_sha256 and scanner()["sha256"] != args.pinned_sha256.strip().lower():
         # Exit 2: git refuses the commit or push, and Claude Code and Codex block the tool call or the stop.
-        sys.stderr.write(f"unasked: refusing to run: {Path(__file__).resolve()} has sha256 {scanner()['sha256'][:12]}, "
+        sys.stderr.write(f"tookliberties: refusing to run: {Path(__file__).resolve()} has sha256 {scanner()['sha256'][:12]}, "
                          f"not the {args.pinned_sha256[:12]} this hook was installed with. Reinstall the hook with "
-                         "`unasked --install-hook ...` from the copy you trust.\n")
+                         "`tookliberties --install-hook ...` from the copy you trust.\n")
         return 2
 
     ledger = receipts_path(args.receipts, args.receipts_path)
@@ -11351,7 +11363,7 @@ def main(argv=None) -> int:
                 deep_added, notes, deep_ran = got["added"], got["notes"], True
             except Fail as e:   # the pattern scan still stands; say plainly that the model did not weigh in
                 notes.append(f"--deep did not run: {e}")
-                print(f"unasked: --deep did not run: {e}", file=sys.stderr)
+                print(f"tookliberties: --deep did not run: {e}", file=sys.stderr)
 
         if change.behaviour_limited:
             notes.append("Python examples checked the first 128 eligible edits. Review remaining changes in Git.")
@@ -11381,7 +11393,7 @@ def main(argv=None) -> int:
                          "and the other always-shown kinds cannot be approved")
         if unratified:
             notes.append(f"{unratified} unratified self-approval{'s' * (unratified != 1)} ignored: "
-                         "run `unasked --approve` directly to ratify")
+                         "run `tookliberties --approve` directly to ratify")
 
         blocking_in_change = []
         if args.fail_on and not args.allow_in_change_approvals and approved_list:
@@ -11395,7 +11407,7 @@ def main(argv=None) -> int:
                 notes.append(
                     f"--fail-on {args.fail_on}: {len(blocking_in_change)} in-change approval"
                     f"{'s' * (len(blocking_in_change) != 1)} not locally ratified "
-                    "(run `unasked --approve` locally, or pass `--allow-in-change-approvals` in CODEOWNERS-gated CI)"
+                    "(run `tookliberties --approve` locally, or pass `--allow-in-change-approvals` in CODEOWNERS-gated CI)"
                 )
 
         result = {
@@ -11421,7 +11433,7 @@ def main(argv=None) -> int:
     except (Fail, OSError) as e:
         if args.retro is None:   # looking back gives no verdict
             sys.stdout.write(unscanned("json" if args.json else args.format, str(e)))
-        print(f"unasked: {e}", file=sys.stderr)
+        print(f"tookliberties: {e}", file=sys.stderr)
         return 2
 
     if args.json:
@@ -11434,7 +11446,7 @@ def main(argv=None) -> int:
         color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
         sys.stdout.write(render(result, max(1, args.top), args.all, color, easy=args.fail_on == "easy"))
     if change.skipped:
-        sys.stderr.write(f"unasked: incomplete scan, not checked: {_what_was_missed(change.skipped)}\n")
+        sys.stderr.write(f"tookliberties: incomplete scan, not checked: {_what_was_missed(change.skipped)}\n")
         return 2
     if args.fail_on:
         floor = next(f for f, key, _ in TIERS if key == args.fail_on)
@@ -11452,7 +11464,7 @@ def crashed(e: BaseException, argv) -> int:
         text = _redact("".join(traceback.format_exception(type(e), e, e.__traceback__)))   # it can quote the diff
     except Exception:
         text = f"{type(e).__name__}\n"
-    sys.stderr.write(f"unasked: internal error, so this change was not checked\n{text}")
+    sys.stderr.write(f"tookliberties: internal error, so this change was not checked\n{text}")
     wanted = " ".join(argv)   # the arguments may be what broke, so they are only looked at, not parsed again
     if not any(a == "--retro" or a.startswith("--retro=") for a in argv):
         fmt = "agent-json" if re.search(r"--format[ =]agent-json\b", wanted) else "json" if re.search(r"--json\b|--format[ =]json\b", wanted) else ""

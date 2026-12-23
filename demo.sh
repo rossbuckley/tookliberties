@@ -6,7 +6,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$here/demo-repo"
 
-if [ -e "$repo" ] && [ ! -f "$repo/.unasked-demo" ]; then
+if [ -e "$repo" ] && [ ! -f "$repo/.tookliberties-demo" ] && [ ! -f "$repo/.unasked-demo" ]; then
   echo "demo.sh: $repo exists and is not a demo repo; not touching it" >&2
   exit 1
 fi
@@ -14,7 +14,7 @@ rm -rf "$repo"
 mkdir -p "$repo" && cd "$repo"
 git init -q -b main
 git config user.name "demo" && git config user.email "demo@example.com"
-touch .unasked-demo
+touch .tookliberties-demo
 mkdir -p src/routes test migrations .github/workflows
 
 # ───────────────────────────── the service before ─────────────────────────────
@@ -309,4 +309,4 @@ EOF
 
 echo "demo repo ready: $repo"
 echo
-echo "  cd demo-repo && ../unasked --ask \"Add CSV export to the reports page\""
+echo "  cd demo-repo && ../tookliberties --ask \"Add CSV export to the reports page\""

@@ -5,7 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from test_unasked import Repo, TOOL, sh
+from test_tookliberties import Repo, TOOL, sh
 
 
 # The sixteen changes missed by the 0.3.4 pattern scanner. Expected values

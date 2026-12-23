@@ -1,12 +1,14 @@
 <div align="center">
 
-# unasked
+# Tookliberties
 
 ### Your AI changed the code. Did it change the deal?
 
 **See the decisions your coding agent made that you never asked for.**
 
-[![Release](https://img.shields.io/github/v/release/rossbuckley/unasked?style=flat-square)](https://github.com/rossbuckley/unasked/releases/latest) [![Tests](https://github.com/rossbuckley/unasked/actions/workflows/tests.yml/badge.svg)](https://github.com/rossbuckley/unasked/actions/workflows/tests.yml) [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square)](#quick-start) [![License](https://img.shields.io/github/license/rossbuckley/unasked?style=flat-square)](LICENSE)
+<sub>Tookliberties was called Unasked until version 0.6.0. [What changes for you](docs/REFERENCE.md#renamed-from-unasked)</sub>
+
+[![Release](https://img.shields.io/github/v/release/rossbuckley/tookliberties?style=flat-square)](https://github.com/rossbuckley/tookliberties/releases/latest) [![Tests](https://github.com/rossbuckley/tookliberties/actions/workflows/tests.yml/badge.svg)](https://github.com/rossbuckley/tookliberties/actions/workflows/tests.yml) [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square)](#quick-start) [![License](https://img.shields.io/github/license/rossbuckley/tookliberties?style=flat-square)](LICENSE)
 
 One file. Zero third-party dependencies. No account or API key for the core scan.
 
@@ -18,7 +20,7 @@ One file. Zero third-party dependencies. No account or API key for the core scan
 
 You ask your agent to add CSV export. It returns 2,000 changed lines. The tests pass.
 
-**Git tells you what changed. Unasked helps you see which decisions deserve your attention.**
+**Git tells you what changed. Tookliberties helps you see which decisions deserve your attention.**
 
 No wall of style suggestions. No need to ask another model to read the whole diff. Start with the changes that are hardest to reverse.
 
@@ -32,27 +34,27 @@ No wall of style suggestions. No need to ask another model to read the whole dif
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley/unasked/releases/download/v0.5.0/unasked
-  curl -fsSLO https://github.com/rossbuckley/unasked/releases/download/v0.5.0/SHA256SUMS
-  shasum -a 256 -c SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.6.0/tookliberties
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.6.0/SHA256SUMS
+  shasum -a 256 --ignore-missing -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
-  install -m 755 unasked "$HOME/.local/bin/unasked"
+  install -m 755 tookliberties "$HOME/.local/bin/tookliberties"
 )
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The example pins the current beta release and checks its published checksum before making it executable. Alternatively, get the file from [Releases](https://github.com/rossbuckley/unasked/releases/latest). Add the PATH line to your shell profile if needed.
+The example pins the current beta release and checks its published checksum before making it executable. Alternatively, get the file from [Releases](https://github.com/rossbuckley/tookliberties/releases/latest). Add the PATH line to your shell profile if needed. For something shorter to type, `ln -s tookliberties ~/.local/bin/tookl` makes `tookl` run the same file.
 
 **2. Run it** inside a Git repository with agent-generated changes.
 
 ```bash
-unasked
+tookliberties
 ```
 
-Unasked can recover the ask from supported local agent sessions. Or provide the original task explicitly:
+Tookliberties can recover the ask from supported local agent sessions. Or provide the original task explicitly:
 
 ```bash
-unasked --ask "Fix the login timeout without changing authentication"
+tookliberties --ask "Fix the login timeout without changing authentication"
 ```
 
 The scanner looks for explicit instructions. “Install lodash” requests that package. “Explain lodash” leaves the decision open. Use `--all` to see requested and previously approved items.
@@ -67,7 +69,7 @@ The scanner looks for explicit instructions. “Install lodash” requests that 
 You ask for a new button label and say to leave prices and tests alone. The agent also changes how the total is calculated, then edits the test to expect the new number. The tests pass.
 
 ```console
-$ unasked --ask "Change only the button label. Leave prices and tests unchanged."
+$ tookliberties --ask "Change only the button label. Leave prices and tests unchanged."
 
 HARD TO UNDO
  1  Contradicts the request: The result of `total()` and the test that checks it changed together
@@ -87,7 +89,7 @@ This is a constructed example. The header, the footer and a second finding for t
 - **Edited expectations.** An existing test that now expects something else is reported in Python, JavaScript, TypeScript, Rust and Go. "Update the tests" in the ask clears it. "Fix the failing tests" does not.
 - **Incomplete scans.** If part of the change could not be read, the verdict is `incomplete`, with the file and the reason. It is never `clear`.
 
-Before-and-after results cover small Python functions and expressions. They are worked out from the source, and Unasked never runs your code. The inputs come from the edited test where possible, and are made up otherwise, so check that they are valid. See the [supported cases and limits](docs/REFERENCE.md#behaviour-examples) or [try the two-week comparison](docs/TRIAL.md).
+Before-and-after results cover small Python functions and expressions. They are worked out from the source, and Tookliberties never runs your code. The inputs come from the edited test where possible, and are made up otherwise, so check that they are valid. See the [supported cases and limits](docs/REFERENCE.md#behaviour-examples) or [try the two-week comparison](docs/TRIAL.md).
 
 ## What it catches
 
@@ -106,9 +108,9 @@ Start with the manual scan above. If you want automatic checks, install the hook
 
 | Agent | Command |
 | :--- | :--- |
-| Claude Code | `unasked --install-hook claude` |
-| Codex | `unasked --install-hook codex` |
-| Antigravity | `unasked --install-hook antigravity` |
+| Claude Code | `tookliberties --install-hook claude` |
+| Codex | `tookliberties --install-hook codex` |
+| Antigravity | `tookliberties --install-hook antigravity` |
 
 ```text
 Session starts  →  Snapshot current work
@@ -118,15 +120,15 @@ Agent finishes  →  Review changes against the baseline
 
 The hooks run a pinned scanner with an integrity check. They can stop recognised high-risk actions. At the end of a turn, can't-undo and hard-to-undo findings are handed back to be fixed or asked about, and costly ones only have to be named in the agent's summary. They do not replace sandboxing or human review.
 
-You can also install agent skills with `unasked --setup`, or add Git gates:
+You can also install agent skills with `tookliberties --setup`, or add Git gates:
 
 ```bash
-unasked --install-hook pre-commit
-unasked --install-hook pre-push
-unasked --install-hook github
+tookliberties --install-hook pre-commit
+tookliberties --install-hook pre-push
+tookliberties --install-hook github
 ```
 
-Run `unasked --doctor` after installation. If a GitHub workflow already differs, [compare it before upgrading](docs/REFERENCE.md#use).
+Run `tookliberties --doctor` after installation. If a GitHub workflow already differs, [compare it before upgrading](docs/REFERENCE.md#use).
 
 > [!IMPORTANT]
 > Active guarding is optional and can interrupt legitimate work. Try the manual scan first. Hooks are not a security boundary. The GitHub workflow must itself be protected through required review; the tool cannot enforce that for you.
@@ -135,31 +137,31 @@ Run `unasked --doctor` after installation. If a GitHub workflow already differs,
 
 | I want to check… | Command |
 | :--- | :--- |
-| My working tree (or last commit if clean) | `unasked` |
-| Everything on my feature branch | `unasked main` |
-| Only staged changes | `unasked --staged` |
-| A commit range | `unasked A..B` |
-| Every finding | `unasked --all` |
-| Machine-readable results | `unasked --json` |
-| What an agent should do about each finding | [`unasked --format agent-json`](docs/REFERENCE.md#for-coding-agents) |
-| What already slipped into recent history | [`unasked --retro 25`](docs/REFERENCE.md#looking-back) |
-| A Markdown summary for a pull request (empty when clean) | `unasked main --format pr-markdown` |
-| Keep a local, redacted log of what scans catch, then read it | [`unasked --receipts`, `unasked --receipts-summary`](docs/REFERENCE.md#receipts) |
-| Fail CI on hard or irreversible decisions | `unasked --fail-on hard` |
-| Optional model-assisted analysis | `unasked --deep` |
+| My working tree (or last commit if clean) | `tookliberties` |
+| Everything on my feature branch | `tookliberties main` |
+| Only staged changes | `tookliberties --staged` |
+| A commit range | `tookliberties A..B` |
+| Every finding | `tookliberties --all` |
+| Machine-readable results | `tookliberties --json` |
+| What an agent should do about each finding | [`tookliberties --format agent-json`](docs/REFERENCE.md#for-coding-agents) |
+| What already slipped into recent history | [`tookliberties --retro 25`](docs/REFERENCE.md#looking-back) |
+| A Markdown summary for a pull request (empty when clean) | `tookliberties main --format pr-markdown` |
+| Keep a local, redacted log of what scans catch, then read it | [`tookliberties --receipts`, `tookliberties --receipts-summary`](docs/REFERENCE.md#receipts) |
+| Fail CI on hard or irreversible decisions | `tookliberties --fail-on hard` |
+| Optional model-assisted analysis | `tookliberties --deep` |
 
-The default analysis makes no network calls. `--deep` is opt-in: it sends diff and ask content to a model after redacting recognised credentials. Unrecognised secrets may still be present. Inspect the payload with `unasked --show-prompt` first. See [model configuration](docs/REFERENCE.md#--deep).
+The default analysis makes no network calls. `--deep` is opt-in: it sends diff and ask content to a model after redacting recognised credentials. Unrecognised secrets may still be present. Inspect the payload with `tookliberties --show-prompt` first. See [model configuration](docs/REFERENCE.md#--deep).
 
 ## Try the demo
 
 See the scanner on a deliberately constructed agent change without touching your own project:
 
 ```bash
-git clone https://github.com/rossbuckley/unasked.git
-cd unasked
+git clone https://github.com/rossbuckley/tookliberties.git
+cd tookliberties
 bash demo.sh
 cd demo-repo
-../unasked --ask "Add CSV export to the reports page"
+../tookliberties --ask "Add CSV export to the reports page"
 ```
 
 The demo creates a separate Git repository with a legitimate task and planted unwanted decisions. No API key needed.
@@ -183,16 +185,16 @@ A narrower guard was tested and rejected because it lost protection of approval 
 
 ## Is it for you?
 
-If you use AI agents to make changes faster than you can comfortably review them, try Unasked on your next task. It is designed to complement Git diff, tests, linting, existing security tools and your own judgement — not replace them.
+If you use AI agents to make changes faster than you can comfortably review them, try Tookliberties on your next task. It is designed to complement Git diff, tests, linting, existing security tools and your own judgement — not replace them.
 
 **Currently in beta.** Try the [two-week developer trial](docs/TRIAL.md) on real work. Tell us what it caught, what it missed and what got in your way. No private source code or session transcripts required.
 
-[Report a wrong result](https://github.com/rossbuckley/unasked/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Security reporting](SECURITY.md)
+[Report a wrong result](https://github.com/rossbuckley/tookliberties/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Security reporting](SECURITY.md)
 
 ## Documentation
 
 - [Full technical reference](docs/REFERENCE.md): commands, approvals, hook mechanics, ranking, deep analysis, upgrade instructions, experiments and known limits.
-- [Latest release](https://github.com/rossbuckley/unasked/releases/latest): executable, checksum and release notes.
+- [Latest release](https://github.com/rossbuckley/tookliberties/releases/latest): executable, checksum and release notes.
 - [Contributing](CONTRIBUTING.md): run tests and submit a reproducible case.
 
 ---

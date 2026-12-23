@@ -1,11 +1,11 @@
-"""Found by running unasked on its own repository: a rule is not the thing it looks for, --retro takes an ask without
+"""Found by running tookliberties on its own repository: a rule is not the thing it looks for, --retro takes an ask without
 stopping, and a CI assertion written another way was not removed. Each has the real case next to it, still flagged."""
 import json
 import unittest
 from pathlib import Path
 
 from test_retro import commit
-from test_unasked import Repo
+from test_tookliberties import Repo
 
 DANGERS = ("data-destroyed", "schema-reshaped", "tls-disabled", "access-widened", "auth-bypassed", "typecheck-loosened",
            "risky-construct", "cors-opened")
