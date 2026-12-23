@@ -42,6 +42,17 @@ class LongLines(unittest.TestCase):
                 self.tool._value_credentials(line)
                 self.assertLess(time.perf_counter() - start, 1)
 
+    def test_telling_named_from_real_is_not_slow_either(self):
+        tool, js = self.tool, self.tool.FileDiff(new_path="a.js")
+        tls = tool._SEC[0][0]
+        for unit in ('"verify=False",', "f(verify=False);", "/verify=False/,", "'\"`", "=/a", "=/[", '"(', "{"):
+            with self.subTest(unit):
+                line = unit * (200_000 // len(unit)) + ";f(verify=False)"
+                start = time.perf_counter()
+                for _ in tool._uses(tls, line, None, js):
+                    pass
+                self.assertLess(time.perf_counter() - start, 2)   # 0.2 s at most here; minutes if it re-reads the line
+
     def test_a_credential_inside_a_long_line_is_found_wherever_it_is(self):
         for before, after in ((RUN + " ", " " + RUN), (RUN, "/" + RUN), ("a://b:c/" * 100_000, " " + "a://" * 100_000)):
             for text, value in ((f"postgres://svc:{PASSWORD}@db.internal", PASSWORD),

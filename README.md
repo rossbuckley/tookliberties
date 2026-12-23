@@ -181,7 +181,7 @@ We publish the misses as well as the wins. The following are **beta evaluation r
 | Python expression examples | 16/16 original cases and 20/20 extra changes surfaced. 0/12 controls flagged. |
 | v0.6.0: real commits checked against their own message for contradictions | 3,410, of which 39 messages gave an instruction that could be contradicted. 0 false contradictions. |
 | v0.6.0: ordinary `Read`, `Glob`, `Grep` or `LS` call that reaches the hook | About 7 ms median, without starting Python (800 calls on one Mac) |
-| v0.6.0: regression suite | 394 tests passing on Python 3.9 and 3.14 |
+| v0.6.0: regression suite | 401 tests passing on Python 3.9 and 3.14 |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 

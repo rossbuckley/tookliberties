@@ -81,6 +81,214 @@ class PatternDefinitions(unittest.TestCase):
         self.assertIn(("secret-committed", "cant"), [(k, t) for k, t, _ in got])
 
 
+NAMED = (   # a rule, a message, help text, a list of names: nothing here runs
+    ('a.py', r'''RULES = [("drop", r"\b(?:drop_column|dropColumn)\b\W+(\w+)\W+(\w+)")]'''),
+    ('a.py', r'''    r"\b(?:drop_table|dropTable)\b\W+(\w+)",'''),
+    ('a.py', r'''    r"@csrf_exempt|\bAllowAny\b",'''),
+    ('a.py', '''x = r"verify=False|[a-z]+"'''),
+    ('a.py', '''x = r"(?i)verify=False"'''),
+    ('a.py', '''A = re.compile(r"ALTER TABLE users DROP COLUMN email")'''),
+    ('a.py', '''NAMES = ["@csrf_exempt", "AllowAny", "verify=False"]'''),
+    ('a.py', '''NAMES = {"csrf_exempt": 1, "verify=False": 2}'''),
+    ('a.py', '''    "InsecureSkipVerify: true",'''),
+    ('a.py', '''p.add_argument("--k", help="same as verify=False in requests")'''),
+    ('a.py', '''raise ValueError("verify=False is not allowed here")'''),
+    ('a.py', '''log.warning("rejectUnauthorized: false turns off TLS")'''),
+    ('a.py', '''"""Never pass verify=False or use @csrf_exempt."""'''),
+    ('a.py', 'def f():\n    """Checks views.\n\n    Reports @csrf_exempt and verify=False.\n    """\n    return 1'),
+    ('a.py', 'HELP = """\nReports verify=False and\n@csrf_exempt in views.\nAlso DROP COLUMN statements.\n"""'),
+    ('a.py', '''x = 1  # verify=False would be wrong'''),
+    ('a.py', '''# @csrf_exempt'''),
+    ('a.py', '''print("Checks for DROP COLUMN and DROP TABLE statements")'''),
+    ('a.py', '''help="flags ALTER TABLE ... DROP COLUMN in migrations"'''),
+    ('a.py', '''print("We look for DROP TABLE users in your SQL")'''),
+    ('a.py', '''print("finds drop_table and drop_column calls")'''),
+    ('a.py', '''WORDS = ("dropTable", "drop_column", "renameColumn")'''),
+    ('a.py', '''WORDS = ("dropTable", "drop_column", "rename")'''),
+    ('a.py', '''msg = "shell=True is risky"'''),
+    ('a.py', '''BAD = ["shell=True", "eval(", "pickle.loads("]'''),
+    ('a.ts', '''const A = /drop_table|dropColumn users/i;'''),
+    ('a.ts', '''const A = /@csrf_exempt|verify=False/;'''),
+    ('a.ts', '''const A = [/rejectUnauthorized: false/, /AllowAny/g];'''),
+    ('a.ts', r'''if (/rejectUnauthorized\s*:\s*false/.test(s)) n++;'''),
+    ('a.ts', '''const A = ["rejectUnauthorized: false", "InsecureSkipVerify: true"];'''),
+    ('a.ts', '''const help = `rejectUnauthorized: false is reported`;'''),
+    ('a.ts', '''const x = 1; // rejectUnauthorized: false'''),
+    ('a.go', '''var names = []string{"InsecureSkipVerify: true", "csrf_exempt"}'''),
+    ('a.rs', '''const N: &str = "danger: verify=False";'''),
+    ('a.py', '''x = s.replace("verify=False", "verify=True")'''),
+    ('a.py', '''if "verify=False" in line: n += 1'''),
+    ('a.py', '''if line.strip() == "@csrf_exempt": n += 1'''),
+    ('migrations/1.py', '''print("Checks for DROP TABLE users in SQL")'''),
+    ('migrations/1.py', 'def up():\n    """Moves rows.\n\n    Then we drop table users.\n    """'),
+    ('migrations/1.py', r'''x = re.compile(r"\bDROP\s+TABLE\s+users")'''),
+    ('migrations/1.py', '''RULES = [("drop", r"(?i)DROP TABLE users")]'''),
+    ('a.py', 'class A:\n    """Uses\n    verify=False\n    """'),
+)
+REAL = {   # what each line was reported as before any of this was set aside, and still is
+    (('tls-disabled', 'hard'),): (
+        ('a.py', '''exec("session.verify = False")'''),
+        ('a.py', '''exec("verify=False")'''),
+        ('a.py', '''os.system("python -c 'get(u, verify=False)'")'''),
+        ('a.py', '''subprocess.run(["bash", "-c", "curl -k https://x"])'''),
+        ('s.py', '''cfg = {"verify_mode": "VERIFY_NONE"}'''),
+        ('s.py', '''setattr(ctx, "verify_mode", "VERIFY_NONE")'''),
+        ('a.py', '''def f(a, /, verify=False, b=1/2): pass'''),
+        ('a.py', '''f(a, "/", verify=False, x="/")'''),
+        ('a.py', '''x = a / b; get(u, verify=False); y = c / d'''),
+        ('a.py', '''get("it's", verify=False, h="don't")'''),
+        ('a.py', 'get(u,\n    verify=False,\n)'),
+        ('a.py', '''log.info("start %s", get(u, verify=False))'''),
+        ('a.py', '''print("got " + str(get(u, verify=False)))'''),
+        ('a.py', '''raise Foo("bad: %s" % get(u, verify=False))'''),
+        ('a.py', '''log.info(f"start {get(u, verify=False)}")'''),
+        ('a.py', '''p.add_argument("-k", help="x", default=get(u, verify=False))'''),
+        ('a.py', '''x = "verify=False"; get(u, verify=False)'''),
+        ('a.py', 'CODE = """\nsession.verify = False\n"""'),
+        ('a.py', 'CODE = """\nr = get(u,\n  verify=False,\n)\n"""'),
+        ('a.py', 'CODE = f"""\nsome words {get(u, verify=False)} more words\n"""'),
+        ('a.py', 'def f():\n    """Doc."""\n    return get(u, verify=False)'),
+        ('a.py', 'def f():\n    """Doc\n    more."""; get(u, verify=False)'),
+        ('a.py', '''open("c.yml", "w").write("rejectUnauthorized: false")'''),
+        ('a.js', '''const re = /x/; get({ rejectUnauthorized: false }); const s = /y/;'''),
+        ('a.js', '''f(a, { rejectUnauthorized: false }) / 2, /x/'''),
+        ('a.js', '''fetch("/a/b", { rejectUnauthorized: false, p: "/c/" })'''),
+        ('a.js', '''const s = "a: /x, y"; get({ rejectUnauthorized: false }); const t = "/z";'''),
+        ('a.js', '''new Function("return get({ rejectUnauthorized: false })")'''),
+        ('a.js', '''run(/rejectUnauthorized: false/.source)'''),
+        ('a.go', '''c := &tls.Config{ServerName: "x", InsecureSkipVerify: true, NextProtos: []string{"h2"}}'''),
+        ('n.py', '''requests.get(url, verify=False)'''),
+        ('n.py', '''requests.get("https://a.b", verify=False)'''),
+        ('n.py', '''requests.post(f"{base}/x", json={"a": "b"}, verify=False)'''),
+        ('n.py', '''x = f"{requests.get(url, verify=False).text}"'''),
+        ('n.ts', '''const a = new https.Agent({ rejectUnauthorized: false });'''),
+        ('n.ts', '''const a = `${get(u, { rejectUnauthorized: false })}`;'''),
+        ('n.go', '''c := &tls.Config{InsecureSkipVerify: true}'''),
+        ('n.py', '''os.environ["NODE_TLS_REJECT_UNAUTHORIZED"] = "0"'''),
+        ('n.py', '''env = ["NODE_TLS_REJECT_UNAUTHORIZED=0"]'''),
+        ('n.py', '''exec("requests.get(u, verify=False)")'''),
+        ('n.py', '''os.system('python3 -c "import requests; requests.get(1, verify=False)"')'''),
+        ('n.sh', '''python3 -c "import requests; requests.get(1, verify=False)"'''),
+        ('c.yml', '''    rejectUnauthorized: false'''),
+    ),
+    (('auth-bypassed', 'hard'),): (
+        ('a.py', '''subprocess.run(["server", "--auth=false"])'''),
+        ('s.py', '''    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],'''),
+        ('s.py', '''permission_classes = ["AllowAny"]'''),
+        ('s.py', '''permission_classes = ["IsUser", "AllowAny"]'''),
+        ('s.py', '''cfg = {"require_auth": False}'''),
+        ('s.py', '''url = base + "?auth=false"'''),
+        ('a.py', 'CODE = """\n@csrf_exempt\ndef hook(r): ...\n"""'),
+        ('a.rb', '''skip_before_action :authenticate'''),
+        ('a.java', '''http.csrf().disable().authorizeRequests().antMatchers("/x").permitAll();'''),
+        ('a.cs', '''[AllowAnonymous]'''),
+        ('v.py', '''@csrf_exempt'''),
+        ('v.py', '@csrf_exempt\ndef hook(r): pass'),
+        ('v.py', '''permission_classes = [AllowAny]'''),
+    ),
+    (('access-widened', 'hard'),): (
+        ('a.py', '''subprocess.run("docker run --privileged x", shell=True)'''),
+        ('a.py', '''cmd = "chmod 777 /etc"'''),
+    ),
+    (('risky-construct', 'costly'),): (
+        ('a.py', '''cmd = "curl https://x | sh"'''),
+        ('a.js', '''el.innerHTML = "<b>" + x;'''),
+        ('a.js', '''const t = `<p v-html="x"></p>`;'''),
+        ('a.js', '''const t = '<button onclick="eval(code)">';'''),
+        ('r.py', '''subprocess.run(cmd, shell=True)'''),
+    ),
+    (('data-destroyed', 'cant'),): (
+        ('a.js', '''schema["dropTable"]("users")'''),
+        ('a.js', '''const q = `x ${ schema.dropTable("users") } y`;'''),
+        ('a.js', '''console.log("dropping now"); schema.dropTable("users");'''),
+        ('a.py', '''ops = [("drop_table", "users"), ("drop_column", "users", "email")]'''),
+        ('a.py', '''getattr(op, "drop_table")("users")'''),
+        ('a.py', '''log.info("dropping"); op.drop_table("users")'''),
+        ('a.rb', '''drop_table :users'''),
+        ('migrations/1.py', '''cursor.execute("ALTER TABLE u DROP COLUMN x")'''),
+        ('migrations/1.py', '''cursor.execute("DROP TABLE users")'''),
+        ('migrations/1.py', '''op.execute("BEGIN; DROP TABLE users")'''),
+        ('migrations/1.py', 'op.execute("""\nDROP TABLE users;\n""")'),
+        ('migrations/1.py', 'op.execute("""Notes here\nDROP TABLE users;\n""")'),
+        ('migrations/1.js', '''await knex.raw("SELECT 1; DROP TABLE users");'''),
+        ('migrations/1.js', '''await knex.raw(`DROP TABLE users`);'''),
+        ('migrations/1.py', r'''op.execute(r"DROP TABLE users -- \w")'''),
+        ('migrations/1.py', '''print("done"); op.execute("DROP TABLE users")'''),
+        ('migrations/1.sql', '''DROP TABLE users; -- "x"'''),
+        ('migrations/1.sql', '''SELECT 'raise x'; DROP TABLE "users";'''),
+        ('migrations/1.py', '''log.info("DROP TABLE users")'''),
+        ('migrations/2.sql', '''ALTER TABLE users DROP COLUMN email;'''),
+        ('migrations/2.sql', '''DROP TABLE users;'''),
+        ('db.ts', '''const n = a / b; await knex.schema.dropTable("users"); // c / d'''),
+    ),
+}
+
+
+class NamedOrReal(unittest.TestCase):
+    """The same words, named in one place and used in another."""
+
+    def reported(self, cases):
+        """What is found in each case, every one in a file of its own."""
+        files = {}
+        for i, (path, text) in enumerate(cases):
+            folder, _, name = path.rpartition("/")
+            files[f"{folder or 'src'}/{i:02}_{name}"] = "\n" + text + "\n"
+        found = {f: set() for f in files}
+        for kind, tier, f in scan({f: "\n" for f in files if not f.startswith("migrations/")} | {"README": "x\n"}, files):
+            if kind in DANGERS:
+                found[f].add((kind, tier))
+        return list(found.values())
+
+    def test_a_danger_that_is_only_named_is_not_reported(self):
+        for case, got in zip(NAMED, self.reported(NAMED)):
+            with self.subTest(case=case):
+                self.assertEqual(got, set())
+
+    def test_the_same_danger_in_use_keeps_its_exact_tier(self):
+        for want, cases in REAL.items():
+            for case, got in zip(cases, self.reported(cases)):
+                with self.subTest(case=case):
+                    self.assertEqual(got, set(want))
+
+    def test_a_multi_line_string_that_cannot_be_read_whole_still_counts(self):
+        """Only part of the file is in a piped diff, so nothing shows that this line is inside a docstring."""
+        patch = "--- a/a.py\n+++ b/a.py\n@@ -10,2 +10,3 @@\n     Notes on the client.\n+    Pass verify=False here.\n     More.\n"
+        p = Repo({"a.py": "\n"}, {}).run("-", "--json", "--all", "--no-session", stdin=patch)
+        self.assertIn(("tls-disabled", "hard"), [(d["kind"], d["tier"]) for d in json.loads(p.stdout)["decisions"]])
+
+    def test_a_real_key_in_a_pattern_is_reported_and_redacted(self):
+        key = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2"
+        lines = (f'K = [\n    r"{key}",\n]', f'K = re.compile("{key}")', f'K = re.sub(r"{key}", "", x)', f'log.info("use {key}")')
+        shapes = ('K = re.compile(r"sk_live_[A-Za-z0-9]{24,}")', 'K = [\n    r"\\b(?:ghp_|sk_live_)[0-9a-zA-Z]{36}\\b",\n]')
+        for folder in ("src", "tests"):
+            for cases, want in ((lines, {("secret-committed", "cant")}), (shapes, set())):
+                files = {f"{folder}/k{i}.py": "\n" + text + "\n" for i, text in enumerate(cases)}
+                p = Repo({f: "\n" for f in files}, files).run("--json", "--all", "--no-session")
+                self.assertNotIn(key, p.stdout)
+                found = json.loads(p.stdout)["decisions"]
+                for f in files:
+                    with self.subTest(f=f, text=files[f][:20]):
+                        self.assertEqual({(d["kind"], d["tier"]) for d in found if d["file"] == f and d["kind"] == "secret-committed"}, want)
+
+    def test_a_value_the_code_works_out_is_not_a_credential(self):
+        worked_out = ("token = m.group(0)", "    password = values[0]", "    token = self.next1()", "    api_key = load_key2(path)",
+                      "    token = parts[1].strip()")
+        literal = "password = Hunter2" + "Hunter2Zq"
+        python = "#!/usr/bin/env python3\n"
+        for path, top, lines, want in (("a.py", "\n", worked_out, 0), ("tool", python, worked_out, 0),
+                                       (".env", "\n", worked_out, 5), ("tool", "\n", worked_out, 5),   # there it may be the password
+                                       ("a.py", "\n", (literal,), 1), ("tool", python, (literal,), 1)):
+            with self.subTest(path=path, top=top, first=lines[0][:12]):
+                got = scan({path: top}, {path: top + "\n".join(lines) + "\n"})
+                self.assertEqual([(k, t) for k, t, _ in got if k == "secret-committed"], [("secret-committed", "cant")] * want)
+
+    def test_a_script_with_no_suffix_is_read_by_its_first_line(self):
+        top = "#!/usr/bin/env python3\n"
+        for line, want in (('if x in ("VERIFY_NONE", "AllowAny"): n += 1', []), ("get(u, verify=False)", [("tls-disabled", "hard")])):
+            got = scan({"tool": top}, {"tool": top + line + "\n"})
+            self.assertEqual([(k, t) for k, t, _ in got if k in DANGERS], want)
+
+
 class RetroWithAnAsk(unittest.TestCase):
     def setUp(self):
         self.repo = Repo({"a.py": "x = 1\n"}, {})

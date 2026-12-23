@@ -12,7 +12,9 @@ Unasked is now called **Tookliberties**. It is the same tool, with a name that s
 
 **Fixed**
 
-- Patterns that a scanner searches for are no longer reported as if the code did them. A rule that looks for `DROP TABLE` is not a dropped table. Credentials are still reported wherever they appear.
+- Code that only names a danger is no longer reported as if it did it: a regex that looks for `DROP TABLE`, `"verify=False"` in a list, help text or a docstring. Strings that are run, or that hold a call such as `get(url, verify=False)`, still count.
+- `token = m.group(0)` and `password = values[0]` in source code are no longer reported as hardcoded credentials. In a `.env` file, where the text itself could be the password, they still are.
+- A real key inside a regex, such as `re.compile("sk_live_…")`, is now reported. Earlier versions skipped it.
 - Deleting a test command from CI is now reported even when a shell comparison such as `test "$A" = "1"` stays behind. The two used to be taken for the same check.
 - A file with megabytes on one line, such as embedded base64, no longer stalls the scan. One 2 MB line took more than ten minutes in the check for passwords in URLs. That check now takes well under a second, and still finds a password in the middle of such a line.
 - `--retro` says when it ignores `--ask`. It compares each commit with that commit's own message.

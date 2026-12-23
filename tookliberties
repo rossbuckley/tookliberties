@@ -318,6 +318,8 @@ class FileDiff:
     raw: list = field(default_factory=list)
     test_lines: object = None  # new line numbers inside `#[cfg(test)]` items, worked out on first use
     cut_short: bool = False    # the diff ends before one of this file's hunks does
+    long_strings: object = None   # where its multi-line Python strings are, worked out on first use
+    script: object = None      # the suffix its language would have, for a file with no suffix of its own
 
     @property
     def path(self):
@@ -1066,7 +1068,7 @@ _PATTERN_DEF = _Pattern(
     r"""(?:^|[=(,:\[!&|?{;]|\breturn)\s*(?P<js>/(?![/*])(?:[^/\\\n]|\\.)*\\[bBsSwWdD](?:[^/\\\n]|\\.)*/)[a-z]*"""
 )
 _REGEX_SYNTAX = re.compile(r"\\[bBsSwWdDAzZ]|\(\?[:=!<iPmsx]")
-_READ_BACK = re.compile(r"[^()\n]*\)?\s*\.(?:pattern|source)\b")
+_READ_BACK = re.compile(r"[^()\n]{0,200}\)?\s{0,20}\.(?:pattern|source)\b")
 
 
 def _pattern_spans(text: str) -> list:
@@ -1079,16 +1081,161 @@ def _pattern_spans(text: str) -> list:
     return spans
 
 
-def _uses(rx, text: str):
-    """Matches of a rule that begin in code, not inside a pattern being defined."""
-    spans, pos = None, 0
+# The same goes for a danger that is only named: `"verify=False"` in a list, or `help="flags DROP COLUMN"`. Being inside a
+# string is never enough, because strings get run. Each case below needs the line to show that this one is not. What
+# opens a call or a brace first (`"get(url, verify=False)"`, `f"{...}"`), follows a dash or a dot, or goes to something
+# that runs or writes it, still counts.
+_QUOTING = _Pattern(r"\.(?:pyi?|[cm]?[jt]sx?|go|rs|rb|java|kt|cs|php|swift|scala)$")
+_JS_FILE = re.compile(r"\.[cm]?[jt]sx?$")
+_STRING = _Pattern(r"(?P<pre>(?<!\w)[rRbBfFuU]{1,2}(?=['\"]))?(?P<lit>" + _LITERAL + r"|`(?:[^`\\\n]|\\.)*`)")
+# In JavaScript a `/` where a value has to start opens a regex. Elsewhere it may be a division or a bare `/` argument.
+_JS_REGEX = _Pattern(r"(?:^|[=(,:\[!&|?{;>]|\breturn)\s*(?P<js>/(?![/*])(?:[^/\\\n\[]|\\.|\[(?:[^\]\\\n]|\\.){0,80}\])+/)[a-z]*(?=\s*(?:[.,;:)\]}&|?]|$))")
+_REGEX_CLASS = re.compile(r"\[\^?[^\]\s]+\][+*?{]")
+_REGEX_START = re.compile(r"\(\?[:=!<iPmsx]")
+_RAW_REGEX_START = re.compile(r"\\[bBsS]|\^")
+_SAID = _Pattern(r"(?:\b(?:print|println|raise\s+[\w.]+|throw\s+new\s+\w+|(?:log|logger|logging|console)\."
+                 r"(?:debug|info|warn|warning|error|exception|critical|log|trace))\s*\(\s*|\b(?:help|description|epilog|usage)\s*=\s*)$")
+_RUNS = _Pattern(r"\b(?:exec\w*|eval|system|[pP]open|run|call|check_call|check_output|spawn\w*|raw|query|write\w*|Function|"
+                 r"setTimeout|setInterval|loads?|parse|dumps?|render\w*|Template|from_string|compile)\s*\(")
+_TOGGLE = _Pattern(r"verify\s*=|rejectUnauthorized|InsecureSkipVerify|VERIFY_NONE|check_hostname|CURLOPT|strictSSL|@csrf_exempt|"
+                   r"AllowAny|\[AllowAnonymous|skip_before_action|(?:authentication|permission)_classes|\.permitAll|csrf\(\)|CORS_|shell\s*=")
+_CALL_NAME = _Pattern(r"(?:eval|pickle\.loads?|yaml\.load|mark_safe|new Function)\($")
+# `verify_mode="VERIFY_NONE"`, `permission_classes = ["IsUser", "AllowAny"]`, `setattr(ctx, "verify_mode", "VERIFY_NONE")`
+_TAKES_A_NAME = _Pattern(r"""(?i:verify|permission|auth|mode|polic)\w*['"]?\]?\s*[:=(]\s*[\[({]*\s*(?:['"][\w.]{1,80}['"]\s*,\s*)*$|"""
+                         r"""['"][a-z_]*(?:verify|permission|auth|mode|polic)[a-z_]*['"]\s*,\s*$""")
+_OP_NAME = r"""['"](?:op\.)?(?i:(?:remove|drop|rename|change|alter|add|create)_?(?:column|table)\w*)['"]"""
+_OP_LIST = _Pattern(_OP_NAME + r"\s*,\s*" + _OP_NAME)
+_OP_BEFORE = _Pattern(_OP_NAME + r"\s*,\s*$")
+_FAR = 2000   # how far back to look inside one string; past that, it counts
+
+
+_SHEBANG = re.compile(r"#!.*\b(python|node|ruby)")
+# `m.group(0)`, `values[0]`, `load_key2(path)`: a value the code works out, which no literal in source code looks like.
+_EXPRESSION = _Pattern(r"[A-Za-z_][\w.]*(?:\([\w.,+\-]*\)|\[[\w.:+\-]*\])(?:\.\w+|\([\w.,+\-]*\)|\[[\w.:+\-]*\])*;?")
+
+
+def _source_path(c: Change, f: FileDiff) -> str:
+    """The path, with the suffix of its language added when only the `#!` line of the file tells."""
+    if f.script is None:
+        f.script = ""
+        if "." not in base(f.path):
+            fd = f if f.status == "added" else c.refetch(f.path) if c.refetch else None
+            first = next((l for h in (fd.hunks if fd else []) for l in h if l.sign != "-" and l.new == 1), None)
+            m = first and _SHEBANG.match(first.text)
+            f.script = {"python": ".py", "node": ".js", "ruby": ".rb"}[m.group(1)] if m else ""
+    return f.path + f.script
+
+
+def _opens_code(head: str) -> bool:
+    """Is a call or a brace still open at the end of this text? A bracket after a space is prose: `off (verify=False)`."""
+    stack = []
+    for i, ch in enumerate(head):
+        if ch in "({":
+            stack.append(ch == "{" or i > 0 and (head[i - 1].isalnum() or head[i - 1] in "_)"))
+        elif ch in ")}" and stack:
+            stack.pop()
+    return any(stack)
+
+
+def _only_named(m, head: str, rest: str, before: str, multiline=False) -> bool:
+    """Is this toggle only named in the string around it? `head` and `rest` are the string on either side of it."""
+    if _opens_code(head) or re.search(r"[=;]|[\w.\-?&/]$", head) or _RUNS.search(_STR_LITERAL.sub('""', before)):
+        return False
+    token = m.group(0)
+    if _CALL_NAME.match(token):
+        return not head.strip() and rest.strip(" .)") == "" and not multiline
+    if not _TOGGLE.match(token):
+        return False
+    words = len(re.findall(r"[A-Za-z]{2,}", head + " " + rest))
+    if multiline:
+        return words >= 2   # alone on its line, it is a line of the code this string holds
+    return words >= 2 or not (token in ("VERIFY_NONE", "AllowAny") and _TAKES_A_NAME.search(before))
+
+
+def _not_run(m, s, text: str) -> bool:
+    """Does this string show that what the rule found in it is a pattern, a message or a name?"""
+    a, b, (start, end) = m.start(), m.end(), s.span("lit")
+    q = 3 if text[start:start + 3] in ('"""', "'''") else 1
+    start, end, pre = start + q, end - q, (s.group("pre") or "").lower()
+    if a - start > _FAR:
+        return False
+    head, body, before = text[start:a], text[start:min(end, a + _FAR)], text[max(0, s.start() - 200):s.start()]
+    if "f" not in pre and text[start - 1] != "`" and not _READ_BACK.match(text, s.end()):
+        raw = "r" in pre
+        if _REGEX_START.match(body) or raw and _RAW_REGEX_START.match(body):
+            return True
+        if raw and (_REGEX_SYNTAX.search(body) or _REGEX_CLASS.search(body)) and (
+                re.search(r"(?<!\|)\|(?:\\b|\()*$", head) or re.match(r"\|(?!\|)", text[b:end])):
+            return True
+    if re.search(r"[A-Za-z]{2}", head) and _SAID.search(before) and not _opens_code(head):
+        return True
+    if _OP_LIST.match(text, s.start("lit")) or _OP_BEFORE.search(before) and re.fullmatch(r"\w+", body):
+        return True
+    return b <= end and _only_named(m, head, text[b:min(end, b + _FAR)], before)
+
+
+def _long_strings(c: Change, f: FileDiff) -> dict:
+    """{line number: (is it a docstring, first column, last column)} for the Python strings that span lines. Worked out
+    once a rule has matched in the file. Empty when the whole file cannot be read or parsed, and then the match counts."""
+    if f.long_strings is None:
+        import ast
+        f.long_strings = {}
+        fd = f if f.status == "added" else c.refetch(f.path) if c.refetch else None
+        lines = [l.text for h in fd.hunks for l in h if l.sign in (" ", "+")] if fd else []
+        try:
+            tree = _py_tree("\n".join(lines)) if lines else None
+        except (ValueError, SyntaxError, RecursionError):
+            tree = None
+        nodes = list(ast.walk(tree)) if tree else []
+        docs = {id(n.body[0].value) for n in nodes if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and n.body and isinstance(n.body[0], ast.Expr)}
+        formatted = {id(v) for n in nodes if isinstance(n, ast.JoinedStr) for v in ast.walk(n)}
+        for n in nodes:
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.end_lineno > n.lineno and id(n) not in formatted:
+                for no in range(n.lineno, n.end_lineno + 1):
+                    f.long_strings[no] = (id(n) in docs, n.col_offset if no == n.lineno else -1,
+                                          n.end_col_offset if no == n.end_lineno else 1 << 30)
+    return f.long_strings
+
+
+def _uses(rx, text: str, c: Change = None, f: FileDiff = None, no: int = 0):
+    """Matches of a rule that begin in code, not inside a pattern being defined or a string that only names it."""
+    spans, strings, s, pos = None, None, None, 0
+    path, quoting = "", False
     while m := rx.search(text, pos):
         if spans is None:   # most lines match nothing, so this is worked out late
             spans = _pattern_spans(text)
-        inside = next((b for a, b in spans if a <= m.start() < b), 0)
-        if not inside:
-            yield m
-        pos = inside or max(m.end(), pos + 1)
+            path = _source_path(c, f) if f else ""
+            quoting = _QUOTING.search(path)
+            if quoting:
+                strings = _STRING.finditer(text)
+                s = next(strings, None)
+                if _JS_FILE.search(path):
+                    quoted, q = _STRING.finditer(text), None
+                    for r in _JS_REGEX.finditer(text):
+                        while q is None or q and q.end() <= r.start("js"):
+                            q = next(quoted, False)
+                        if not (q and q.start("lit") < r.start("js")) and not _READ_BACK.match(text, r.end()):
+                            spans.append(r.span("js"))
+            spans.sort(reverse=True)
+        while spans and spans[-1][1] <= m.start():
+            spans.pop()
+        if spans and spans[-1][0] <= m.start():
+            pos = spans[-1][1]
+            continue
+        if quoting:
+            while s and s.end() <= m.start():
+                s = next(strings, None)
+            named = bool(s and s.start("lit") < m.start() and _not_run(m, s, text))
+            if not named and path.endswith(".py"):
+                doc, first, last = _long_strings(c, f).get(no, (False, 1 << 30, 0))
+                if first < m.start() < last:
+                    named = doc or m.start() < _FAR and _only_named(m, text[:m.start()].lstrip(), text[m.end():m.end() + _FAR], "", True)
+            if named:
+                pos = m.start() + 1
+                continue
+        yield m
+        pos = max(m.end(), pos + 1)
 
 
 _AUTH_VERB = {"require", "requires", "required", "ensure", "verify", "check", "is", "has", "can", "assert",
@@ -1450,7 +1597,7 @@ def d_schema(c: Change):
                 if anchor.sign != "+" or norm(evidence) in c.removed_norm:
                     continue
                 for rx, kind, fmt in (_SQL_OPS if mig else []) + _ORM_OPS:
-                    m = next(_uses(rx, evidence), None)
+                    m = next(_uses(rx, evidence, c, f, anchor.new), None)
                     if not m:
                         continue
                     names = [g for g in m.groups() if g]
@@ -2275,7 +2422,7 @@ def d_security(c: Change):
             if is_test(f.path) and not is_noise(f.path):
                 # Only what has the shape of a real key: `password = "hunter2hunter2"` is what test files are made of.
                 for l in code_lines(c, f, "+"):
-                    m = _live_key(_strip_regex_lits(l.text))
+                    m = _live_key(_strip_trailing_comment(l.text))   # a key inside a pattern is still a key
                     if m and not (m.group(2) and _bearer_shape(m.group(2)) != "generated"
                                   and not _SECRET_TOKEN.match(m.group(2))):
                         yield Finding("secret-committed", "Hardcoded credential in a test (looks like a live key)", f.path,
@@ -2304,7 +2451,7 @@ def d_security(c: Change):
                 if not target_text:
                     continue
                 hit_m = None
-                for m in _uses(rx, target_text):
+                for m in _uses(rx, target_text, c, f, l.new):
                     if not _SHELLISH.search(f.path) and _CLI_MSG_TOKEN.match(m.group(0)) and _PROSE_MSG_LINE.match(target_text):
                         continue   # a diagnostic/error message naming a CLI flag, not executing it
                     if not _SHELLISH.search(f.path) and m.group(0) == "--no-verify" and re.search(
@@ -2326,7 +2473,7 @@ def d_security(c: Change):
                     break
             if commented:
                 continue
-            m = _live_key(code_clean)
+            m = _live_key(_strip_trailing_comment(l.text))   # a key inside a pattern is still a key
             if m:
                 secret_val = next((g for g in m.groups() if g), m.group(0))
                 yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
@@ -2342,7 +2489,8 @@ def d_security(c: Change):
                                   l.text, short=f"`{m.group(1)}`", why=_TEST_KEY_WHY if in_test(l) else "",
                                   hide=(val,))
                     continue
-            real = next((v for _, v, ok in _value_credentials(code_clean) if ok), None)
+            real = next((v for _, v, ok in _value_credentials(code_clean)
+                         if ok and not (_EXPRESSION.fullmatch(v) and _QUOTING.search(_source_path(c, f)))), None)
             if real:
                 yield Finding("secret-committed", "Hardcoded credential (by its value)", f.path, l.new, l.text,
                               short="credential", why=_TEST_KEY_WHY if in_test(l) else "", hide=(real,))
