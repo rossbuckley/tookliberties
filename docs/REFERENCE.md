@@ -1,6 +1,6 @@
 # Tookliberties — technical reference
 
-[← Back to the quick start](../README.md)
+[← Back to the quick start](../README.md) · [tookliberties.com](https://tookliberties.com)
 
 Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.6.0 beta. The default scan is local; optional model-assisted analysis is described below.
 

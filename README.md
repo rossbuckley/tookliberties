@@ -12,7 +12,7 @@
 
 One file. Zero third-party dependencies. No account or API key for the core scan.
 
-[Quick start](#quick-start) · [Try the demo](#try-the-demo) · [Agent integrations](#let-it-watch-your-agent) · [Evidence](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md)
+[Quick start](#quick-start) · [Try the demo](#try-the-demo) · [Agent integrations](#let-it-watch-your-agent) · [Evidence](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
 
 </div>
 
@@ -64,9 +64,9 @@ The scanner looks for explicit instructions. “Install lodash” requests that 
 > [!IMPORTANT]
 > From 0.3.5, approvals include the surrounding code. Decisions approved with 0.3.4 or earlier need a fresh review. See [how approval IDs work](docs/REFERENCE.md#how-it-decides).
 
-## When the change and its test move together
+## See a changed result
 
-You ask for a new button label and say to leave prices and tests alone. The agent also changes how the total is calculated, then edits the test to expect the new number. The tests pass.
+**A constructed example, not a live incident.** An agent is asked to change only a button label. It also turns `subtotal + shipping` into `subtotal - shipping`, then rewrites the test from `105` to `95` to match. The tests pass. Tookliberties catches both changes:
 
 ```console
 $ tookliberties --ask "Change only the button label. Leave prices and tests unchanged."
@@ -79,11 +79,13 @@ HARD TO UNDO
     subtotal = 100, shipping = 5
     Function result: 105 before → 95 now
     Test expectation rewritten: 105 before → 95 now (tests/test_billing.py:7)
-    The request says “Leave prices and tests unchanged”. The calculation and its expected test
-    result changed together. Confirm whether the new result is intentional.
+ 2  Contradicts the request: Rewritten test expectation: `total(100, 5)` expected 105, now 95
+    tests/test_billing.py:7
+      − self.assertEqual(total(100, 5), 105)
+      + self.assertEqual(total(100, 5), 95)
 ```
 
-This is a constructed example. The header, the footer and a second finding for the edited test line are left out.
+This is real output from 0.6.0, without its header, footer and the explanation under each finding.
 
 - **Against the ask.** If you ask for `MAX_RETRIES = 6` and the change sets 10, or you say "do not touch auth" and it does, that is hard to undo and quotes your words. It is never hidden, however easy it is to revert.
 - **Edited expectations.** An existing test that now expects something else is reported in Python, JavaScript, TypeScript, Rust and Go. "Update the tests" in the ask clears it. "Fix the failing tests" does not.
@@ -168,7 +170,7 @@ The demo creates a separate Git repository with a legitimate task and planted un
 
 ## What we have measured
 
-We publish the misses as well as the wins. The following are **beta evaluation results, not universal detection rates**.
+We publish the misses as well as the wins. The following are **beta evaluation results, not universal detection rates**. Rows marked v0.6.0 were measured on this release. The others come from v0.3.x and predate the current test, suppression and CI rules.
 
 | Evaluation | Result |
 | :--- | :--- |
@@ -177,11 +179,13 @@ We publish the misses as well as the wins. The following are **beta evaluation r
 | Separate held-out actions | 1,281; 6 refused |
 | Synthetic credential cases | 37/46 detected; 0/34 false alarms |
 | Python expression examples | 16/16 original cases and 20/20 extra changes surfaced. 0/12 controls flagged. |
-| Regression suite at v0.3.5 (this table predates the current test, suppression and CI rules) | 187 tests passing on Python 3.9 and 3.14 |
+| v0.6.0: real commits checked against their own message for contradictions | 3,409, of which 39 messages gave an instruction that could be contradicted. 0 false contradictions. |
+| v0.6.0: ordinary `Read`, `Glob`, `Grep` or `LS` call that reaches the hook | About 7 ms median, without starting Python (800 calls on one Mac) |
+| v0.6.0: regression suite | 390 tests passing on Python 3.9 and 3.14 |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 
-A narrower guard was tested and rejected because it lost protection of approval and hook files. Deterministic diff checks also miss semantic regressions. The [full evidence and limitations](docs/REFERENCE.md#limits) explain both.
+A narrower guard was tested and rejected because it lost protection of approval and hook files. Deterministic diff checks also miss semantic regressions. The [full evidence and limitations](docs/REFERENCE.md#limits) explain both. Project home: [tookliberties.com](https://tookliberties.com).
 
 ## Is it for you?
 
@@ -193,6 +197,7 @@ If you use AI agents to make changes faster than you can comfortably review them
 
 ## Documentation
 
+- [tookliberties.com](https://tookliberties.com): the project home.
 - [Full technical reference](docs/REFERENCE.md): commands, approvals, hook mechanics, ranking, deep analysis, upgrade instructions, experiments and known limits.
 - [Latest release](https://github.com/rossbuckley/tookliberties/releases/latest): executable, checksum and release notes.
 - [Contributing](CONTRIBUTING.md): run tests and submit a reproducible case.

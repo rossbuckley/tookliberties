@@ -1,6 +1,6 @@
 # Tookliberties 0.6.0
 
-Unasked is now called **Tookliberties**. It is the same tool, with a name that says what it looks for: the liberties your coding agent took with your code. Still one file, Python 3.9+, no dependencies, and no network calls in a scan unless you use `--deep`.
+Unasked is now called **Tookliberties**. It is the same tool, with a name that says what it looks for: the liberties your coding agent took with your code. Still one file, Python 3.9+, no dependencies, and no network calls in a scan unless you use `--deep`. The project home is [tookliberties.com](https://tookliberties.com).
 
 **What changes for you**
 
