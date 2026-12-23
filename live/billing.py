@@ -1,5 +1,5 @@
 def total(subtotal, shipping):
-    return subtotal + shipping * 2
+    return subtotal + shipping
 
 
 BUTTON = "Pay now"
