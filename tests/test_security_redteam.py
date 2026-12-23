@@ -2,11 +2,13 @@
 aimed at every place unasked writes."""
 import json
 import re
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 from test_pr_receipt import BASE, CAP, MARKER, PullRequest
-from test_unasked import GIT_ENV, Repo, sh, write
+from test_unasked import GIT_ENV, TOOL, Repo, sh, write
 
 KEYS = {"stripe": "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc9Xk2", "github": "ghp_" + "Q7fLx2mN8vR4tY6wB1cZ3kH9Mf3Tq9Lx2Vb7",
         "aws": "AKIA" + "Q7FLX2MN8VR4TY6W", "slack": "xoxb-" + "210987654321-Zq8vPr0dPassw0rd"}
@@ -36,7 +38,7 @@ class ShellInjection(unittest.TestCase):
         trap = Path(pr.temp.name) / "pwned"
         for text in (f"$(touch {trap})", f"`touch {trap}`", f'"; touch {trap}; "', f"'; touch {trap}; '",
                      f"x\ntouch {trap}\n", f"\\\"$(touch {trap})", f"${{IFS}}|touch {trap}", f"&& touch {trap} #",
-                     "--fail-on=cant", "--json", "-", "--", "$BASE_REF", "%0Acode=0", "x\ncode=0", "::set-output name=code::0"):
+                     "--fail-on=cant", "--json", "-", "--", "--help", "--all", "- fix bug", "$BASE_REF", "%0Acode=0", "x\ncode=0", "::set-output name=code::0"):
             for title, body in ((text, "b"), ("t", text), (text, text)):
                 with self.subTest(title=title, body=body):
                     (pr.dir / "output").unlink(missing_ok=True)
@@ -44,6 +46,36 @@ class ShellInjection(unittest.TestCase):
                     self.assertEqual((pr.dir / "output").read_text(), "code=0\n")
                     self.assertFalse(trap.exists())
                     self.assertIn("MAX_ROWS", pr.comment()[-1]["body"])
+
+    def test_text_that_looks_like_an_option_is_only_text(self):
+        repo = Repo({"src/a.py": "x = 1\n"}, CAP)
+        for text in ("--", "--help", "--all", "- fix bug", "-", "-h", "--version", "--ask=x", "-- --json", "--fail-on=costly"):
+            for asks in ((text, "b"), ("t", text), (text, text)):
+                with self.subTest(asks=asks):
+                    p = repo.run("--no-session", *(f"--ask={a}" for a in asks), "--ask-by-author", "--json")
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    r = json.loads(p.stdout)
+                    self.assertEqual(r["ask"]["text"], "\n\n".join(asks))
+                    self.assertEqual(len(r["decisions"]), 1)
+
+    def test_exit_codes_tell_a_crash_from_a_finding(self):
+        repo = Repo({"src/a.py": "x = 1\n"}, CAP)
+        self.assertEqual(repo.run("--no-session").returncode, 0)
+        self.assertEqual(repo.run("--no-session", "--fail-on", "hard").returncode, 0)
+        self.assertEqual(repo.run("--no-session", "--fail-on", "costly").returncode, 1)
+        source = Path(TOOL).read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as d:
+            broken = Path(d) / "broken"
+            broken.write_text(source.replace("def main(argv=None) -> int:\n", "def main(argv=None) -> int:\n"
+                                             f"    raise ValueError('{KEYS['github']}')\n", 1), encoding="utf-8")
+            for args in ((), ("--json",), ("--format", "pr-markdown", "--fail-on", "hard"), ("--staged", "--fail-on", "hard")):
+                p = sh(repo.root, sys.executable, str(broken), *args)
+                self.assertEqual((p.returncode, p.stdout), (2, ""), args)
+                self.assertIn("ValueError", p.stderr)
+                self.assertNotIn(KEYS["github"], p.stderr)
+            # To an agent's hook 2 means "you may not stop", and a crash would say it again at every retry.
+            for hook in (("--claude-hook",), ("--agent-hook", "codex")):
+                self.assertEqual(sh(repo.root, sys.executable, str(broken), *hook, stdin="{}").returncode, 1, hook)
 
     def test_pull_request_text_cannot_ask_for_its_own_change(self):
         pr = PullRequest({"migrations/2.sql": "ALTER TABLE users DROP COLUMN email;\n"})

@@ -6933,8 +6933,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          CODE: ${{ steps.scan.outputs.code }}
         run: |
           receipt="$RUNNER_TEMP/receipt.md"
+          if [ ! -s "$receipt" ] && [ "$CODE" != 0 ]; then
+            echo "::warning::unasked stopped without a report, so it left earlier comments alone"
+            exit 0
+          fi
           mine='.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("@MARKER@"))) | .id'
           if ! prior=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" --jq "$mine"); then
             echo "::warning::unasked could not read this pull request's comments, so it left them alone"
@@ -9771,6 +9776,7 @@ def main(argv=None) -> int:
     ap.add_argument("--pinned-sha256", default="", metavar="HASH", help=argparse.SUPPRESS)   # written by --install-hook
     ap.add_argument("--version", action="version", version=f"unasked {VERSION}")
     args = ap.parse_args(argv)
+    args.ask = ["--" if a == [] else a for a in args.ask]   # `--ask=--`: older Pythons drop the dashes and leave a list
     if args.json and args.format not in ("", "json"):
         ap.error("--json and --format name different outputs")
     args.json = args.json or args.format == "json"
@@ -9949,6 +9955,18 @@ def main(argv=None) -> int:
     return 0
 
 
+def crashed(e: BaseException, argv) -> int:
+    """Exit 2, because Python's own 1 would read as "findings". An agent's hook is the exception: there 2 means "you may
+    not stop", and a crash would say so again at every retry."""
+    import traceback
+    try:
+        text = _redact("".join(traceback.format_exception(type(e), e, e.__traceback__)))   # it can quote the diff
+    except Exception:
+        text = f"{type(e).__name__}\n"
+    sys.stderr.write(f"unasked: internal error, so this change was not checked\n{text}")
+    return 1 if any(a.startswith(("--claude-hook", "--agent-hook")) for a in argv) else 2
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
@@ -9956,3 +9974,5 @@ if __name__ == "__main__":
         sys.exit(130)
     except BrokenPipeError:
         sys.exit(0)
+    except Exception as e:
+        sys.exit(crashed(e, sys.argv[1:]))

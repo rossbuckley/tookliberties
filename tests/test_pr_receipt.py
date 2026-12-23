@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_unasked import GIT_ENV, Repo, sh, write
+from test_unasked import GIT_ENV, TOOL, Repo, sh, write
 
 MARKER = "<!-- unasked-pr-receipt -->"
 RESOLVED = "✅ Unasked: All previously flagged decisions are resolved or approved."
@@ -35,9 +35,11 @@ def script(workflow, name):
 class PullRequest:
     """A repository with the workflow on `main`, checked out at a pull request's head."""
 
-    def __init__(self, change, base=BASE):
+    def __init__(self, change, base=BASE, scanner=None):
         self.repo = Repo(base, {})
         assert self.repo.run("--install-hook", "github").returncode == 0
+        if scanner:   # this throwaway repo's base branch runs an edited scanner
+            write(self.repo.root, {".github/vendor/unasked": scanner(Path(TOOL).read_text(encoding="utf-8"))})
         sh(self.repo.root, "git", "add", "-A")
         sh(self.repo.root, "git", "commit", "-q", "-m", "ci")
         sh(self.repo.root, "git", "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -59,7 +61,11 @@ else:
     open(os.environ["GH_LOG"], "a", encoding="utf-8").write(json.dumps(log) + "\\n")
     sys.exit(int(os.environ.get("GH_EXIT", "0")))
 ''', encoding="utf-8")
-        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+        # The scripts say `python3`: without this they run whichever one is first on PATH, not the one under test.
+        python = self.dir / "python3"
+        python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+        for tool in (gh, python):
+            tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
 
     def step(self, name, **env):
         env = {**GIT_ENV, "PATH": f"{self.dir}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.dir), "BASE_REF": "main",
@@ -70,11 +76,20 @@ else:
     def scan(self, title="Change", body=""):
         p = self.step("Scan", PR_TITLE=title, PR_BODY=body)
         assert p.returncode == 0, p.stderr
+        return self.code()
+
+    def code(self):
         return dict(l.split("=", 1) for l in (self.dir / "output").read_text().split())["code"]
 
     def comment(self, prior="", **env):
-        p = self.step("Comment", PRIOR=prior, **env)
-        assert p.returncode == 0, p.stderr
+        """What the runner would do: the step's own `if:` first, then its script."""
+        condition = re.search(r"- name: Comment\n\s+if: (.+)", self.workflow).group(1)
+        if self.code() in re.findall(r"outputs\.code == '(\d+)'", condition):
+            p = self.step("Comment", PRIOR=prior, CODE=self.code(), **env)
+            assert p.returncode == 0, p.stderr
+        return self.sent()
+
+    def sent(self):
         log = self.dir / "gh.log"
         return [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
 
@@ -169,6 +184,30 @@ class Workflow(unittest.TestCase):
         self.assertRegex(pr.workflow, r"if: steps\.scan\.outputs\.code == '0' \|\| steps\.scan\.outputs\.code == '1'")
         self.assertEqual(pr.step("Result", CODE="2").returncode, 2)
         self.assertNotEqual(pr.step("Result", CODE="").returncode, 0)     # the scan step never got that far
+
+    def test_the_scripts_run_on_the_python_under_test(self):
+        pr = PullRequest(CAP, scanner=lambda _: "import sys\nprint(sys.version)   # pr-markdown\n")
+        self.assertEqual(pr.scan(), "0")
+        self.assertEqual((pr.dir / "receipt.md").read_text(encoding="utf-8").strip(), sys.version.strip())
+
+    def test_a_crash_never_turns_a_warning_into_resolved(self):
+        """Fail closed: no report is not a clean report."""
+        def crash(source):
+            return source.replace("def main(argv=None) -> int:\n", "def main(argv=None) -> int:\n    raise RuntimeError('boom')\n", 1)
+
+        def bare_exit_1(_):   # what Python does by itself, for example when the scanner cannot even be parsed
+            return "import sys\nsys.exit(1)   # pr-markdown\n"
+
+        for scanner, code in ((crash, "2"), (bare_exit_1, "1")):
+            with self.subTest(code=code):
+                pr = PullRequest({**CAP, **DROP}, scanner=scanner)
+                self.assertEqual(pr.scan(), code)
+                self.assertEqual((pr.dir / "receipt.md").read_text(encoding="utf-8"), "")
+                self.assertEqual(pr.comment(prior="99"), [])       # as the runner would do it
+                for given in (code, ""):                              # and if the step's `if:` were ever lost
+                    p = pr.step("Comment", PRIOR="99", CODE=given)
+                    self.assertEqual((p.returncode, pr.sent()), (0, []), p.stderr)
+                self.assertEqual(pr.step("Result", CODE=pr.code()).returncode, int(code))   # the job fails
 
     def test_a_read_only_token_does_not_turn_the_check_red(self):
         pr = PullRequest(CAP)     # a pull request from a fork: GitHub refuses the comment

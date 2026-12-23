@@ -24,6 +24,8 @@ Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see
 
 **Easy findings are folded.** The report ends with `+N easy-to-undo findings hidden · pass --all to view`. `--all` and `--fail-on easy` list them, and `--json` always holds them. The numbers `--approve` takes are the same either way.
 
+**Exit codes.** 0: the scan finished and `--fail-on` was not reached. 1: `--fail-on` was reached. 2: the scan failed or was incomplete. The GitHub workflow fails on 1 and 2, and only a finished scan can mark an earlier comment as resolved.
+
 **No open findings.** The terminal shows a limited coverage warning even when all findings were requested or approved. JSON returns the same message in `coverage_warning` when `decisions` is empty and returns `null` otherwise. A zero exit code does not establish that behaviour is unchanged. Check the diff and run tests for calculations, boundaries, ordering and error handling.
 
 **Incomplete scans.** If Unasked skips untracked files (over 1,000,000 bytes, symbolic links, unsupported paths or read errors), it lists the paths and reasons, retains other results and exits 2. JSON includes a `skipped` array. A skipped file prevents fallback to the last commit and prevents approval. A large file you intend to commit can be staged and reviewed with `unasked --staged`.
