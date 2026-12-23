@@ -14,6 +14,7 @@ Unasked is now called **Tookliberties**. It is the same tool, with a name that s
 
 - Patterns that a scanner searches for are no longer reported as if the code did them. A rule that looks for `DROP TABLE` is not a dropped table. Credentials are still reported wherever they appear.
 - Deleting a test command from CI is now reported even when a shell comparison such as `test "$A" = "1"` stays behind. The two used to be taken for the same check.
+- A file with megabytes on one line, such as embedded base64, no longer stalls the scan. One 2 MB line took more than ten minutes in the check for passwords in URLs. That check now takes well under a second, and still finds a password in the middle of such a line.
 - `--retro` says when it ignores `--ask`. It compares each commit with that commit's own message.
 
 This release carries the file under both names, `tookliberties` and `unasked`. Download the one you want with `SHA256SUMS` into one directory and run `shasum -a 256 --ignore-missing -c SHA256SUMS` before making it executable.

@@ -2115,10 +2115,20 @@ _REDACT_KEEP = 3   # characters of a credential left showing, so a reader can te
 
 # Credentials recognised by their value, whatever the variable is called (DATABASE_URL, WEBHOOK): a password inside a
 # URL, a Slack or Discord webhook token; and an unquoted NAME=value line (.env, Dockerfile ENV) whose name says secret.
-_VALUE_CRED = _Pattern(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@'\"]*:([^/\s@'\"$]{4,})@([^/\s:'\"]+)|"
-                         r"https?://hooks\.slack\.com/services/T\w+/B\w+/(\w{12,})|"
-                         r"https?://(?:discord(?:app)?\.com|canary\.discord\.com)/api/webhooks/\d+/([\w\-]{20,})", re.I)
+# The search starts at `://`, and _has_scheme looks back from there. A pattern that starts with the scheme reads a long
+# unbroken line again from every character: ten minutes and more for 2 MB. No part after `://` can run past the next one,
+# so this reads each character about once, whatever the length of the line.
+_VALUE_CRED = _Pattern(r"://(?:[^/\s:@'\"]*:([^/\s@'\"$]{4,})@([^/\s:'\"]+)|"
+                         r"(?:(?<=http://)|(?<=https://))(?:hooks\.slack\.com/services/T\w+/B\w+/(\w{12,})|"
+                         r"(?:discord(?:app)?\.com|canary\.discord\.com)/api/webhooks/\d+/([\w\-]{20,})))", re.I)
 _SECRET_ASSIGN_BARE = _Pattern(r"(?im)^[+\- ]?\s*(?:export\s+|ENV\s+|ARG\s+)?([A-Za-z_][\w.\-]*)\s*=\s*([^\s'\"#$]{8,})\s*$")   # [+- ]: a diff line
+
+
+def _has_scheme(text: str, end: int) -> bool:
+    """Is there a URL scheme (a letter, then letters, digits, `+`, `.` or `-`) right before `end`?"""
+    while end and text[end - 1] in "0123456789+.-":
+        end -= 1
+    return bool(end) and text[end - 1].isascii() and text[end - 1].isalpha()
 
 
 def _value_credentials(text: str) -> list:
@@ -2126,6 +2136,8 @@ def _value_credentials(text: str) -> list:
     out = []
     for m in _VALUE_CRED.finditer(text):
         g = next(i for i in (1, 3, 4) if m.group(i))
+        if g == 1 and not _has_scheme(text, m.start()):
+            continue
         val = m.group(g)
         local = g == 1 and re.match(r"(?i)(?:localhost|127\.|0\.0\.0\.0|\[?::1|db$|postgres$|mysql$|redis$|[\w.-]*example\.)", m.group(2))
         real = g != 1 or (not local and len(val) >= 8 and bool(re.search(r"\d", val)) and bool(re.search(r"[A-Za-z]", val)))
