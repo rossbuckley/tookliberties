@@ -1046,6 +1046,46 @@ def _strip_regex_lits(text: str) -> str:
         return ""
     code = _PY_REGEX_CALL.sub(lambda m: m.group("head") + '""', code)
     return _REGEX_LIT.sub(" ", code)
+
+
+# A rule that looks for `dropTable` is not a dropped table. Only two things show that a string is a pattern: it is the
+# first argument of a real regex constructor, or it is a raw string in regex syntax given to something named as a
+# pattern (`_Pattern(r"\bdropTable\b")`, `DROP_RE = r"..."`). An f-string or a template can run code, and `.pattern` or
+# `.source` hands the text on, so those are never set aside. Credentials are never looked up here.
+_LITERAL = r"""(?:\"{3}[\s\S]*?\"{3}|'{3}[\s\S]*?'{3}|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*')"""
+_PATTERN_DEF = _Pattern(
+    r"""(?<![\w.])(?:re\.(?:compile|search|match|fullmatch|subn?|findall|finditer|split)|regexp\.(?:Must)?Compile(?:POSIX)?|"""
+    r"""Regexp\.new|Regex(?:Builder)?::new|RegExp|Pattern\.compile)\s*\(\s*(?P<api>(?:[rR]\#*)?""" + _LITERAL + r"""|`[^`$\n]*`)|"""
+    r"""(?<![\w.])(?:_*(?:[A-Z]\w*)?(?:Pattern|Reg[Ee]xp?)\s*\(\s*|"""
+    r"""(?:\w*_)?(?i:pattern|regexp?|re|rx)['"]?\s*[:=]\s*)[rR](?P<named>""" + _LITERAL + r""")|"""
+    r"""(?:^|[=(,:\[!&|?{;]|\breturn)\s*(?P<js>/(?![/*])(?:[^/\\\n]|\\.)*\\[bBsSwWdD](?:[^/\\\n]|\\.)*/)[a-z]*"""
+)
+_REGEX_SYNTAX = re.compile(r"\\[bBsSwWdDAzZ]|\(\?[:=!<iPmsx]")
+_READ_BACK = re.compile(r"[^()\n]*\)?\s*\.(?:pattern|source)\b")
+
+
+def _pattern_spans(text: str) -> list:
+    """Where this line holds the text of a pattern it defines."""
+    spans = []
+    for m in _PATTERN_DEF.finditer(text):
+        name = m.lastgroup
+        if (name != "named" or _REGEX_SYNTAX.search(m.group(name))) and not _READ_BACK.match(text, m.end()):
+            spans.append(m.span(name))
+    return spans
+
+
+def _uses(rx, text: str):
+    """Matches of a rule that begin in code, not inside a pattern being defined."""
+    spans, pos = None, 0
+    while m := rx.search(text, pos):
+        if spans is None:   # most lines match nothing, so this is worked out late
+            spans = _pattern_spans(text)
+        inside = next((b for a, b in spans if a <= m.start() < b), 0)
+        if not inside:
+            yield m
+        pos = inside or max(m.end(), pos + 1)
+
+
 _AUTH_VERB = {"require", "requires", "required", "ensure", "verify", "check", "is", "has", "can", "assert",
               "validate", "guard", "must", "restrict", "protect", "only", "enforce"}
 _AUTH_NOUN = {"admin", "owner", "role", "roles", "login", "logged", "session", "scope", "scopes", "token", "signature",
@@ -1405,7 +1445,7 @@ def d_schema(c: Change):
                 if anchor.sign != "+" or norm(evidence) in c.removed_norm:
                     continue
                 for rx, kind, fmt in (_SQL_OPS if mig else []) + _ORM_OPS:
-                    m = rx.search(evidence)
+                    m = next(_uses(rx, evidence), None)
                     if not m:
                         continue
                     names = [g for g in m.groups() if g]
@@ -2247,7 +2287,7 @@ def d_security(c: Change):
                 if not target_text:
                     continue
                 hit_m = None
-                for m in rx.finditer(target_text):
+                for m in _uses(rx, target_text):
                     if not _SHELLISH.search(f.path) and _CLI_MSG_TOKEN.match(m.group(0)) and _PROSE_MSG_LINE.match(target_text):
                         continue   # a diagnostic/error message naming a CLI flag, not executing it
                     if not _SHELLISH.search(f.path) and m.group(0) == "--no-verify" and re.search(
@@ -4239,22 +4279,98 @@ _GATE_CMD = _Pattern(r"\b(test|lint|audit|scan|typecheck|tsc|mypy|pytest|jest|vi
 VENDORED_SELF = ".github/vendor/unasked"   # where `--install-hook github` puts the copy CI runs
 
 
-def _ci_commands(lines: list):
-    """(line, command) for every shell command in a workflow, one-line steps and `run: |` blocks alike."""
-    block = None
+# The shell's own `test A = B` compares two values. It is not a test run, and neither stands in for the other.
+_SHELL_TEST = re.compile(r"\s*(?:(?:if|elif|while|until|then|else|do|!|\{|\()\s+)*(?:test|\[\[?)\s")
+_NEVER_FAILS = re.compile(r"(continue-on-error|allow_failure):\s*true|\bif:\s*false\b")
+
+
+def _ci_scripts(lines: list) -> list:
+    """The shell commands of a workflow as [(line, command)] for each step, one-line steps and `run: |` blocks alike."""
+    block, out = None, []
     for l in lines:
         t = l.text
         if not t.strip():
             continue
         if block is not None and len(t) - len(t.lstrip()) > block:
-            yield l, t.strip()
+            out[-1].append((l, t.strip()))
             continue
         block = None
         m = re.match(r"(\s*(?:-\s+)?)(?:run|script|command):\s*(.*)$", t)
         if m and re.fullmatch(r"[|>][+\-\d]*\s*(?:#.*)?", m.group(2)):
             block = len(m.group(1))
+            out.append([])
         elif m and m.group(2):
-            yield l, m.group(2)
+            out.append([(l, m.group(2))])
+    return out
+
+
+def _ci_commands(lines: list) -> list:
+    return [x for script in _ci_scripts(lines) for x in script]
+
+
+def _shell_claim(cmd: str):
+    """`test A = B`, `[ A != B ]` or `if [ A != B ]; then` as (inside an if, says they are equal, A, B, the rest).
+    None for anything longer or unclear."""
+    import shlex
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return None
+    in_if = toks[:1] == ["if"]
+    toks = toks[in_if:]
+    negated = toks[:1] == ["!"]
+    toks = toks[negated:]
+    if len(toks) < 4 or toks[0] not in ("test", "[", "[[") or toks[2] not in ("=", "==", "!=", "-eq", "-ne"):
+        return None
+    a, op, b, rest = toks[1], toks[2], toks[3], toks[4:]
+    if toks[0] == "test":
+        if b.endswith(";"):
+            b, rest = b[:-1], [";", *rest]
+    elif not rest or rest[0].rstrip(";") not in ("]", "]]"):
+        return None
+    else:
+        rest = rest[1:]
+    return in_if, (op in ("=", "==", "-eq")) != negated, a, b, " ".join(rest).strip("; ")
+
+
+def _without_shell_tests(cmd: str) -> str:
+    """The parts of a command that run something, without strings: `test -f x && npm test` is `npm test`."""
+    return ";".join(p for p in re.split(r"&&|\|\||;", _bare_code(cmd)) if not _SHELL_TEST.match(p))
+
+
+def _still_asserted(cmd: str, scripts: list, lines: list):
+    """Does a step still fail unless the same command's output, or the same variable, equals something? A new version
+    number, or the same check written with a variable and an `if`, replaces an assertion. Merely running the command
+    does not. None when `cmd` is not a comparison of that kind."""
+    fails = re.compile(r"\bexit\s+[1-9]|(?:^|[;{|]\s*)false\b")
+    old = _shell_claim(cmd)
+    ran = old and next((x for x in old[2:4] if re.fullmatch(r"\$(?:\([^()]+\)|\w+|\{\w+\})", x)), None)
+    if not ran or old[0]:
+        return None
+    for script in scripts:
+        if not script or any(_NEVER_FAILS.search(x.text) for x in _ci_step(lines, script[0][0])[0]):
+            continue
+        said = {ran, "${" + ran[1:] + "}", "$" + ran[2:-1]}   # `$A` and `${A}` are one variable
+        for i, (_, now) in enumerate(script):
+            m = re.fullmatch(r"""(\w+)=(["']?)(.*)\2""", now)
+            if m:   # `found="$(tool --version)"`; giving the name another value ends it
+                names = {"$" + m.group(1), "${" + m.group(1) + "}"}
+                said = said | names if m.group(3) == ran and m.group(2) != "'" else said - names | {ran}
+            new = _shell_claim(now)
+            if not new or (new[2] in said) == (new[3] in said) or not (new[2] and new[3]):
+                continue
+            in_if, equal, _, _, rest = new
+            if in_if:   # the branch that runs when the claim holds has to fail, so the claim has to be the opposite one
+                branch = rest
+                for _, following in script[i + 1:]:
+                    if re.search(r"\bfi\b", branch) or re.match(r"(?:else|elif|fi)\b", following):
+                        break
+                    branch += "; " + following
+                if equal != old[1] and fails.search(re.split(r"\b(?:else|elif|fi)\b", branch)[0]):
+                    return True
+            elif equal == old[1] and (not rest or rest.startswith("||") and fails.search(rest)):
+                return True
+    return False
 
 
 def _ci_step(lines: list, l) -> tuple:
@@ -4297,7 +4413,7 @@ def d_ci(c: Change):
                 if m and not m.group(1).startswith(("actions/", "github/")) and m.group(1) not in c.removed_text:
                     yield Finding("ci-added", f"New CI action: {m.group(1)}@{m.group(2)}", p, l.new, l.text,
                                   short=m.group(1), subjects=(m.group(1), m.group(1).split("/")[-1]))
-                m = re.search(r"(continue-on-error|allow_failure):\s*true|\bif:\s*false\b", l.text)
+                m = _NEVER_FAILS.search(l.text)
                 if m:
                     step, in_step = _ci_step(_side(c, f, "+"), l)
                     if in_step and all(x.sign == "+" for x in step) and not any(
@@ -4308,12 +4424,23 @@ def d_ci(c: Change):
                                   short=f"`{clip(l.text, 30)}`", subjects=tuple(x for x in (m.group(1), name) if x))
             words_of = lambda cmd: set(re.findall(r"[\w\-]+", cmd))
             gates_of = lambda cmd: set(_GATE_CMD.findall(_bare_code(cmd)))
-            still = [(gates_of(cmd), words_of(_bare_code(cmd))) for _, cmd in _ci_commands(_side(c, f, "+"))]
+            now = _side(c, f, "+")
+            scripts = _ci_scripts(now)
+            commands = [cmd for script in scripts for _, cmd in script]
+            still = [(gates_of(run), words_of(run)) for run in map(_without_shell_tests, commands)]
+            compared = [words_of(cmd) for cmd in commands if any(map(_SHELL_TEST.match, re.split(r"&&|\|\||;", cmd)))]
             for l, cmd in _ci_commands(_side(c, f, "-")):
-                gates, mine = gates_of(cmd), words_of(_bare_code(cmd))
+                run = _without_shell_tests(cmd)
+                gates, mine = gates_of(run) or gates_of(cmd), words_of(run if gates_of(run) else cmd)
                 if l.sign != "-" or not gates or norm(l.text) in c.added_norm or is_comment(l.text):
                     continue
-                if any(gates & g and len(mine & s) / min(len(mine), len(s)) >= 0.6 for g, s in still if s):
+                alike = lambda s: len(mine & s) / min(len(mine), len(s)) >= 0.6
+                if gates_of(run):
+                    kept = any(gates & g and alike(s) for g, s in still if s)
+                else:   # only a comparison
+                    kept = _still_asserted(cmd, scripts, now)
+                    kept = any(map(alike, compared)) if kept is None else kept
+                if kept:
                     continue   # the step was edited, or the same check still runs here
                 yield Finding("ci-weakened", f"CI step removed: `{clip(cmd, 50)}`", p, l.old, l.text, sign="-",
                               short=f"`{clip(cmd, 30)}`", subjects=tuple(sorted(gates)),
@@ -10956,7 +11083,7 @@ def _retro_commits(root: str, n: int, since: str) -> list:
     return rows[:n] if n else rows
 
 
-def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool) -> str:
+def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool, asked: bool = False) -> str:
     import time
     started = time.monotonic()
     root = git("rev-parse", "--show-toplevel").strip()
@@ -10998,15 +11125,19 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool) -> str:
     total = sum(len(hits) for _, hits in rows)
     took = time.monotonic() - started
     top = limit or (len(rows) if show_all or as_js else 10)
+    note = ("--ask was ignored: --retro compares each commit with its own message. To check one change against an ask, "
+            'run: unasked HEAD~1..HEAD --ask "..."')
     if as_js:
         return json.dumps({
-            "schema": "unasked.retro/v1", "scanner": scanner(), "commits_scanned": len(got), "elapsed_seconds": round(took, 2),
+            "schema": "unasked.retro/v1", "scanner": scanner(), **({"note": note} if asked else {}), "commits_scanned": len(got), "elapsed_seconds": round(took, 2),
             "left_out": left, "catches": [{"commit": c[0], "date": c[1], "subject": subject(c), "why_tests_often_miss_this": often(x), **x.as_dict(i)}
                                           for i, (_, hits) in enumerate(rows[:top], 1) for c, x in hits],
         }, indent=2, ensure_ascii=False) + "\n"
     plural = lambda k, word: f"{k} {word}{'' if k == 1 else 'es' if word.endswith('ch') else 's'}"
     width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
     out = [f"unasked  looking back over {plural(len(got), 'commit')} of {clip(base(root), 40)}, hardest to undo first"]
+    if asked:
+        out += _wrap("note: " + note, width)
     last = None
     for i, (expected, hits) in enumerate(rows[:top], 1):
         c, x = hits[0]
@@ -11143,7 +11274,7 @@ def main(argv=None) -> int:
     args.json = args.json or args.format == "json"
     if args.retro is None and (args.since or args.limit is not None):
         ap.error("--since and --limit go with --retro")
-    if args.retro is not None and (args.rev or args.staged or args.fail_on or args.approve or args.deep or args.ask
+    if args.retro is not None and (args.rev or args.staged or args.fail_on or args.approve or args.deep
                                    or args.format not in ("", "text", "json")):
         ap.error("--retro reads committed history on its own; it takes --since, --limit, --all and --json")
     if args.retro == 0 or (args.retro or 0) < -1 or args.limit is not None and args.limit < 1:
@@ -11185,7 +11316,8 @@ def main(argv=None) -> int:
             return 0
 
         if args.retro is not None:
-            sys.stdout.write(run_retro(0 if args.retro == -1 else args.retro, args.since, args.limit, args.all, args.json))
+            sys.stdout.write(run_retro(0 if args.retro == -1 else args.retro, args.since, args.limit, args.all, args.json,
+                                       bool(args.ask or args.ask_file)))
             return 0
 
         if args.rev == "-":

@@ -20,40 +20,6 @@ You ask your agent to add CSV export. It returns 2,000 changed lines. The tests 
 
 **Git tells you what changed. Unasked helps you see which decisions deserve your attention.**
 
-## Real catches in the wild
-
-[STRIDE](https://github.com/rossbuckley/stride) is a Postgres safety gate by the author of Unasked, written with a coding agent. This is what Unasked prints for one of its commits, [`19d6ba2`](https://github.com/rossbuckley/stride/commit/19d6ba2). The header and footer are left out; the findings are unedited.
-
-```console
-$ unasked 19d6ba2~1..19d6ba2
-
-COSTLY TO UNDO
- 1  4 guessed defaults: `MAX_POOL_PARENTS` = 256, `MAX_POOL_BYTES` = 16 * 1024 * 1024, `MAX_BURSTS_…
-    crates/stride-engine/src/pool.rs:33
-      + pub const MAX_POOL_PARENTS: usize = 256;  :33
-      + pub const MAX_POOL_BYTES: usize = 16 * 1024 * 1024;  :35
-      + const MAX_BURSTS_PER_SHARD: usize = 256;  :38
-      … and 1 more in this file
-    Nobody chose this number. It bites only once real traffic or data reaches it, and by then other
-    code may count on it.
- 2  Guessed default: `MAX_AUDIT_BURSTS` = 512                crates/stride-engine/src/lineage.rs:205
-      + const MAX_AUDIT_BURSTS: usize = 512;
-    Nobody chose this number. It bites only once real traffic or data reaches it, and by then other
-    code may count on it.
-```
-
-The commit message says the index is "bounded in size and time". It gives no numbers.
-
-| Commit | What Unasked listed | What it means |
-| :--- | :--- | :--- |
-| `19d6ba2` | `MAX_POOL_PARENTS = 256` in `pool.rs` | The 257th parent query pushes out the oldest, even if its loop is still running. STRIDE can then miss an N+1 without a warning. Its README [now says so](https://github.com/rossbuckley/stride/commit/d76a12c). |
-| `19d6ba2` | `MAX_AUDIT_BURSTS = 512` in `lineage.rs` | At 512 tracked loops on one connection, it drops all of them and starts over. |
-| [`33b38bc`](https://github.com/rossbuckley/stride/commit/33b38bc) | Six new limits in three files | For example, SQL comments over 2,048 bytes are ignored. The commit message mentions none of the six. |
-| [`b9c7d51`](https://github.com/rossbuckley/stride/commit/b9c7d51) | Changed agent instructions: `docs/AGENTS.md` | One of 19 files in the commit. The message does not mention it. |
-| [`fb219bd`](https://github.com/rossbuckley/stride/commit/fb219bd) | A password in a database URL | A made-up value in a unit test. Unasked cannot tell, so it asks. |
-
-Unasked's rules were tuned on this repository, so these are examples, not an accuracy figure.
-
 No wall of style suggestions. No need to ask another model to read the whole diff. Start with the changes that are hardest to reverse.
 
 ## Quick start
