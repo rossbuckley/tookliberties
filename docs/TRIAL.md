@@ -1,6 +1,6 @@
 # Would you keep Unasked?
 
-A two-week trial of Unasked 0.4.0 on ordinary AI-assisted changes. Participation is voluntary. Stop at any time. Keep your source, prompts, transcripts, paths and customer information private. Return only anonymous totals to the organiser. There is no telemetry.
+A two-week trial of Unasked 0.5.0 on ordinary AI-assisted changes. Participation is voluntary. Stop at any time. Keep your source, prompts, transcripts, paths and customer information private. Return only anonymous totals to the organiser. There is no telemetry.
 
 ## Invitation for the organiser to send
 
@@ -8,7 +8,7 @@ A two-week trial of Unasked 0.4.0 on ordinary AI-assisted changes. Participation
 
 ## Day 1
 
-Time [installation](../README.md#quick-start) and confirm `unasked --version` reports 0.4.0. Start with manual scans. Leave hooks and model analysis off. Don't change your testing or merge policy. Check only files you intend to stage.
+Time [installation](../README.md#quick-start) and confirm `unasked --version` reports 0.5.0. Start with manual scans. Leave hooks and model analysis off. Don't change your testing or merge policy. Check only files you intend to stage.
 
 ## Week one
 
