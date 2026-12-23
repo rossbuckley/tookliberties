@@ -13,6 +13,11 @@ NAMES = ("tookliberties", "tookl", "unasked")
 
 
 class Rename(unittest.TestCase):
+    def test_the_old_command_in_a_checkout_runs_the_same_file(self):
+        old = Path(TOOL).with_name("unasked")
+        self.assertEqual(old.resolve(), Path(TOOL).resolve())
+        self.assertEqual(sh(".", str(old), "--version").stdout, sh(".", TOOL, "--version").stdout)
+
     def test_an_agent_may_not_approve_or_install_under_any_name(self):
         repo = Repo({"a.py": "x = 1\n"}, {})
         env = {**GIT_ENV, "HOME": repo.root}
