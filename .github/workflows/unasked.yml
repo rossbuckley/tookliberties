@@ -1,0 +1,69 @@
+name: unasked
+on:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: unasked-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  decisions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Runs the base branch's copy, so the pull request does not choose its own scanner. The pull request can
+      # still edit this workflow: require review of .github/ (CODEOWNERS + branch protection) to close that.
+      # Approvals added by the pull request itself do not count; with CODEOWNERS on the approvals file,
+      # add --allow-in-change-approvals to accept them.
+      - name: Scan
+        id: scan
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          code=0
+          { git show "origin/$BASE_REF:unasked" > "$RUNNER_TEMP/unasked" 2>/dev/null && grep -q pr-markdown "$RUNNER_TEMP/unasked"; } || cp unasked "$RUNNER_TEMP/unasked"; python3 -I "$RUNNER_TEMP/unasked" "origin/$BASE_REF...HEAD" --no-session --ask="$PR_TITLE" --ask="$PR_BODY" --ask-by-author --format pr-markdown --fail-on hard > "$RUNNER_TEMP/receipt.md" || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/receipt.md" >> "$GITHUB_STEP_SUMMARY"
+      # One comment, updated in place. A clean pull request that never had one gets none.
+      - name: Comment
+        if: steps.scan.outputs.code == '0' || steps.scan.outputs.code == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CODE: ${{ steps.scan.outputs.code }}
+        run: |
+          receipt="$RUNNER_TEMP/receipt.md"
+          if [ ! -s "$receipt" ] && [ "$CODE" != 0 ]; then
+            echo "::warning::unasked stopped without a report, so it left earlier comments alone"
+            exit 0
+          fi
+          mine='.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- unasked-pr-receipt -->"))) | .id'
+          if ! prior=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" --jq "$mine"); then
+            echo "::warning::unasked could not read this pull request's comments, so it left them alone"
+            exit 0
+          fi
+          prior=${prior%%$'\n'*}
+          if [ ! -s "$receipt" ]; then
+            if [ -z "$prior" ]; then exit 0; fi
+            printf '%s\n' '<!-- unasked-pr-receipt -->' '✅ Unasked: All previously flagged decisions are resolved or approved.' > "$receipt"
+          fi
+          if [ -n "$prior" ]; then
+            set -- "repos/$GITHUB_REPOSITORY/issues/comments/$prior" PATCH
+          else
+            set -- "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" POST
+          fi
+          gh api "$1" -X "$2" -F "body=@$receipt" > /dev/null || echo "::warning::unasked could not comment (a fork's token is read-only); see the run summary"
+      - name: Result
+        if: always()
+        env:
+          CODE: ${{ steps.scan.outputs.code }}
+        run: |
+          if [ -z "$CODE" ]; then exit 2; fi
+          exit "$CODE"
