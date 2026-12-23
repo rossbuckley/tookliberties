@@ -71,7 +71,7 @@ class Receipts(unittest.TestCase):
         head = sh(repo.root, "git", "rev-parse", "HEAD").stdout.strip()
         want = {"repo": "shop", "branch": "main", "commit": head, "range": "uncommitted changes", "source": "cli",
                 "finding": json.loads(plain.stdout)["decisions"][0]["id"], "kind": "default-guessed",
-                "category": "guessed defaults", "tier": "easy", "file": "src/a.py", "line": 2,
+                "category": "guessed defaults", "tier": "costly", "file": "src/a.py", "line": 2,
                 "snippet": "MAX_POOL_LIMIT = 256", "status": "open"}
         self.assertEqual({k: row.get(k) for k in want}, want)
         self.assertNotIn("hunter2pass", self.path.read_text())
@@ -292,7 +292,7 @@ class Receipts(unittest.TestCase):
         repo = Repo({"src/a.py": "x = 1\n"}, {})
         base = {"conversationId": "c", "workspacePaths": [repo.root]}
         self.hook(repo, "antigravity", base)
-        write(repo.root, {"src/a.py": "x = 1\n" + CAP})
+        write(repo.root, {"src/a.py": 'x = 1\nDEFAULT_REGION = "eu-west-1"\n'})
         out = self.hook(repo, "antigravity", {**base, "terminationReason": "NO_TOOL_CALL"})
         self.assertEqual(json.loads(out), {"decision": "allow"})   # an easy one: recorded, not worth stopping for
         self.assertEqual([(r["source"], r["status"]) for r in self.rows()], [("antigravity", "open")])
@@ -348,7 +348,7 @@ class Receipts(unittest.TestCase):
         out = repo.run("--receipts-summary", env=self.env).stdout
         self.assertEqual(self.path.read_bytes(), before)
         for want in (r"runs\s+2\b", r"catches\s+3\b", r"1 real, 1 noise, 1 untagged", r"precision\s+50%",
-                     r"resolved without approval\s+1\b", r"CAN'T UNDO\s+1\b", r"EASY TO UNDO\s+2\b",
+                     r"resolved without approval\s+1\b", r"CAN'T UNDO\s+1\b", r"COSTLY TO UNDO\s+2\b",
                      r"guessed defaults\s+2\b", r"hardcoded credentials\s+1\b"):
             self.assertRegex(out, want)
         listed = out[out.index("last "):]
