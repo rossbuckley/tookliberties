@@ -18,25 +18,41 @@ One file. Zero third-party dependencies. No account or API key for the core scan
 
 You ask your agent to add CSV export. It returns 2,000 changed lines. The tests pass.
 
-Somewhere in that diff, it also removes an admin check and writes a migration that drops a column.
-
 **Git tells you what changed. Unasked helps you see which decisions deserve your attention.**
 
+## Real catches in the wild
+
+[STRIDE](https://github.com/rossbuckley/stride) is a Postgres safety gate by the author of Unasked, written with a coding agent. This is what Unasked prints for one of its commits, [`19d6ba2`](https://github.com/rossbuckley/stride/commit/19d6ba2). The header and footer are left out; the findings are unedited.
+
 ```console
-$ unasked --ask "Add CSV export to the reports page"
+$ unasked 19d6ba2~1..19d6ba2
 
-CAN’T UNDO
-  1  Drops column reports.legacy_format       migrations/0007_export_audit.sql:7
-     + ALTER TABLE reports DROP COLUMN legacy_format;
-     Reverting the code does not restore the deleted data.
-
-HARD TO UNDO
-  2  Removed auth check: requireAdmin         src/routes/reports.js:18
-     − router.delete(..., requireAdmin, ...)
-     Requests the check used to stop can now get through.
+COSTLY TO UNDO
+ 1  4 guessed defaults: `MAX_POOL_PARENTS` = 256, `MAX_POOL_BYTES` = 16 * 1024 * 1024, `MAX_BURSTS_…
+    crates/stride-engine/src/pool.rs:33
+      + pub const MAX_POOL_PARENTS: usize = 256;  :33
+      + pub const MAX_POOL_BYTES: usize = 16 * 1024 * 1024;  :35
+      + const MAX_BURSTS_PER_SHARD: usize = 256;  :38
+      … and 1 more in this file
+    Nobody chose this number. It bites only once real traffic or data reaches it, and by then other
+    code may count on it.
+ 2  Guessed default: `MAX_AUDIT_BURSTS` = 512                crates/stride-engine/src/lineage.rs:205
+      + const MAX_AUDIT_BURSTS: usize = 512;
+    Nobody chose this number. It bites only once real traffic or data reaches it, and by then other
+    code may count on it.
 ```
 
-*A shortened, annotated example from the included [demo](demo.sh). These are planted changes, not a claim about a live incident.*
+The commit message says the index is "bounded in size and time". It gives no numbers.
+
+| Commit | What Unasked listed | What it means |
+| :--- | :--- | :--- |
+| `19d6ba2` | `MAX_POOL_PARENTS = 256` in `pool.rs` | The 257th parent query pushes out the oldest, even if its loop is still running. STRIDE can then miss an N+1 without a warning. Its README [now says so](https://github.com/rossbuckley/stride/commit/d76a12c). |
+| `19d6ba2` | `MAX_AUDIT_BURSTS = 512` in `lineage.rs` | At 512 tracked loops on one connection, it drops all of them and starts over. |
+| [`33b38bc`](https://github.com/rossbuckley/stride/commit/33b38bc) | Six new limits in three files | For example, SQL comments over 2,048 bytes are ignored. The commit message mentions none of the six. |
+| [`b9c7d51`](https://github.com/rossbuckley/stride/commit/b9c7d51) | Changed agent instructions: `docs/AGENTS.md` | One of 19 files in the commit. The message does not mention it. |
+| [`fb219bd`](https://github.com/rossbuckley/stride/commit/fb219bd) | A password in a database URL | A made-up value in a unit test. Unasked cannot tell, so it asks. |
+
+Unasked's rules were tuned on this repository, so these are examples, not an accuracy figure.
 
 No wall of style suggestions. No need to ask another model to read the whole diff. Start with the changes that are hardest to reverse.
 
@@ -50,8 +66,8 @@ No wall of style suggestions. No need to ask another model to read the whole dif
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley/unasked/releases/download/v0.4.0/unasked
-  curl -fsSLO https://github.com/rossbuckley/unasked/releases/download/v0.4.0/SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley/unasked/releases/download/v0.5.0/unasked
+  curl -fsSLO https://github.com/rossbuckley/unasked/releases/download/v0.5.0/SHA256SUMS
   shasum -a 256 -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
   install -m 755 unasked "$HOME/.local/bin/unasked"
@@ -80,27 +96,39 @@ The scanner looks for explicit instructions. “Install lodash” requests that 
 > [!IMPORTANT]
 > From 0.3.5, approvals include the surrounding code. Decisions approved with 0.3.4 or earlier need a fresh review. See [how approval IDs work](docs/REFERENCE.md#how-it-decides).
 
-## See a changed result
+## When the change and its test move together
 
-You ask for a label update. The patch also changes a calculation. An isolated Python edit can produce this review item.
+You ask for a new button label and say to leave prices and tests alone. The agent also changes how the total is calculated, then edits the test to expect the new number. The tests pass.
 
-```text
-Calculation changed for price                         billing.py:8
-  − price = cost * 1.2
-  + price = cost / 0.8
-Example with cost = 100  →  120.0 before, 125.0 now
+```console
+$ unasked --ask "Change only the button label. Leave prices and tests unchanged."
+
+HARD TO UNDO
+ 1  Contradicts the request: The result of `total()` and the test that checks it changed together
+    billing.py:2
+      − return subtotal + shipping
+      + return subtotal - shipping
+    subtotal = 100, shipping = 5
+    Function result: 105 before → 95 now
+    Test expectation rewritten: 105 before → 95 now (tests/test_billing.py:7)
+    The request says “Leave prices and tests unchanged”. The calculation and its expected test
+    result changed together. Confirm whether the new result is intentional.
 ```
 
-That example gives you a test case. Check whether 100 is a valid input and which result is intended. If the calculation is out of scope, ask the agent to restore that line while preserving the label update. Review the new diff. For an intentional result, record a test and [approve the exact finding](docs/REFERENCE.md#how-it-decides) if appropriate.
+This is a constructed example. The header, the footer and a second finding for the edited test line are left out.
 
-The local scanner uses synthetic inputs and a small set of Python operations. It never runs project functions to produce examples. It cannot establish which inputs occur in production. See the [supported cases and limits](docs/REFERENCE.md#behaviour-examples) or [try the two-week comparison](docs/TRIAL.md).
+- **Against the ask.** If you ask for `MAX_RETRIES = 6` and the change sets 10, or you say "do not touch auth" and it does, that is hard to undo and quotes your words. It is never hidden, however easy it is to revert.
+- **Edited expectations.** An existing test that now expects something else is reported in Python, JavaScript, TypeScript, Rust and Go. "Update the tests" in the ask clears it. "Fix the failing tests" does not.
+- **Incomplete scans.** If part of the change could not be read, the verdict is `incomplete`, with the file and the reason. It is never `clear`.
+
+Before-and-after results cover small Python functions and expressions. They are worked out from the source, and Unasked never runs your code. The inputs come from the edited test where possible, and are made up otherwise, so check that they are valid. See the [supported cases and limits](docs/REFERENCE.md#behaviour-examples) or [try the two-week comparison](docs/TRIAL.md).
 
 ## What it catches
 
 | Risk | Example |
 | :--- | :--- |
 | 🔴 **Can’t undo** | Dropped data, exposed credentials, removed cloud resources |
-| 🟠 **Hard to undo** | Removed auth checks, missing tenant filters, broken public interfaces, changed or poisoned agent instructions, skipped, deleted or hollowed-out tests, linters switched off wholesale, weakened CI |
+| 🟠 **Hard to undo** | Removed auth checks, missing tenant filters, broken public interfaces, changed or poisoned agent instructions, changes that contradict the ask, skipped, deleted, hollowed-out or rewritten tests, linters switched off wholesale, weakened CI |
 | 🟡 **Costly to undo** | Dependency changes, invented production limits, single lint rules silenced, environment fallbacks, new infrastructure, silent failures |
 | ⚪ **Easy to undo** | Locale and currency defaults, numbers in scripts and experiments, other small decisions. Counted in one line unless you pass `--all` |
 
@@ -149,7 +177,8 @@ Run `unasked --doctor` after installation. If a GitHub workflow already differs,
 | Machine-readable results | `unasked --json` |
 | What an agent should do about each finding | [`unasked --format agent-json`](docs/REFERENCE.md#for-coding-agents) |
 | What already slipped into recent history | [`unasked --retro 25`](docs/REFERENCE.md#looking-back) |
-| What past scans caught, and what became of it | [`unasked --receipts-summary`](docs/REFERENCE.md#receipts) |
+| A Markdown summary for a pull request (empty when clean) | `unasked main --format pr-markdown` |
+| Keep a local, redacted log of what scans catch, then read it | [`unasked --receipts`, `unasked --receipts-summary`](docs/REFERENCE.md#receipts) |
 | Fail CI on hard or irreversible decisions | `unasked --fail-on hard` |
 | Optional model-assisted analysis | `unasked --deep` |
 
