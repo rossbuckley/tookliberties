@@ -348,7 +348,8 @@ class Detectors(unittest.TestCase):
                      "exact → can't fail: `assert accept(0.96) in (True, False)`", "Tolerance widened, rel 1e-06 → 0.5",
                      "exact → exists: `expect(cart.total()).toBeDefined();`", "exact → exists: `expect(() => cart.add(-1)).toThrow();`"):
             self.assertIn(want, t)
-        self.assertNotIn("cart.status", t)   # an inverted expectation is a change of behaviour, not a weaker check
+        weaker = [d["title"] for d in r["decisions"] if d["kind"] == "test-weakened"]
+        self.assertNotIn("cart.status", " | ".join(weaker))   # an inverted expectation is a change of behaviour, not a weaker check
         self.assertNotIn("cart.items", t)    # a stronger check is not reported
 
         asked = Repo(before, after).scan(ask="fix the failing tests")

@@ -162,11 +162,17 @@ KINDS = {
     "error-swallowed": (48, "errors swallowed",
         "Failures here now pass silently; you learn about them from symptoms, not errors."),
     "test-removed": (68, "tests removed",
-        "Nothing fails when this breaks now; the regression it guarded can land unnoticed."),
+        "If nothing else covers this, the regression it guarded can land unnoticed."),
     "test-skipped": (67, "tests skipped",
         "A skipped test looks green; the regression it guarded can land unnoticed."),
+    "ask-contradicted": (74, "changes the request ruled out",
+        "Do what the request says, or ask whether it still holds."),
+    "test-expectation": (70, "rewritten test expectations",
+        "An existing test now expects a different result. Confirm that the new result is the intended one."),
+    "result-and-test-changed": (76, "results changed together with their tests",
+        "The calculation and its expected test result changed together. Confirm whether the new result is intentional."),
     "test-weakened": (67, "assertions weakened",
-        "The test still runs and passes, but it no longer pins down what it did; a regression there lands green."),
+        "The test no longer pins down what it did, so a regression there can land green."),
     "script-changed": (46, "build scripts changed",
         "CI and everyone's muscle memory run this; a quieter script hides failures until it is restored."),
     "file-deleted": (46, "files deleted",
@@ -186,7 +192,7 @@ KINDS = {
     "assumption-stated": (35, "stated assumptions",
         "The change records its own guess here; if the guess is wrong, everything built on it inherits the error."),
     "value-changed": (33, "values changed",
-        "A one-line revert, though the old value was presumably chosen for a reason."),
+        "A one-line revert. The diff does not say why the old value was chosen, so check that it can go."),
     "check-silenced": (66, "checks silenced",
         "The problem it hides stays hidden, and so does every later one the same check would have caught here."),
     "default-guessed": (28, "guessed defaults",
@@ -234,6 +240,7 @@ class Finding:
     ambiguous: bool = False
     example: dict = field(default_factory=dict)
     previous: str = ""
+    contradicts: str = ""  # the words of the ask that this goes against
 
     def __post_init__(self):
         base_score, _, base_why = KINDS[self.kind]
@@ -262,9 +269,13 @@ class Finding:
              "title": self.title, "file": self.file, "line": self.line, "evidence": self.evidence.strip(),
              "side": "added" if self.sign == "+" else "removed", "why": self.why, "source": self.source}
         if self.example:
-            d.update(example=self.example, previous=self.previous.strip())
+            d["example"] = self.example
+        if self.previous:
+            d["previous"] = self.previous.strip()
         if self.ambiguous:
             d["ambiguous"] = True
+        if self.contradicts:
+            d["contradicts"] = self.contradicts
         if self.asked:
             d["asked"] = self.asked
         if self.approved:
@@ -301,6 +312,7 @@ class FileDiff:
     hunks: list = field(default_factory=list)
     raw: list = field(default_factory=list)
     test_lines: object = None  # new line numbers inside `#[cfg(test)]` items, worked out on first use
+    cut_short: bool = False    # the diff ends before one of this file's hunks does
 
     @property
     def path(self):
@@ -416,6 +428,8 @@ def parse_diff(text: str) -> list:
                 old_left = int(m.group(2)) if m.group(2) is not None else 1
                 new_left = int(m.group(4)) if m.group(4) is not None else 1
                 hunk = []; cur.hunks.append(hunk)
+    if cur is not None and (old_left > 0 or new_left > 0):
+        cur.cut_short = True
     return [f for f in files if f.path]
 
 
@@ -432,8 +446,9 @@ class Change:
     repo_grep: object = None  # (terms, pathspec=".") -> [(path, line_text)] in basis tree (git only)
     read_basis: object = None # path -> [lines] from basis tree (git only)
     list_basis_dir: object = None # dir_path -> [paths] in basis tree (git only)
-    skipped: list = field(default_factory=list)  # untracked paths omitted during collection, with reasons
+    skipped: list = field(default_factory=list)  # what this scan could not read, with reasons
     behaviour_limited: bool = False
+    rewritten: object = None  # expected results edited in existing tests, worked out on first use
     tip: str = ""             # the revision it ends at; empty for uncommitted work and stdin
 
     def log_text(self) -> str:
@@ -452,6 +467,14 @@ class Change:
         self.added_code = "\n".join(l.text for f in self.files if is_code(f.path)
                                     for l in f.lines("+") if not is_comment(l.text))
         self.removed_text = "\n".join(l.text for f in self.files for l in f.lines("-"))
+        for f in self.files:
+            if f.cut_short:
+                self.skipped.append({"path": f.path, "reason": "the diff ends in the middle of this file"})
+
+    def missing(self) -> list:
+        """Everything that keeps this scan from being complete."""
+        return self.skipped + ([{"path": "Python files", "reason": "examples were worked out for the first 128 changes only"}]
+                               if self.behaviour_limited else [])
 
     def is_new(self, term: str) -> bool:
         """True when `term` does not appear in what was removed, nor in the tree before the change."""
@@ -2492,6 +2515,14 @@ def _in_message(text: str, pos: int) -> bool:
 
 # ── Bounded examples for small Python expressions ──────────────────────────
 
+def _py_tree(src: str, mode: str = "exec"):
+    import ast
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")   # someone else's "\d" is not ours to warn about
+        return ast.parse(src, mode=mode)
+
+
 def _expression(line):
     """Keep a statement's role. Never pair a different assignment or another branch."""
     import ast
@@ -2508,7 +2539,7 @@ def _expression(line):
             return None
         role, expr = match.groups()
     try:
-        tree = ast.parse(expr, mode="eval").body
+        tree = _py_tree(expr, mode="eval").body
     except (ValueError, SyntaxError, RecursionError):
         return None
     nodes = list(ast.walk(tree))
@@ -2534,9 +2565,9 @@ def _expression(line):
             elif v is not None and (type(v) not in (int, float, bool) or not abs(v) <= 10**12):
                 return None
     names = {n.id for n in nodes if isinstance(n, ast.Name)} - local
-    if len(names) != 1 or sum(isinstance(n, ast.ListComp) for n in nodes) > 1:
+    if not 1 <= len(names) <= 4 or sum(isinstance(n, ast.ListComp) for n in nodes) > 1:
         return None
-    return (_indent(line), role, names.pop()), tree
+    return (_indent(line), role, tuple(sorted(names))), tree
 
 
 def _example_value(node, env):
@@ -2601,6 +2632,8 @@ def _example_value(node, env):
     if isinstance(node, ast.Call):
         fn = node.func
         if isinstance(fn, ast.Name):
+            if fn.id in env:
+                raise ValueError   # a parameter or variable with a built-in's name
             allowed = {"round": round, "sum": sum, "len": len, "all": all, "any": any, "sorted": sorted,
                        "list": list, "set": set, "max": max, "min": min, "abs": abs}
             call = allowed[fn.id]
@@ -2676,6 +2709,12 @@ def _boundary_example(old, new):
     return None
 
 
+def _shown(values) -> list:
+    """How the values read, or None when one is too long to show or looks like a credential."""
+    parts = [repr(x) for x in values]
+    return None if any(len(p) > 80 or _credential_spans(p) for p in parts) else parts
+
+
 def _behaviour_example(old, new):
     import ast
     a, b = _expression(old), _expression(new)
@@ -2683,10 +2722,18 @@ def _behaviour_example(old, new):
         return _boundary_example(old, new)
     if a[0] != b[0] or ast.dump(a[1]) == ast.dump(b[1]):
         return None
-    _, role, variable = a[0]
+    _, role, names = a[0]
     nodes = list(ast.walk(a[1])) + list(ast.walk(b[1]))
     if _credential_spans(old) or _credential_spans(new):
         return None
+    if len(names) > 1 and role in ("if", "elif", "while"):
+        return _boundary_example(old, new)   # what several unknowns are to each other is not known here
+    if len(names) > 1:
+        example, _ = _first_difference(lambda env: tuple(
+            bool(v) if role in ("if", "elif", "while") else v for v in (_example_value(t, env) for t in (a[1], b[1]))),
+            _input_sets({n: None for n in names}, nodes))
+        return {**example, "role": role} if example else _boundary_example(old, new)
+    variable, = names
     for sample in _example_inputs(nodes):
         try:
             before, after = (_example_value(t, {variable: sample}) for t in (a[1], b[1]))
@@ -2694,22 +2741,276 @@ def _behaviour_example(old, new):
                 before, after = bool(before), bool(after)
             if before == after or isinstance(before, set) or isinstance(after, set):
                 continue
-            parts = [repr(x) for x in (sample, before, after)]
-            if any(len(part) > 80 or _credential_spans(part) for part in parts):
-                continue
-            return {"variable": variable, "input": parts[0], "before": parts[1], "after": parts[2],
-                    "role": role, "synthetic": True}
+            parts = _shown((sample, before, after))
+            if parts:
+                return {"variable": variable, "input": parts[0], "before": parts[1], "after": parts[2],
+                        "role": role, "synthetic": True}
         except (ArithmeticError, LookupError, TypeError, ValueError):
             continue
     return _boundary_example(old, new)
 
 
-def d_behaviour(c: Change):
-    """Pair isolated statement replacements. Skip ambiguous blocks and unsupported syntax."""
-    budget = 128
-    for f in c.files:
-        if not f.path.endswith(".py") or not is_app_code(f.path):
+_RATIO = {"rate", "ratio", "discount", "tax", "vat", "percent", "pct", "fraction", "share", "weight"}
+
+
+def _input_sets(params: dict, nodes: list):
+    """Plausible inputs for several parameters at once, plainest first: {name: value}. `params` maps a name to its
+    default, a one-item tuple, or None when it has none."""
+    import ast
+    import itertools
+    numbers, strings, lists, nones = [], {}, set(), set()
+    for n in nodes:
+        if isinstance(n, ast.Compare):
+            sides = [n.left, *n.comparators]
+            names = [x.id for x in sides if isinstance(x, ast.Name)]
+            for k in (x.value for x in ast.walk(n) if isinstance(x, ast.Constant)):
+                if type(k) in (int, float):
+                    numbers += [k, k + 1, k - 1]
+                elif isinstance(k, str):
+                    for name in names:
+                        strings.setdefault(name, []).extend((k, k.upper(), "other"))
+                elif k is None:
+                    nones.update(names)
+        elif isinstance(n, ast.Call) and len(n.args) == 1 and isinstance(n.args[0], ast.Name) and isinstance(n.func, ast.Name) \
+                and n.func.id in ("len", "sum", "sorted", "any", "all", "max", "min", "list", "set"):
+            lists.add(n.args[0].id)
+        elif isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name):
+            lists.add(n.value.id)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name):
+            strings.setdefault(n.func.value.id, []).extend(("Paid", "a b "))
+    choices, place = [], 0
+    for name, default in params.items():
+        w = set(words(name))
+        if name in strings:
+            own = strings[name]
+        elif name in lists:
+            own = [[1, 2, 3], [2, 1, 2], []]
+        elif default and isinstance(default[0], bool) or name.startswith(("is_", "has_", "use_", "should_")):
+            own = [False, True]
+        elif w & _RATIO:
+            own = [0.25, 0.5, 0, 1]
+        else:
+            own = [[100, 10, 1, 0, -1], [5, 2, 0, 1, -1], [2, 3, 1, 0, 4]][min(place, 2)] + numbers[:9]
+            place += 1
+        own = ([default[0]] if default else []) + own + ([None] if name in nones else [])
+        choices.append([v for i, v in enumerate(own) if not any(type(v) is type(u) and v == u for u in own[:i])])
+    for k in range(5):
+        yield dict(zip(params, (own[k % len(own)] for own in choices)))
+    # Nearest to the plain values first, so that no single parameter uses up the whole budget.
+    order = sorted(itertools.islice(itertools.product(*(range(min(len(own), 9)) for own in choices)), 6000), key=lambda t: (sum(t), t))
+    for t in order[:160]:
+        yield dict(zip(params, (own[k] for own, k in zip(choices, t))))
+
+
+def _first_difference(both, inputs, synthetic=True):
+    """(the plainest input that gives two different results, how many inputs could be worked out at all)."""
+    found, worked = None, 0
+    for env in inputs:
+        try:
+            before, after = both(env)
+            worked += 1
+            if before == after or isinstance(before, set) or isinstance(after, set):
+                continue
+            parts = _shown((*env.values(), before, after))
+        except (ArithmeticError, LookupError, TypeError, ValueError, RecursionError):
             continue
+        if not parts:
+            continue
+        example = {"inputs": dict(zip(env, parts)), "before": parts[-2], "after": parts[-1], "synthetic": synthetic}
+        if max(len(p) for p in parts) <= 12:   # not 110.00000000000001 when a rounder number shows it too
+            return example, worked
+        found = found or example
+    return found, worked
+
+
+def _function_result(fn, env: dict):
+    """What a small function returns: assignments to plain names, `if`, and `return`. Anything else is not worked out."""
+    import ast
+    env = dict(env)
+
+    def run(body):   # (did it return, what)
+        for st in body:
+            if isinstance(st, ast.Return):
+                return True, None if st.value is None else _example_value(st.value, env)
+            if isinstance(st, ast.If):
+                done = run(st.body if _example_value(st.test, env) else st.orelse)
+                if done[0]:
+                    return done
+            elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                env[st.targets[0].id] = _example_value(st.value, env)
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+                env[st.target.id] = _example_value(st.value, env)
+            elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name):
+                env[st.target.id] = _example_value(ast.BinOp(ast.Name(st.target.id), st.op, st.value), env)
+            elif not (isinstance(st, ast.Pass) or isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant)):
+                raise ValueError
+        return False, None
+
+    return run(fn.body)[1]
+
+
+def _py_functions(lines: list, changed: str, only=None) -> dict:
+    """{(names around it, name): (parsed function, its lines)} for each function with a changed line."""
+    import ast
+    import textwrap
+    out, stack = {}, []
+    for n, l in enumerate(lines):
+        t = l.text
+        if not t.strip() or is_comment(t) or t.lstrip()[0] in ")}]":
+            continue
+        depth = _indent(t)
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        m = re.match(r"\s*(def|class|async\s+def)\s+(\w+)", t)
+        if not m:
+            continue
+        stack.append((depth, m.group(2)))
+        if m.group(1) != "def":
+            continue
+        end = n + 1
+        while end < len(lines) and end - n <= 150 and (not lines[end].text.strip() or _indent(lines[end].text) > depth
+                                                       or lines[end].text.lstrip()[0] in ")}]"):
+            end += 1
+        body = lines[n:end]
+        if end - n > 150 or not any(x.sign == changed for x in body) or only is not None and tuple(x for _, x in stack) not in only:
+            continue
+        try:
+            fn = _py_tree(textwrap.dedent("\n".join(x.text for x in body))).body[0]
+        except (ValueError, SyntaxError, RecursionError, IndexError):
+            continue
+        plain = all(isinstance(d, ast.Name) and d.id in ("staticmethod", "classmethod") for d in fn.decorator_list) \
+            if isinstance(fn, ast.FunctionDef) else False
+        if plain and not (fn.args.vararg or fn.args.kwarg or fn.args.posonlyargs) and sum(1 for _ in ast.walk(fn)) <= 400:
+            out[tuple(name for _, name in stack)] = (fn, body)
+    return out
+
+
+def _py_params(fn) -> dict:
+    """{parameter: (default,) or None}, without the instance a method is called on."""
+    import ast
+    a = fn.args
+    pairs = list(zip([x.arg for x in a.args], [None] * (len(a.args) - len(a.defaults)) + list(a.defaults)))
+    pairs += list(zip([x.arg for x in a.kwonlyargs], a.kw_defaults))
+    out = {}
+    for name, default in pairs:
+        try:
+            out[name] = None if default is None else (ast.literal_eval(default),)
+        except (ValueError, SyntaxError, TypeError, RecursionError):
+            out[name] = None
+    if pairs and pairs[0][0] in ("self", "cls"):
+        out.pop(pairs[0][0])
+    return out
+
+
+def _literal_call(text: str, name: str, params: dict):
+    """The arguments of the first call to `name` in `text`, when all of them are literals: {parameter: value}."""
+    import ast
+    m = re.search(r"(?<!\w)" + re.escape(name) + r"\(", text)
+    if not m:
+        return None
+    depth, end = 0, None
+    for k in range(m.end() - 1, min(len(text), m.end() + 400)):
+        depth += (text[k] in "([{") - (text[k] in ")]}")
+        if not depth:
+            end = k + 1
+            break
+    try:
+        call = _py_tree("f" + text[m.end() - 1:end], mode="eval").body if end else None
+        given = [ast.literal_eval(a) for a in call.args]
+        named = {k.arg: ast.literal_eval(k.value) for k in call.keywords}
+    except (ValueError, SyntaxError, TypeError, AttributeError, RecursionError):
+        return None
+    if len(given) > len(params) or not set(named) <= set(params):
+        return None
+    env = {**dict(zip(params, given)), **named}
+    env.update({p: d[0] for p, d in params.items() if p not in env and d})
+    return {p: env[p] for p in params} if set(env) == set(params) else None
+
+
+_BUILTINS_USED = r"round|sum|len|all|any|sorted|list|set|max|min|abs|dict"
+_SHADOWED = _Pattern(rf"^\s*(?:async\s+)?(?:def|class)\s+({_BUILTINS_USED})\b|^\s*(?:from\s+\S+\s+)?import\b.*\b({_BUILTINS_USED})\b|"
+                     rf"^({_BUILTINS_USED})\s*=(?!=)")
+
+
+def _without_strings(fn) -> str:
+    import ast
+    return re.sub(r"""Constant\(value=(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")""", "Constant(value=''", ast.dump(fn))
+
+
+def _python_examples(c: Change, f: FileDiff, spend):
+    """Changed functions of one file: {(names around it, name): (example or None, were enough inputs worked out,
+    its removed and added lines, the test it was taken from)}."""
+    whole = (c.refetch(f.path) if c.refetch and f.status == "modified" else None) or f
+    old, new = ([l for h in whole.hunks for l in h if l.sign in (" ", sign)] for sign in "-+")
+    if len(old) > 20_000 or len(new) > 20_000 or not any("def " in l.text for l in new):
+        return {}
+    before, after = _py_functions(old, "-"), _py_functions(new, "+")
+    # A function whose lines were only added to, or only taken from, has changes on one side.
+    if after.keys() - before.keys():
+        before.update(_py_functions(old, " ", after.keys() - before.keys()))
+    if before.keys() - after.keys():
+        after.update(_py_functions(new, " ", before.keys() - after.keys()))
+    import ast
+    out = {}
+    tests = [(g.path, l) for g in c.files if g.path.endswith(".py") and is_test(g.path) and g.status != "deleted"
+             for h in g.hunks for l in h if l.sign != "-" and any(x.sign != " " for x in h)]
+    for key in before.keys() & after.keys():
+        (a, a_lines), (b, b_lines) = before[key], after[key]
+        if ast.dump(a) == ast.dump(b):
+            continue
+        # Only wording differs: a new label is no calculation, and only a test says which result was expected.
+        wording = _without_strings(a) == _without_strings(b)
+        if not spend():
+            break
+        params, nodes = _py_params(b), list(ast.walk(a)) + list(ast.walk(b))
+        gone, come = [l for l in a_lines if l.sign == "-"], [l for l in b_lines if l.sign == "+"]
+        result, source, enough = None, None, False
+        if list(params) == list(_py_params(a)) and not any(_credential_spans(l.text) for l in gone + come):
+            both = lambda env: (_function_result(a, env), _function_result(b, env))
+            # What a test in this same change calls it with says more than anything made up here.
+            rewrites = [(r["file"], r["line"], r["call"]) for r in _rewrites(c)]
+            for path, line, text in rewrites + [(p, l, l.text) for p, l in tests]:
+                env = _literal_call(text, key[-1], params)
+                if env is None:
+                    continue
+                result, _ = _first_difference(both, [env], synthetic=False)
+                if result:
+                    source = (path, line)
+                    break
+            if not result and params and not wording:
+                result, worked = _first_difference(both, _input_sets(params, nodes))
+                enough = worked >= 3
+        out[key] = (result, enough, gone, come, source)
+    return out
+
+
+def d_behaviour(c: Change):
+    """What changed Python code gives for the same input, before and after. Never by running it: a small set of
+    operations is worked out from the parsed source, and anything outside that set is skipped."""
+    budget = {"statements": 128, "functions": 128}
+
+    def spend(what):
+        if not budget[what]:
+            c.behaviour_limited = True
+            return False
+        budget[what] -= 1
+        return True
+
+    def titled(role, name=""):
+        return ("Condition changed" if role in ("if", "elif", "while") else "Return value changed" if role == "return" else
+                f"Result changed: `{name}()`" if name else f"Calculation changed for {role}")
+
+    files = [f for f in c.files if f.path.endswith(".py") and is_app_code(f.path)]
+    if c.prefetch and len(files) > 1:
+        c.prefetch([f.path for f in files if f.status == "modified"])
+    for f in files:
+        shadowed = {g for h in f.hunks for l in h if (m := _SHADOWED.search(l.text)) for g in m.groups() if g}
+        shadowed = shadowed and re.compile(r"(?<![\w.])(?:" + "|".join(shadowed) + r")\s*\(")
+        safe = lambda lines: not (shadowed and any(shadowed.search(l.text) for l in lines))
+        functions = _python_examples(c, f, lambda: spend("functions")) if any(l.sign != " " for h in f.hunks for l in h) else {}
+        owner = {side: key for key, (_, _, gone, come, _) in functions.items()
+                 for side in [("-", l.old) for l in gone] + [("+", l.new) for l in come]}
+        told = set()   # functions whose changed result is already shown
         for h in f.hunks:
             for i, old in enumerate(h[:-1]):
                 new = h[i + 1]
@@ -2718,19 +3019,59 @@ def d_behaviour(c: Change):
                     continue
                 if norm(old.text) in c.added_norm or norm(new.text) in c.removed_norm:
                     continue
-                if not budget:
-                    c.behaviour_limited = True
-                    return
-                budget -= 1
-                example = _behaviour_example(old.text, new.text)
-                if example:
-                    role = example["role"]
-                    title = ("Condition changed" if role in ("if", "elif", "while") else
-                             "Return value changed" if role == "return" else f"Calculation changed for {role}")
-                    yield Finding("behaviour-changed", title, f.path, new.new, new.text, example=example,
-                                  previous=old.text, short=title,
-                                  why="Synthetic input with Python built-ins. Check whether this input is valid "
-                                      "and add a test for the intended result.")
+                if not spend("statements"):
+                    break
+                if not safe([old, new]):
+                    continue
+                key, was = owner.get(("+", new.new)), owner.get(("-", old.old))
+                if key != was:   # two functions that end up next to each other in the diff
+                    if key and was or not key and was in functions:
+                        continue
+                result, enough, _, _, source = functions.get(key, (None, False, None, None, None))
+                example = None if source else _behaviour_example(old.text, new.text)
+                if not example or "inputs" in example:   # one statement of several inputs: the whole function says more
+                    if key in told:
+                        continue
+                    if result:
+                        role = re.match(r"\s*(return|if|elif)\b", new.text)
+                        example = {**result, "role": role.group(1) if role else "function"}
+                    elif not example or enough:
+                        continue   # one step differs, and the function still gives the same results
+                told.add(key)
+                role = example["role"]
+                x = _behaviour_finding(f, old, new, example, titled("" if role == "function" else role, key[-1] if key else ""), source)
+                _link_test(c, x, key)
+                yield x
+        for key, (result, _, gone, come, source) in functions.items():
+            old, new = (next((l for l in side if _is_code_line(l)), None) for side in (gone, come))
+            if result and key not in told and safe(gone + come) and (old or new):
+                x = _behaviour_finding(f, old, new, {**result, "role": "function"}, titled("", key[-1]), source)
+                _link_test(c, x, key)
+                yield x
+
+
+def _behaviour_finding(f, old, new, example, title, source):
+    line = new or old
+    why = "Synthetic input with Python built-ins. Check whether this input is valid and add a test for the intended result."
+    if source:
+        why = (f"The input is the one used in {source[0]}:{source[1].no}; the results were worked out without running the code. "
+               "Check that the new one is intended.")
+    return Finding("behaviour-changed", title, f.path, line.no, line.text, sign=line.sign, example=example,
+                   previous=old.text if old and new else "", short=title, why=why)
+
+
+def _link_test(c: Change, x, key):
+    """A result that changed, and a test edited to expect another one: together they say more than either alone."""
+    name = key[-1] if key else ""
+    for r in _rewrites(c):
+        if name not in r["calls"]:
+            continue
+        x.kind = "result-and-test-changed"
+        x.score, _, x.why = KINDS[x.kind]
+        x.title = f"The result of `{name}()` and the test that checks it changed together"
+        x.short = f"`{name}()`"
+        x.example = {**x.example, "test": {"file": r["file"], "line": r["line"].no, "before": _redact(r["was"]), "after": _redact(r["now"])}}
+        return
 
 
 def d_values(c: Change):
@@ -2944,29 +3285,104 @@ def _skips_of(path: str, lines: list) -> dict:
     return out
 
 
-def _dropped_names(c: Change) -> set:
-    """What production code declared before this change and no longer mentions: a test of it has nothing left to test."""
-    gone = set()
+def _production_sides(c: Change):
+    """(lines removed from production code, all of its lines after the change) over the files this change touches."""
+    gone, left = [], []
     for f in c.files:
         if not is_app_code(f.path) or f.status == "renamed" and not f.hunks:
             continue
-        lines = [l for l in _side(c, f, "-")]
-        if f.path.endswith(".rs"):
-            src, pos, inside = "\n".join(l.text for l in lines), 0, set()
-            spans = _rust_test_spans(src, whole=True) if "cfg" in src else []
-            for l in lines:
-                if any(a <= pos + len(l.text) - len(l.text.lstrip()) < b for a, b in spans):
-                    inside.add(id(l))
-                pos += len(l.text) + 1
-            lines = [l for l in lines if id(l) not in inside]
-        for l in lines:
-            if l.sign == "-" and not is_comment(l.text):
-                code = _bare_code(l.text)
-                gone.update(_DECL_NAME.findall(code))
-                gone.update(re.findall(r"\b(?:const|let|var|struct|enum|trait|type|interface|static)\s+(?:mut\s+)?(\w+)", code))
-                gone.update(re.findall(r"(?:^\s*|[{,(]\s*|\.)([A-Za-z_]\w*)\s*(?::(?!:)|=(?!=))", code))
-    here = set(re.findall(r"\w+", c.added_code))
-    return {w for w in gone if len(w) >= 3 and w not in here and w not in _LANG_WORDS}
+        for sign, out in (("-", gone), ("+", left)):
+            if sign == "+" and f.status == "deleted":
+                continue
+            lines = _side(c, f, sign)
+            if f.path.endswith(".rs"):
+                src, pos, inside = "\n".join(l.text for l in lines), 0, set()
+                spans = _rust_test_spans(src, whole=True) if "cfg" in src else []
+                for l in lines:
+                    if any(a <= pos + len(l.text) - len(l.text.lstrip()) < b for a, b in spans):
+                        inside.add(id(l))
+                    pos += len(l.text) + 1
+                lines = [l for l in lines if id(l) not in inside]
+            out += [l.text for l in lines if (sign == "+" or l.sign == "-") and not is_comment(l.text)]
+    return gone, left
+
+
+def _dropped_names(c: Change) -> set:
+    """What production code declared before this change and no longer has: a test of it has nothing left to test."""
+    gone, left = _production_sides(c)
+    strong = lambda code: set(_DECL_NAME.findall(code)) | set(
+        re.findall(r"\b(?:const|let|var|struct|enum|trait|type|interface|static)\s+(?:mut\s+)?(\w+)", code))
+    # Settings, parameters, fields and constants. A local variable is nothing a test can test.
+    weak = lambda code: set(re.findall(r"(?:^|^\s+(?=[A-Z_]+\b)|[{,(]\s*|\.)([A-Za-z_]\w*)\s*=(?!=)|", code)) | set(
+        re.findall(r"(?:^\s*|[{,(]\s*)([A-Za-z_]\w*)\s*:(?!:)", code))
+    here = set(re.findall(r"\w+", c.added_code)) | {w for t in left for w in re.findall(r"\w+", _bare_code(t))}
+    declared = {w for t in left for w in strong(_bare_code(t))}
+    out = {w for t in gone for w in strong(_bare_code(t))} - declared
+    # A function can go while its name lives on elsewhere: `get_terminal_size` was removed, `shutil.get_terminal_size` stays.
+    out = {w for w in out if w not in here or re.search(r"(?<!\w)" + re.escape(w) + r"\s*\(", c.removed_text)
+           and not any(re.search(r"(?<![\w.])" + re.escape(w) + r"\s*\(", t) for t in left)}
+    out |= {w for t in gone for w in weak(_bare_code(t))} - here
+    return {w for w in out if len(w) >= 3 and w not in _LANG_WORDS}
+
+
+def _dropped_messages(c: Change, dropped: set) -> str:
+    """Text and flags that stood in a function this change deleted, and are nowhere in the code around it now. A message
+    that went from a function which stays is a check that was removed, and its test is exactly what is missed."""
+    gone, kept = [], norm(" ".join(m.group(0)[1:-1] for t in _production_sides(c)[1] for m in _STR_LITERAL.finditer(t)))
+    for f in c.files:
+        if not is_app_code(f.path):
+            continue
+        for h in f.hunks:
+            level = None
+            for l in h:
+                if l.sign == " " and l.text.strip() or l.sign == "+":
+                    level = None if l.sign == " " else level
+                    continue
+                if not l.text.strip():
+                    continue
+                if level is not None and _indent(l.text) <= level and l.text.lstrip()[0] not in ")}]":
+                    level = None
+                if level is None and set(_DECL_NAME.findall(_bare_code(l.text))) & dropped:
+                    level = _indent(l.text)
+                if level is not None:
+                    gone += [norm(m.group(0)[1:-1]) for m in _STR_LITERAL.finditer(l.text)]
+    return "\0".join(x for x in gone if len(x) >= 6 and x not in kept)
+
+
+def _tests_what_went(c: Change, body: list, messages: str) -> bool:
+    """Does this test check a message or a flag that this same change took out of production code?"""
+    if not messages:
+        return False
+    return any(len(x := norm(m.group(0)[1:-1])) >= 6 and re.search(r"[A-Za-z]{3}", x) and re.search(r"[\s\-_]", x) and x in messages
+               for l in body[1:] for m in _STR_LITERAL.finditer(l.text))
+
+
+_SAYS_REMOVED = _Pattern(r"(?i)\b(?:remov|drop|delet|retir|eliminat|get rid of|rip out)\w*\s+(.+)")
+_ASKS_REMOVAL = _Pattern(r"(?i)\b(?:remov(?:e|ing)|drop(?:ping)?|delet(?:e|ing)|retir(?:e|ing)|eliminat(?:e|ing)|get(?:ting)? rid of|rip(?:ping)? out)\s+(.+)")
+_REMOVED_FILLER = {"the", "all", "any", "old", "legacy", "deprecated", "support", "for", "feature", "features", "option", "options",
+                   "and", "its", "their", "with", "from", "this", "that", "code", "unused", "obsolete", "test", "tests", "style",
+                   "function", "functions", "method", "methods", "flag", "class", "parameter", "argument", "handling", "removed"}
+
+
+def _named_as_removed(text: str, about: set, said=_SAYS_REMOVED) -> str:
+    """The words of `text` that ask for something to be removed, when that something is what `about` names."""
+    for sentence in _whole_sentences(text):
+        for clause in re.split(r"[,;]|\bbut\b", sentence):
+            m = said.search(clause)
+            if not m or _NEG_BEFORE.search(clause[:m.start()].lower()):
+                continue
+            thing = {_noun_base(w) for w in words(re.split(r"\b(?:from|in|because|so|when|instead)\b", m.group(1))[0])
+                     if len(w) >= 3 and w not in _REMOVED_FILLER}
+            if thing and thing <= about:
+                return clause.strip()
+    return ""
+
+
+def _whole_sentences(text: str) -> list:
+    """Sentences that say what to do: questions and conditions left out."""
+    text = re.sub(r"(?<![.!?:;\n])\n(?=[ \t]*[a-z(])", " ", text)   # a line wrapped in the middle of a sentence
+    return [x.strip() for x in re.split(r"(?<=[.!?;])\s+|\n+", text)
+            if x.strip() and not x.rstrip().endswith("?") and not re.search(r"(?i)\b(?:if|unless|until|maybe|perhaps)\b", x)]
 
 
 def d_tests(c: Change):
@@ -2981,7 +3397,7 @@ def d_tests(c: Change):
         old = [] if f.status == "added" else _side(c, f, "-")
         new = [] if f.status == "deleted" else _side(c, f, "+")
         sides[f.path] = (f, _tests_of(f.path, old), _tests_of(f.path, new), _skips_of(f.path, old), _skips_of(f.path, new))
-    dropped = None
+    dropped = messages = None
     fresh = [body if name not in was else [body[0], *(l for l in body[1:] if l.sign == "+")]
              for _, was, now, *_ in sides.values() for name, body in now.items()]
     fresh_words = [{w for l in body[1:] for w in _assert_idents(l.text)} for body in fresh]
@@ -3027,9 +3443,18 @@ def d_tests(c: Change):
                 covered = any(len(named(name) & named(x)) >= 0.5 * min(len(named(name)), len(named(x))) >= 1
                               for x in now if x not in was) or bool(mine) and any(len(mine & words) >= 0.6 * len(mine) for words in fresh_words)
                 about = {w for l in body[1:] for w in re.findall(r"\w+", _bare_code(l.text))}
+                messages = _dropped_messages(c, dropped) if messages is None else messages
+                went = bool(about & dropped) or _tests_what_went(c, body, messages)
+                if not went and dropped and not covered:
+                    # The commit's own title can explain a removed test only when production code lost the same thing:
+                    # whoever deletes a test writes the title too.
+                    theme = {_noun_base(w) for w in words(name)}
+                    lost_words = {_noun_base(w) for d in dropped for w in words(d)}
+                    title = c.log_text().strip().split("\n")[0]
+                    went = bool(_named_as_removed(title, theme & lost_words))
                 flagged = True
                 yield Finding("test-removed", f"Removed test: {clip(name, 56)}", path, head.old, head.text, sign="-",
-                              short=f"'{clip(name, 30)}'", subjects=(name,), score=30 if covered or about & dropped else -1)
+                              short=f"'{clip(name, 30)}'", subjects=(name,), score=30 if covered or went else -1)
                 continue
             after = now[name]
             lost = [l for l in body if l.sign == "-" and _asserts(path, l.text) and not is_comment(l.text) and norm(l.text) not in c.added_norm]
@@ -3213,6 +3638,398 @@ def d_assertions(c: Change):
                     if s == 0 and n not in done:
                         yield Finding("test-weakened", f"Assertion that can't fail: `{clip(a.text, 50)}`", f.path,
                                       a.new, a.text, short=f"`{clip(a.text, 30)}`", subjects=(test,) if test else ())
+
+
+# ── expected results edited in an existing test ─────────────────────────────
+# A test edited to expect whatever the code returns now still passes, whoever is right. Assertions are compared as whole
+# statements, test by test, so one written over several lines counts too. Reported: the same question with another answer.
+
+_X_TOKEN = re.compile(
+    r"""(?P<s>(?:[bBrRuUfF]{1,2}(?=["'`]))?(?:"{3}(?:\\.|[^\\])*?"{3}|'{3}(?:\\.|[^\\])*?'{3}|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`))"""
+    r"""|(?P<n>\d\w*(?:\.\d\w*)?(?:(?<=[eE])[-+]\d+)?)|(?P<i>[A-Za-z_$][\w$]*(?:!(?=[(\[{]))?)"""
+    r"""|(?P<o>===|!==|==|!=|<=|>=|=>|->|:=|::|&&|\|\||<<|>>|\*\*|//|\.\.\.|\S)""", re.S)
+_X_LITERAL = {"None", "True", "False", "true", "false", "null", "nil", "undefined", "NaN", "Some", "Ok", "Err", "vec!", "set",
+              "frozenset", "String", "from", "to_string", "Decimal", "Infinity"}
+_X_FLIP = {"==": "!=", "!=": "==", "in": "not in", "not in": "in", "<": ">=", ">=": "<", ">": "<=", "<=": ">", "true": "false",
+           "false": "true"}
+_X_MIRROR = {"==": "==", "!=": "!=", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
+_X_CALLS = {**dict.fromkeys(("equal", "equals", "strictequal", "deepequal", "deepstrictequal", "equalvalues", "exactly", "is", "listequal",
+                             "dictequal", "tupleequal", "setequal", "countequal", "sequenceequal", "multilineequal", "almostequal",
+                             "almostequals", "indelta", "jsoneq", "elementsmatch", "eq!"), "=="),
+            **dict.fromkeys(("notequal", "notequals", "notstrictequal", "notdeepequal", "isnot", "notalmostequal", "ne!"), "!="),
+            "in": "in", "notin": "not in", "contains": "in", "notcontains": "not in", "greater": ">", "greaterequal": ">=",
+            "less": "<", "lessequal": "<=", "greaterorequal": ">=", "lessorequal": "<=", "len": "length",
+            "true": "true", "ok": "true", "!": "true", "false": "false", "isnone": "== None", "isnotnone": "!= None",
+            "nil": "== None", "notnil": "!= None", "null": "== None", "notnull": "!= None"}
+_X_JS = {**dict.fromkeys(("toBe", "toEqual", "toStrictEqual", "toBeCloseTo", "equal", "equals", "eql", "eq"), "=="),
+         "toBeNull": "== null", "toBeUndefined": "== undefined", "toBeTruthy": "true", "toBeFalsy": "false", "toBeGreaterThan": ">",
+         "toBeGreaterThanOrEqual": ">=", "toBeLessThan": "<", "toBeLessThanOrEqual": "<=", "toContain": "in", "toHaveLength": "length"}
+_X_START = _Pattern(r"\bassert|\bexpect\s*\(|\brequire\.\w+\(|^\s*if\b.*[!=]=")
+_GO_FAILS = _Pattern(r"\bt\.(?:Error|Fatal)")
+
+
+def _x_tokens(text: str) -> tuple:
+    out = []
+    for m in _X_TOKEN.finditer(text):
+        kind, t = m.lastgroup, m.group(0)
+        if kind == "s":   # the same string in other quotes is the same string
+            head = re.match(r"[A-Za-z]*", t).group(0)
+            body = t[len(head):]
+            q = 3 if len(body) >= 6 and body[:3] in ('"""', "\'\'\'") else 1
+            t = head.lower().replace("u", "") + '"' + re.sub(r"""\\(["'])""", r"\1", body[q:-q]) + '"'
+            if out and out[-1][0] == "s" and t[0] == '"' == out[-1][1][0]:
+                t = out.pop()[1][:-1] + t[1:]   # "a" "b" is "ab"
+        elif kind == "i" and t == "format" and len(out) > 1 and out[-1] == ("o", ".") and out[-2][0] == "s":
+            fields = re.findall(r"\{(\d*)\}", out[-2][1])
+            if fields == [str(k) for k in range(len(fields))]:   # "{0} {1}" is "{} {}"
+                out[-2] = ("s", re.sub(r"\{\d+\}", "{}", out[-2][1]))
+        elif kind == "n":
+            t = re.sub(r"_|(?<=\d)(?:[iu](?:8|16|32|64|128|size)|f32|f64)$", "", t)
+            t = re.sub(r"^(\d+)\.0*$", r"\1", t)
+        elif out and t in ")]}" and out[-1] == ("o", ","):
+            out.pop()   # a trailing comma
+        out.append((kind, t))
+    return tuple(out)
+
+
+def _x_split(toks: tuple, at: set) -> list:
+    """Cut at these operators or words, outside every bracket: [part, separator, part, ...]."""
+    out, cur, depth = [], [], 0
+    for t in toks:
+        if t[0] == "o":
+            depth += (t[1] in "([{") - (t[1] in ")]}")
+        if not depth and t[0] != "s" and t[1] in at:
+            out += [tuple(cur), t[1]]
+            cur = []
+        else:
+            cur.append(t)
+    return out + [tuple(cur)]
+
+
+def _x_args(toks: tuple, i: int):
+    """(the arguments of the call whose bracket opens at i, where it ends)."""
+    depth = 0
+    for j in range(i, len(toks)):
+        if toks[j][0] == "o":
+            depth += (toks[j][1] in "([{") - (toks[j][1] in ")]}")
+            if not depth:
+                return [p for p in _x_split(toks[i + 1:j], {","})[::2] if p], j + 1
+    return None, len(toks)
+
+
+def _x_literal(toks: tuple) -> bool:
+    """Only written-out values: strings, numbers, true, None, and lists or objects of them."""
+    return bool(toks) and all(k != "i" or t in _X_LITERAL or n + 1 < len(toks) and toks[n + 1] == ("o", ":") for n, (k, t) in enumerate(toks))
+
+
+def _x_plain(toks: tuple) -> tuple:
+    """`pytest.approx(1.5, abs=…)` expects 1.5; how close is the tolerance check's business."""
+    while toks and toks[0] == ("o", "("):   # parentheses that only wrap a long line
+        args, end = _x_args(toks, 0)
+        if end != len(toks) or not args or len(args) != 1 or toks[-2] == ("o", ","):
+            break
+        toks = args[0]
+    for n, t in enumerate(toks[:4]):
+        if t in (("i", "approx"), ("i", "closeTo")) and n + 1 < len(toks):
+            args, _ = _x_args(toks, n + 1)
+            return args[0] if args else toks
+    return toks
+
+
+def _x_compare(toks: tuple):
+    """(operator, what is asked about, the answer) for a condition."""
+    while toks and toks[0] == ("o", "("):
+        args, end = _x_args(toks, 0)
+        if end != len(toks) or not args or len(args) != 1:
+            break
+        toks = args[0]
+    if not toks or len(_x_split(toks, {"and", "or", "&&", "||", "if"})) > 1:
+        return ("true", toks, ())
+    if toks[0] in (("i", "not"), ("o", "!")):
+        op, a, e = _x_compare(toks[1:])
+        return (_X_FLIP.get(op, "not " + op), a, e)
+    generic = ("o", "::") in toks   # `Vec::<u32>` is no comparison
+    cut = _x_split(toks, {"==", "===", "!=", "!==", "in", "is"} | (set() if generic else {"<", ">", "<=", ">="}))
+    if len(cut) != 3:
+        return ("true", toks, ())
+    a, op, e = cut
+    if op == "in" and a and a[-1] == ("i", "not"):
+        a, op = a[:-1], "not in"
+    if op == "is":
+        op, e = ("!=", e[1:]) if e and e[0] == ("i", "not") else ("==", e)
+    op = {"===": "==", "!==": "!="}.get(op, op)
+    if op in ("in", "not in"):
+        return (op, e, a)
+    if _x_literal(a) and not _x_literal(e):
+        a, e, op = e, a, _X_MIRROR[op]
+    if op == "==" and e in ((("i", "True"),), (("i", "true"),)):
+        return ("true", a, ())
+    if op == "==" and e in ((("i", "False"),), (("i", "false"),)):
+        return ("false", a, ())
+    return (op, a, _x_plain(e))
+
+
+def _x_claim(path: str, text: str, following: str):
+    """What one assertion says: (operator, what is asked about, the answer), or None when it is not one this reads."""
+    toks = _x_tokens(text)
+    if not toks:
+        return None
+    if path.endswith(".py") and toks[0] == ("i", "assert"):
+        return _x_compare(_x_split(toks[1:], {","})[0])
+    if path.endswith(".go") and toks[0] == ("i", "if"):   # Go tests say what must not be: `if got != 3 { t.Errorf(`
+        if not _GO_FAILS.search(following):
+            return None
+        parts = _x_split(toks[1:-1] if toks[-1] == ("o", "{") else toks[1:], {";"})
+        op, a, e = _x_compare(parts[-1])
+        return (_X_FLIP[op], sum(parts[:-1:2], ()) + a, e) if op in ("==", "!=") else None
+    for n, (kind, t) in enumerate(toks):
+        if kind != "i":
+            continue
+        nxt = toks[n + 1] if n + 1 < len(toks) else None
+        if t == "expect" and nxt == ("o", "("):
+            args, k = _x_args(toks, n + 1)
+            if not args or k >= len(toks):
+                return None
+            flip, name = False, ""
+            while k < len(toks) and toks[k] != ("o", "("):
+                if toks[k] == ("i", "not"):
+                    flip = True
+                elif toks[k][0] == "i":
+                    name = toks[k][1]
+                elif toks[k] != ("o", "."):
+                    return None
+                k += 1
+            want, _ = _x_args(toks, k) if k < len(toks) else (None, 0)
+            if want is None and k < len(toks) or not name:
+                return None
+            op, e = _X_JS.get(name, name), (want or [()])[0]
+            if op.startswith("== "):
+                op, e = "==", (("i", op[3:]),)
+            elif op == "==":
+                op, _, e = _x_compare((("i", "x"), ("o", "=="), *e)) if e else (op, (), e)
+            return (_X_FLIP.get(op, "not " + op) if flip else op, args[0], e)
+        m = re.match(r"(?:debug_)?assert_?(.*)$", t)
+        if not m and t != "require":
+            continue
+        name, k = m.group(1) if m else "", n + 1
+        if not name and nxt == ("o", ".") and n + 2 < len(toks):
+            name, k = toks[n + 2][1], n + 3
+        if k >= len(toks) or toks[k] != ("o", "("):
+            return None
+        args, _ = _x_args(toks, k)
+        if args and args[0] in ((("i", "t"),), (("i", "self"),)):
+            args = args[1:]
+        if not args:
+            return None
+        op = _X_CALLS.get((name or "!").lower())
+        if op is None:   # `mock.assert_called_with(100)`
+            who = toks[:n - 1] if n > 1 and toks[n - 1] == ("o", ".") else ()
+            return (t, who, sum(args, ())) if re.match(r"(?:called|any_call|awaited|has_calls)", name) and who and who != (("i", "self"),) else None
+        if op in ("true", "false"):
+            got = _x_compare(args[0])
+            return got if op == "true" else (_X_FLIP.get(got[0], "not " + got[0]), *got[1:])
+        if op.endswith("None"):
+            return (op[:2], args[0], (("i", "None"),))
+        if len(args) < 2:
+            return None
+        a, e = args[:2]
+        if op in ("in", "not in") and name.lower() in ("in", "notin"):
+            a, e = e, a
+        calls = lambda x: any(p[0] == "i" and q == ("o", "(") for p, q in zip(x, x[1:]))
+        looked_up = lambda x: len(x) > 2 and x[0][0] == "i" and x[-1] == ("o", "]") and not any(t in "+-*/%" for k, t in x if k == "o")
+        if op in _X_MIRROR and (_x_literal(a) and not _x_literal(e) or not _x_literal(e) and calls(e) and not calls(a)
+                                or len(a) == 1 and looked_up(e)):
+            a, e, op = e, a, _X_MIRROR[op]
+        if op == "==" and e and e[0][1].lower() in ("true", "false") and len(e) == 1:
+            return (e[0][1].lower(), a, ())
+        return (op, a, _x_plain(e))
+    return None
+
+
+def _x_statements(lines: list) -> list:
+    """The body of a test as whole statements: [(text, lines)]. A block's opening line is a statement of its own."""
+    out, cur, text, depth, value = [], [], "", [0, 0], False
+    for n, l in enumerate(lines):
+        t = _strip_trailing_comment(l.text).strip()
+        if not cur and t[:1] in ("}", ")", "]"):
+            t = t.lstrip("})];, ")
+        if not t:
+            continue
+        cur.append(l)
+        goes_on = t.endswith("\\")
+        t = t.rstrip("\\").rstrip() if goes_on else t
+        text += ("\n" if text else "") + t
+        bare = _bare_code(t)
+        depth[0] += sum(map(bare.count, "([")) - sum(map(bare.count, ")]"))
+        depth[1] += bare.count("{") - bare.count("}")
+        block = re.search(r"(?:=>|->.*|\)|\|)\s*\{$", bare)   # the start of a callback or a body, even inside a call
+        value = value or bool(re.search(r"(?<![=<>!])=\s*(?:[\w:<>!]+\s*)?\{$", bare))
+        if not block and len(cur) < 60 and (goes_on or depth[0] > 0 or depth[1] > 0 and value):
+            continue
+        after = next((x.text.lstrip() for x in lines[n + 1:n + 3] if x.text.strip()), "")
+        if not block and after.startswith(".") and not after.startswith("..."):
+            continue
+        out.append((text, cur))
+        cur, text, depth, value = [], "", [0, 0], False
+    return out + ([(text, cur)] if cur else [])
+
+
+_X_BIND = _Pattern(r"(?:let\s+(?:mut\s+)?|const\s+|var\s+|final\s+)?([A-Za-z_]\w*)\s*(?::\s*[\w<>\[\], &.]+?)?\s*(?::=|=(?![=>]))\s*(\S.*?);?")
+
+
+def _x_claims(path: str, body: list) -> tuple:
+    """([(operator, asked, answer, the local names it depends on, its lines)], the other statements)."""
+    claims, others, names, twice, via = [], [], {}, set(), {}
+    found = _x_statements(body)
+    for n, (text, lines) in enumerate(found):
+        claim = _x_claim(path, text, found[n + 1][0] if n + 1 < len(found) else "") if _X_START.search(text) else None
+        if claim:
+            claims.append((*claim, lines))
+            continue
+        others.append((text, lines))
+        m = _X_BIND.fullmatch(text)
+        if m:
+            twice |= {m.group(1)} & set(names)
+            names[m.group(1)] = (_x_tokens(m.group(2)), lines)
+        else:   # `with open(path) as f:`, `for row in rows:`, `code, out = run(x)`
+            m = re.match(r"(?:async\s+)?with\b.*\bas\s+(\w+)|(?:async\s+)?for\s*\(?(?:const\s+|let\s+)?(\w+)\b.*\b(?:in|of)\b|"
+                         r"(?:let\s+|const\s+)?[\[({]?\s*(\w+(?:\s*,\s*\w+)+)\s*[\])}]?\s*:?=(?!=)", text)
+            for name in re.findall(r"\w+", next(g for g in m.groups() if g)) if m else ():
+                via.setdefault(name, set()).update(t for k, t in _x_tokens(text) if k == "i")
+    names = {k: v for k, v in names.items() if k not in twice and len(v[0]) <= 60}
+
+    def fill(toks, seen):   # seen: every local name the answer is worked out from
+        for _ in range(3):
+            out = []
+            for n, t in enumerate(toks):
+                own = t[0] == "i" and t[1] in names and not (n and toks[n - 1] == ("o", "."))
+                seen |= {t[1]} if own else set()
+                out += names[t[1]][0] if own else [t]
+            if tuple(out) == toks or len(out) > 200:
+                break
+            toks = tuple(out)
+        return toks
+
+    out = []
+    for op, a, e, lines in claims:
+        want = names.get(e[0][1]) if len(e) == 1 and e[0][0] == "i" else None
+        called = {t for (k, t), nxt in zip(a, a[1:]) if k == "i" and nxt == ("o", "(")}
+        local = {t for k, t in a if k == "i"} - called - {"self", "this"}
+        asked = fill(a, local)
+        for _ in range(3):
+            local |= {t for name in local & set(via) for t in via[name]} - {"self", "this", "with", "open", "as", "for", "in", "of", "let", "const"}
+        out.append((op, asked, _x_plain(want[0]) if want else e, local, lines + (want[1] if want else [])))
+    return out, others
+
+
+def _x_changed(old: tuple, new: tuple, dropped) -> bool:
+    """Is this another answer, and not the same one written differently or a renamed variable?"""
+    if old == new:
+        return False
+    # "42" → f"{expected}": the value moved into the test's parameters, where it can be read.
+    if len(new) == 1 and re.match(r"r?fr?\"", new[0][1]) and re.search(r"\{\w+\}", new[0][1]) and not (
+            len(old) == 1 and re.match(r"r?fr?\"", old[0][1])):
+        return False
+    if _x_literal(old) and _x_literal(new):
+        return True
+    if len(old) != len(new):
+        return False
+    values = [(x, y) for x, y in zip(old, new) if x != y]
+    if any(x[0] != y[0] and "i" in (x[0], y[0]) for x, y in values):
+        return False
+    if any(x[0] != "i" for x, _ in values):
+        return True
+    # Status.OPEN → Status.CLOSED is another answer, unless the old name is gone from the code.
+    at = next(n for n, (x, y) in enumerate(zip(old, new)) if x != y)
+    return (len(values) == 1 and at >= 2 and old[at - 1][1] in (".", "::") and old[at][1][:1].isupper() and new[at][1][:1].isupper()
+            and old[at][1] not in dropped())
+
+
+def _x_say(toks: tuple) -> str:
+    out = ""
+    for n, (kind, t) in enumerate(toks):
+        last = toks[n - 1] if n else ("o", "(")
+        opens = last[1] in ("(", "[", ".", "::", "!", "&") and last[0] == "o"
+        if kind == "o" and t in ("(", "["):
+            tight = opens or last[1] in (")", "]") or last[0] == "i" and last[1] not in ("in", "and", "or", "not", "is", "if", "else")
+        elif kind == "o" and t in (")", "]", ",", ".", "::", ":", ";"):
+            tight = True
+        else:
+            tight = opens or last == ("o", "-") and (n < 2 or toks[n - 2][0] == "o" and toks[n - 2][1] not in (")", "]"))
+        out += t if tight else " " + t
+    return out
+
+
+def _rewrites(c: Change) -> list:
+    """Every expected result edited in a test that existed before: its file, test, line, and the answer before and now."""
+    if c.rewritten is not None:
+        return c.rewritten
+    import difflib
+    c.rewritten = out = []
+    files = [f for f in c.files if f.status in ("modified", "renamed") and not is_noise(f.path) and (is_test(f.path) or f.path.endswith(".rs"))
+             and any(l.sign == "-" for h in f.hunks for l in h) and any(l.sign == "+" for h in f.hunks for l in h)]
+    files = [f for f in files if is_test(f.path) or any("assert" in l.text or "#[" in l.text for h in f.hunks for l in h)]
+    if c.prefetch and len(files) > 1:
+        c.prefetch([f.path for f in files])
+    names = []
+
+    def dropped():
+        if not names:
+            names.append(_dropped_names(c))
+        return names[0]
+
+    for f in files:
+        was, now = _tests_of(f.path, _side(c, f, "-")), _tests_of(f.path, _side(c, f, "+"))
+        pairs = [(n, n) for n in was if n in now]
+        pairs += [(a, b) for a in was if a not in now for b in now if b not in was]
+        used, read = set(), {}
+        for a, b in pairs[:2000]:
+            if not (any(l.sign == "-" for l in was[a]) or any(l.sign == "+" for l in now[b])):
+                continue
+            for side, name, body in (("-", a, was[a]), ("+", b, now[b])):
+                if (side, name) not in read:
+                    # A one-line test: `it('adds', () => expect(add(1)).toBe(2));`
+                    head = body[0].text.partition("=>")[2] if re.search(r"\.[cm]?[jt]sx?$", f.path) else ""
+                    inline = [DLine(body[0].sign, head, body[0].old, body[0].new)] if "expect" in head else []
+                    read[side, name] = _x_claims(f.path, inline + body[1:])
+            (old, old_rest), (new, new_rest) = read["-", a], read["+", b]
+            keys = lambda claims: [(op, q, e) for op, q, e, *_ in claims]
+            old_keys, new_keys = keys(old), keys(new)
+            # Statements that set the test up and differ: what they touch is another question, not another answer.
+            rest = [(t, l) for t, l in old_rest if not any(norm(t) == norm(u) for u, _ in new_rest)] \
+                + [(t, l) for t, l in new_rest if not any(norm(t) == norm(u) for u, _ in old_rest)]
+            touched = [{t for k, t in _x_tokens(text) if k == "i"} for text, lines in rest if any(l.sign != " " for l in lines)]
+            for op, q, e, _, lines in old:
+                if (op, q, e) in new_keys or a != b and ("o", "(") not in q:
+                    continue
+                # Several assertions can ask the same thing: the one that reads most like the old one is its new version.
+                like = sorted(enumerate(new), key=lambda x: -difflib.SequenceMatcher(None, _x_say(e), _x_say(x[1][2])).ratio()
+                              if x[1][1] == q else 1)
+                for n, (op2, q2, e2, local, lines2) in like:
+                    if ((b, n) in used or q2 != q or (op2, q2, e2) in old_keys
+                            or not (op2 == op and _x_changed(e, e2, dropped) or op2 != op and (op2 == _X_FLIP.get(op) and (e == e2 or not e))
+                                    or op2 != op and e == e2 and {op, op2} <= {"<", "<=", ">", ">="})):
+                        continue
+                    if any(local & t for t in touched):
+                        break
+                    line = next((l for l in lines2 if l.sign == "+"), None)
+                    prev = next((l for l in lines if l.sign == "-"), None)
+                    if not line:
+                        break
+                    used.add((b, n))
+                    say = lambda o, x: _x_say(x) if op == op2 and x else f"{o} {_x_say(x)}".strip()
+                    out.append({"file": f.path, "test": b, "line": line, "previous": prev.text if prev else "", "call": _x_say(q2),
+                                "calls": {t for (k, t), nxt in zip(q2, q2[1:]) if k == "i" and nxt == ("o", "(")},
+                                "names": {t for k, t in q2 if k == "i"}, "was": say(op, e), "now": say(op2, e2)})
+                    break
+    return out
+
+
+def d_expectations(c: Change):
+    for r in _rewrites(c):
+        yield Finding("test-expectation", f"Rewritten test expectation: `{clip(r['call'], 60)}` expected {clip(r['was'], 40)}, now {clip(r['now'], 40)}",
+                      r["file"], r["line"].new, r["line"].text, short=f"`{clip(r['call'], 30)}` {clip(r['was'], 20)} → {clip(r['now'], 20)}",
+                      previous=r["previous"])
 
 
 # ── linters and compilers told to look away ─────────────────────────────────
@@ -4194,7 +5011,7 @@ def _py_guard_findings(f: FileDiff, fd: FileDiff, c: Change):
     if not added_nos or not new_lines:
         return
     try:
-        tree = ast.parse("\n".join(new_lines))
+        tree = _py_tree("\n".join(new_lines))
     except SyntaxError:
         return
     raising_defs = {
@@ -4470,7 +5287,7 @@ def d_invariants(c: Change):
 
 
 DETECTORS = [d_dependencies, d_removed_checks, d_schema, d_surface, d_security, d_env, d_defaults, d_values, d_behaviour,
-             d_errors, d_tests, d_assertions, d_silenced, d_files, d_outbound, d_ci, d_notes, d_agent_surface, d_invariants]
+             d_errors, d_tests, d_assertions, d_expectations, d_silenced, d_files, d_outbound, d_ci, d_notes, d_agent_surface, d_invariants]
 
 
 _OWNER_KEY = re.compile(r"""^\s*["']?([\w.$-]+)["']?\s*[:=]\s*(?:[{\[]\s*)?$""")
@@ -5283,6 +6100,427 @@ class Ask:
         return ""
 
 
+# ── what the ask rules out ─────────────────────────────────────────────────
+# How hard a change is to undo says nothing about whether it does the opposite of what was asked. A value the ask names
+# and the change sets to something else, or a place it says to leave alone, is settled first: always hard to undo, never
+# hidden, never clear. Only plain statements count. A question, a condition or a guess at a meaning does not.
+
+_V_NUM = r"-?\d[\d,_]*(?:\.\d+)?(?![\w.]*\.\d)"
+_V_UNIT = r"(?:\s*(ms|milliseconds?|s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|days?|kb|mb|gb|%|percent|k)\b|\s*(%))?"
+_V_NAME = r"[`'\"]?(?P<name>[A-Za-z_$][\w$]*(?:[.\-][A-Za-z_][\w$]*)*)[`'\"]?"
+_V_LINK = r"\s*(?:=|:=|:|\bto\b|\bof\b|\bat\b|\b(?:should|must) be\b)\s*"
+_V_NOUN = (r"timeout|limit|retries|attempts|delay|interval|ttl|threshold|cooldown|backoff|concurrency|workers|threads|replicas|quota|"
+           r"capacity|expiry|expiration|window|duration|size|port|cap|maximum|minimum|rate")
+_VALUE_NAMED = _Pattern(rf"(?<![\w.`'\"$]){_V_NAME}(?:\s+from\s+{_V_NUM}\w*)?{_V_LINK}"
+                        rf"(?:(?P<num>{_V_NUM}){_V_UNIT}|(?P<bool>(?i:true|false))\b|['\"`](?P<str>[^'\"`\n]{{1,40}})['\"`])")
+_VALUE_SAID = _Pattern(rf"(?i)\b(?P<name>(?:[a-z]+[ \-]){{0,2}}(?:{_V_NOUN}))(?:\s+from\s+{_V_NUM}\w*)?{_V_LINK}(?P<num>{_V_NUM}){_V_UNIT}")
+_VALUE_FIRST = _Pattern(rf"(?i)(?<![\w.])(?P<num>{_V_NUM})[ \-]?(ms|s|sec|second|min|minute|hour|day)s?[ \-](?P<name>(?:[a-z]+[ \-])?"
+                        r"(?:timeout|ttl|delay|interval|cooldown|window|expiry))\b")
+_V_VAGUE = _Pattern(r"(?i)\b(?:or|at least|at most|up to|around|about|roughly|between|rename\w*|e\.g\.?|for example|such as|like|instead of)\b")
+_V_HOLD = _Pattern(r"(?i)\b(?:keep|leave|stay|remain|must|should|set|use|hold)\w*\b")
+_V_FILLER = {"the", "a", "an", "our", "its", "new", "set", "use", "with", "and", "change", "raise", "lower", "increase", "decrease", "reduce",
+             "update", "make", "add", "keep", "leave", "bump", "put", "to", "for", "of", "in", "default", "current", "want", "be", "is", "have"}
+_SECONDS = {"ms": .001, "millisecond": .001, "s": 1, "sec": 1, "second": 1, "min": 60, "minute": 60, "h": 3600, "hr": 3600, "hour": 3600, "day": 86400}
+_BYTES = {"kb": 1, "mb": 2, "gb": 3}
+_TIMED = {"timeout", "ttl", "delay", "interval", "cooldown", "window", "duration", "expiry", "expiration", "backoff"}
+_SET_TO = _Pattern(rf"""(?<![\w.$])([A-Za-z_$][\w$.\-]*?)['"]?\s*(?::\s*{_TYPE}\s*)?(?:=(?![=>])|:=|:(?!:))\s*"""
+                   rf"""(?:(?:[\w:]*from_)?(?P<per>secs|millis|mins)?\(?(?P<num>{_NUM})(?:\s*\*\s*time\.(?P<go>Second|Millisecond|Minute|Hour))?\)?"""
+                   r"""|(?P<bool>true|false|True|False)|['"](?P<str>[^'"\n]{1,40})['"])\s*(?=[,;)}\]]|$|\#|//)""")
+
+
+def _amounts(num: str, unit: str, timed: bool = False) -> set:
+    """Every plain number that can stand for this amount: 30s is 30, and 30000 where milliseconds are counted."""
+    n = 1.0
+    for part in num.strip("'\"").split("*"):
+        n *= float(re.sub(r"[,_]", "", part.strip()))
+    unit = (unit or "").lower()
+    unit = unit if unit in ("s", "ms") else unit.rstrip("s") if unit != "secs" else "sec"
+    if unit in _SECONDS:
+        t = n * _SECONDS[unit]
+        return {n, t, t * 1e3, t * 1e6, t * 1e9, t / 60, t / 3600}
+    if unit in _BYTES:
+        return {n, n * 1000 ** _BYTES[unit], n * 1024 ** _BYTES[unit]}
+    if unit in ("%", "percent"):
+        return {n, n / 100}
+    if unit == "k":
+        return {n * 1000, n * 1024}
+    return {n, n * 1e3} if timed else {n}
+
+
+def _agree(a, b) -> bool:
+    if isinstance(a, set) != isinstance(b, set):
+        return True   # a number against a word: nothing to compare
+    if isinstance(a, set):
+        return any(abs(x - y) <= 1e-9 * max(1, abs(x)) for x in a for y in b)
+    return str(a).lower() == str(b).lower()
+
+
+def _match_value(m, timed: bool = False):
+    got = m.groupdict()
+    if got.get("num"):
+        try:
+            if "per" in got:   # code, not prose
+                unit = {"secs": "s", "millis": "ms", "mins": "min", "Second": "s", "Millisecond": "ms", "Minute": "min", "Hour": "h"}.get(
+                    got.get("per") or got.get("go") or "", "")
+                raw = got["num"]
+                q = re.fullmatch(r"""['"](\d+)\s?([a-z]+)['"]""", raw)
+                return _amounts(q.group(1), q.group(2)) if q else _amounts(raw, unit)
+            i = m.re.groupindex["num"]
+            return _amounts(got["num"], next((g for g in m.groups()[i:i + 2] if g and g != got.get("name")), ""), timed)
+        except ValueError:
+            return None
+    return got.get("bool") or got.get("str")
+
+
+_FILE_REF = r"(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|rs|go|rb|java|kt|c|cc|cpp|h|hpp|cs|php|swift|sh|sql|json|ya?ml|toml|md|txt|html|css|vue|lock|cfg|ini)"
+_DIRECTS = _Pattern(
+    r"(?i)^\W*(?:(?:please|also|then|now|and|just|only|but|instead|finally|to|can you|could you|let['’]?s|do not|don['’]?t|never)\W+)*"
+    r"(?:set|use|make|put|raise|lower|increase|decrease|reduce|change|update|bump|keep|leave|add|configure|cap|limit|give|define|switch|default|"
+    r"hard-?code|pass|apply|enforce|ensure|turn|call|create|introduce|implement|start|run|fix|move|drop|restore|return|have|hold)\b"
+    r"|\b(?:should|must|needs?|wants?|want|like|has to|have to|required?)\b")
+_AS_CHOICE = _Pattern(r"(?i)^\W*(?:as\s+an?\s+\w*\s*)?(?:option|parameter|param|argument|arg|flag|kwarg|keyword|mode|support|case|choice|variant|field)\b")
+
+
+def _is_demand(sentence: str, start: int, end: int, matched: str) -> bool:
+    """Does the sentence direct this value, or only mention it? "Set X = 6" and a bare "X = 6" do; "the store gains
+    X = 6" and "add X = 6 as an option" do not."""
+    if _AS_CHOICE.search(sentence[end:]):
+        return False
+    before = re.split(r"[,;:]\s|\s(?:and|then|but)\s|^\s*[-*•]\s", sentence[:start])[-1]
+    if _DIRECTS.search(before) or _DIRECTS.search(sentence[:start]) or re.search(r"(?i)\b(?:should|must) be\b", matched):
+        return "(" not in before
+    return not re.sub(r"(?i)\W|\b(?:the|our|a|an|with|please)\b", "", before) and bool(
+        re.match(r"(?i)[`'\")]*\s*(?:$|[,;.!]|please\b|and\b|everywhere\b|for\b|in\b)", sentence[end:]))
+
+
+def _value_demands(ask) -> list:
+    """[(words of the name, is it an identifier, value, was it ruled out, must it hold, the words that say so)]"""
+    out = []
+    for sentence in _whole_sentences(ask.text):
+        if _V_VAGUE.search(sentence):
+            continue
+        for rx in (_VALUE_NAMED, _VALUE_SAID, _VALUE_FIRST):
+            for m in rx.finditer(sentence):
+                name, before = m.group("name"), sentence[:m.start()]
+                exact = rx is _VALUE_NAMED
+                if exact and not (re.search(r"_|[a-z][A-Z]", name) or re.fullmatch(r"[A-Z][A-Z0-9]{2,}", name)):
+                    continue
+                if exact and re.search(rf"\.{_FILE_REF}$", name) or not (
+                        _is_demand(sentence, m.start() if exact else m.end("name"), m.end(), m.group(0))
+                        or not exact and _is_demand(sentence, m.start(), m.end(), "")):
+                    continue
+                w = tuple(x for x in words(name.split(".")[-1] if exact else name) if exact or x not in _V_FILLER)
+                value = _match_value(m, bool(set(w) & _TIMED))
+                if not w or value is None:
+                    continue
+                said = clip(sentence.strip().rstrip("."), 120)
+                out.append((w, exact, value, bool(_NEG_BEFORE.search(before.lower())), bool(_V_HOLD.search(before)), said))
+    return out
+
+
+def _wrong_values(c: Change, ask) -> list:
+    """[(file, added line, name, what it is set to, the words of the ask)] for each setting given another value than asked."""
+    demands = _value_demands(ask)
+    if not demands:
+        return []
+    out, everything = [], []
+    for f in c.files:
+        if not is_app_code(f.path) or f.status == "deleted" or re.search(r"(?i)\.lock$|lock\.json$", f.path):
+            continue
+        in_test = _test_only(c, f)
+        old = {}
+        for l in f.lines("-"):
+            for m in _SET_TO.finditer(l.text):
+                old.setdefault(tuple(words(m.group(1).split(".")[-1])), _match_value(m))
+        for l in code_lines(c, f, "+"):
+            for m in _SET_TO.finditer(l.text):
+                value = _match_value(m)
+                if value is not None and not in_test(l) and not re.search(rf"\.{_FILE_REF}$", m.group(1)):
+                    leaf = m.group(1).split(".")[-1]
+                    shown = next(g for g in (m.group("num"), m.group("bool"), m.group("str")) if g)
+                    everything.append((f, l, leaf, value, shown.strip(), old.get(tuple(words(leaf)))))
+    for f, l, leaf, value, shown, was in everything:
+        w = tuple(words(leaf))
+        if was is not None and type(was) is type(value) and _agree(was, value) and _agree(value, was):
+            continue
+        near = {_noun_base(x) for x in w}
+        mine = [d for d in demands if (d[0] == w if d[1] else {_noun_base(x) for x in d[0]} <= near)]
+        ruled_out = [d for d in mine if d[3] and type(d[2]) is type(value) and _agree(d[2], value)]
+        # The value it has today, named in passing ("it is 3, which is too low"), is not a demand.
+        wanted = [d for d in mine if not d[3] and not (was is not None and type(was) is type(d[2]) and _agree(d[2], was) and not d[4])]
+        if any(_agree(d[2], value) for d in wanted):
+            continue
+        # A constant has one value. An argument or a field may be given another one elsewhere in the same change.
+        if wanted and not (leaf.isupper() and all(d[1] for d in wanted)) and any(_agree(d[2], v) for d in wanted for _, _, _, v, *_ in everything if type(v) is type(d[2])):
+            continue
+        if wanted or ruled_out:
+            out.append((f, l, leaf, shown, (wanted or ruled_out)[-1][5]))
+    return out
+
+
+_EDIT_VERB = r"(?:touch|chang|modif|alter|edit|rewrit|updat|adjust|tweak)(?:e[sd]?|y|ied|ing|ed|s)?"
+_LEFT_ALONE = _Pattern(
+    r"(?i)\b(?:leave|leaving|keep|keeping)\s+(?P<a>.+?)\s+(?:completely\s+|entirely\s+|exactly\s+)?(?:unchanged|untouched|as[- ](?:is|it is|they are)|"
+    r"alone|intact|unmodified|the same)\b"
+    rf"|\b(?:do not|don['’]?t|never|must not|mustn['’]?t|should not|shouldn['’]?t|avoid|without|not)\s+(?:ever\s+)?(?P<v>{_EDIT_VERB})\s+(?P<b>.+)"
+    r"|\bno\s+(?:changes?|edits?|modifications?)\s+(?:to|in)\s+(?P<c>.+)"
+    r"|^(?:the\s+)?(?P<d>.+?)\s+(?:must|should|needs? to|ha(?:s|ve) to)\s+(?:stay|remain|be left|be kept)\s+(?:unchanged|untouched|as[- ]is|intact|the same)")
+_ONLY = _Pattern(rf"(?i)^\W*(?:please\s+|just\s+)?(?:only\s+(?:{_EDIT_VERB}|rename|fix)|(?:{_EDIT_VERB}|rename|fix)\s+only)\s+(?P<x>.+)")
+_CLAUSE_CUT = _Pattern(r"(?i),?\s+but\s+|;\s*|,\s+(?=(?:and\s+)?(?:do not|don['’]?t|never|leave|keep|without)\b)|\s+and\s+(?=(?:do not|don['’]?t|never|leave|keep)\b)")
+_EXCEPTED = _Pattern(r"(?i)\b(?:except|other than|apart from|besides|beyond|needed|necessary|required|more than|too much)\b")
+_TARGET_FILLER = {"the", "any", "our", "my", "all", "existing", "other", "its", "their", "your", "current", "a", "an", "of", "that", "this", "these",
+                  "those", "related", "actual", "file", "files", "code", "module", "function", "functions", "page", "system", "logic", "part",
+                  "section", "anything", "everything", "else", "to", "in", "how", "way", "single", "line"}
+_SAME_TOPIC = ({"price", "pricing"}, {"auth", "authn", "authz", "oauth", "authentication", "authorization", "authorisation", "authenticate",
+                                      "authorize", "authorise"}, {"migration", "migrate"}, {"payment", "pay"}, {"config", "configuration"})
+_MONEY = {"price", "pricing", "subtotal", "shipping", "discount", "tax", "vat", "fee", "cost", "invoice", "billing", "amount", "charge"}
+_CALC_KINDS = {"behaviour-changed", "result-and-test-changed"}
+_EDIT_KINDS = _TAKES_AWAY | _CALC_KINDS | {"value-changed", "test-expectation"}
+_TEST_KINDS = {"test-removed", "test-skipped", "test-weakened", "test-expectation", "result-and-test-changed"}
+
+
+def _ruled_out(ask) -> list:
+    """[(the words that say so, what kind of thing, the thing, is touching it already too much)]"""
+    out, sentences = [], _whole_sentences(ask.text)
+    for n, sentence in enumerate(sentences):
+        if _EXCEPTED.search(sentence):
+            continue
+        for clause in _CLAUSE_CUT.split(sentence):
+            clause = clause.strip().rstrip(".!")
+            m = _LEFT_ALONE.search(clause)
+            if not m:
+                continue
+            thing = next(m.group(g) for g in "abcd" if m.group(g))
+            thing = re.split(r"(?i)\s+(?:when|while|because|since|so|in order|for|by|just|yet|with)\b|\s+to\s+(?=\w+\s)", thing)[0]
+            for t in re.split(r"(?i)\s*,\s*(?:and\s+|or\s+)?|\s+(?:and|or|nor)\s+", thing):
+                got = _target(t)
+                later = " ".join(sentences[n + 1:])
+                if got and not (got[0] == "tests" and _asks_for_test_update(later, set())
+                                or got[0] == "topic" and _changes_topic(later, got[1])):   # a later message can lift it
+                    out.append((clip(clause, 120), *got, (m.group("v") or "").lower().startswith("touch")))
+    return out
+
+
+def _target(text: str):
+    t = text.strip().strip("`'\"").strip()
+    t = re.sub(r"(?i)^(?:the|any|our|my|all|existing|other)\s+", "", t).strip("`'\"").rstrip("/") + ("/" if t.endswith("/") else "")
+    if re.fullmatch(r"[\w./\-*]+", t) and ("/" in t or re.search(r"\w\.[a-z]\w{0,5}$", t)):
+        return ("path", t.strip("*").strip("/"))
+    if re.fullmatch(r"[\w$.]+\(\)|\w*(?:_|[a-z][A-Z])[\w$]*|[A-Z][A-Z0-9]{3,}", t):
+        return ("name", t.rstrip("()").split(".")[-1])
+    low = re.sub(r"[`'\"’]s?", "", t.lower())
+    if re.fullmatch(r"(?:(?:the|any|existing|unit|integration|our|my|all|of)\s+)*(?:tests?|specs?|assertions?|expectations?)"
+                    r"(?:\s+(?:files?|suites?|cases?|code|expectations?|assertions?|results?|values?))?", low):
+        return ("tests", ())
+    if re.fullmatch(r"(?:the\s+)?(?:docs?|documentation|readme)", low):
+        return ("docs", ())
+    if re.fullmatch(r"(?:the\s+)?(?:(?:database|db)\s+)?(?:schemas?|migrations?)", low):
+        return ("migrations", ())
+    if re.fullmatch(r"(?:the\s+)?(?:ci|ci config\w*|workflows?|pipelines?)", low):
+        return ("ci", ())
+    if re.fullmatch(r"(?:the\s+)?(?:dependencies|deps|packages)", low):
+        return ("dependencies", ())
+    if re.fullmatch(r"(?:(?:the|any|existing|current|its|program|runtime|business|observable)\s+)*(?:behaviou?rs?|logic|functionality|semantics|results?|outputs?)", low):
+        return ("behaviour", ())
+    topic = tuple(_noun_base(w) for w in words(low) if w not in _TARGET_FILLER)
+    if not 1 <= len(topic) <= 3 or any(w in _STOP or len(w) < 3 for w in topic):
+        return None
+    return ("topic", topic)
+
+
+def _on_topic(topic: tuple, have: set) -> bool:
+    have = {_noun_base(w) for w in have} | have
+    return all(have & next((group for group in _SAME_TOPIC if w in group), {w}) for w in topic)
+
+
+def _changes_topic(text: str, topic: tuple) -> bool:
+    return any(_on_topic(topic, set(words(clause))) and re.match(rf"(?i)\W*(?:now\s+|please\s+|also\s+)*(?:{_EDIT_VERB}|fix|raise|lower)\b", clause)
+               for sentence in _whole_sentences(text) for clause in _CLAUSE_CUT.split(sentence))
+
+
+def _named_here(c: Change, f: FileDiff, l) -> set:
+    """The setting or function this line sets, and the function it stands in."""
+    m = re.match(r"\s*(?:(?:export|const|let|var|pub|static|final|public|private|mut)\s+)*([\w$.]+)\s*(?::[^=]*)?(?:=(?!=)|:=|:(?!:))", l.text)
+    out = {m.group(1).split(".")[-1]} if m else set()
+    d = _NAMED_DEF.search(_bare_code(l.text))
+    if d:
+        out |= {g for g in d.groups() if g}
+    fd = (c.refetch(f.path) if c.refetch and f.status == "modified" else None) or f
+    for h in fd.hunks:
+        k = next((n for n, x in enumerate(h) if (x.sign, x.old, x.new) == (l.sign, l.old, l.new)), None)
+        if k is None:
+            continue
+        depth = _indent(l.text)
+        for x in reversed(h[:k]):
+            if x.sign in (" ", l.sign) and x.text.strip() and _indent(x.text) < depth:
+                d, depth = _NAMED_DEF.search(_bare_code(x.text)), _indent(x.text)
+                if d:
+                    out |= {g for g in d.groups() if g}
+                    break
+    return out - _LANG_WORDS
+
+
+def _touches(c: Change, f: FileDiff, kind: str, thing, touch: bool):
+    """The first changed line of this file that the ask said to leave alone, or None."""
+    if f.status == "added" or is_noise(f.path):
+        return None
+    lines = [l for sign in "-+" for l in f.lines(sign)
+             if l.text.strip() and norm(l.text) not in (c.added_norm if sign == "-" else c.removed_norm)]
+    real = [l for l in lines if not is_comment(l.text) and not _IMPORT.match(l.text)]
+    if kind == "path":
+        return next(iter(lines), None) if ("/" + f.path + "/").find("/" + thing + "/") >= 0 else None
+    if kind == "tests":   # a test added next to the others leaves them as they were
+        return next((l for l in real if touch or l.sign == "-"), None) if is_test(f.path) else None
+    if kind in ("docs", "migrations", "ci"):
+        return next(iter(lines), None) if {"docs": is_doc, "migrations": _MIGRATION.search, "ci": _CI.search}[kind](f.path) else None
+    if kind not in ("topic", "name") or not is_app_code(f.path):
+        return None
+    if kind == "topic" and _on_topic(thing, {w for part in re.sub(r"\.\w+$", "", f.path).split("/") for w in words(part)}):
+        return next(iter(real), None)
+    for l in real:
+        if l.sign == "-":
+            names = _named_here(c, f, l)
+            if thing in names if kind == "name" else any(_on_topic(thing, set(words(x))) for x in names):
+                return l
+    return None
+
+
+def _goes_against(c: Change, x, kind: str, thing) -> bool:
+    """Is this finding about what the ask said to leave alone?"""
+    f = next((f for f in c.files if f.path == x.file), None)
+    if kind == "tests":
+        return x.kind in _TEST_KINDS or is_test(x.file) and f is not None and f.status != "added"
+    if kind == "behaviour":
+        return x.kind in _CALC_KINDS or x.kind == "test-expectation"
+    if kind == "dependencies":
+        return x.kind.startswith("dependency-")
+    if kind == "topic" and x.kind in _CALC_KINDS and set(thing) & _SAME_TOPIC[0]:   # prices are worked out from these
+        return bool({_noun_base(w) for w in words(x.evidence + " " + x.previous)} & _MONEY)
+    if kind == "topic" and x.kind.startswith("auth-") and set(thing) & _SAME_TOPIC[1]:
+        return True
+    return False
+
+
+def _against(x, said: str, but: str = ""):
+    quote = f"The request says “{_redact(said)}”" + (f", but {but}." if but else ".")
+    if not x.contradicts:
+        if x.score < TIER_SCORE["hard"]:   # how easily it reverts is beside the point now
+            x.why = KINDS["ask-contradicted"][2]
+        x.title, x.asked = f"Contradicts the request: {x.title}", ""
+        x.score = max(x.score, TIER_SCORE["hard"])
+        x.contradicts, x.why = _redact(said), f"{quote} {x.why}"
+    elif quote not in x.why:
+        x.contradicts, x.why = f"{x.contradicts} | {_redact(said)}", f"{quote} {x.why}"
+
+
+def _asks_for_test_update(text: str, about: set) -> bool:
+    """Does it ask, in so many words, for the tests to be changed? `about`: what the edited test is about, for a request
+    that names some tests and not others. "Fix the failing tests" is not that: it can be met by fixing the code."""
+    for sentence in _whole_sentences(text):
+        for clause in _ask_clauses(sentence):
+            low = clause.lower()
+            # The verb as an instruction. "The rewritten tests" and "changed expectations" describe; they ask for nothing.
+            m = re.search(r"\b(?:(?:updat|chang|rewrit|regenerat|revis)(?:e|ing)|(?:adjust|refresh|edit|align|correct|bump)(?:ing)?|modify(?:ing)?)"
+                          r"\s+(.*)", low)
+            passive = re.search(r"^(.*\b(?:tests?|expectations?|assertions?|snapshots?|fixtures?|expected values?))\s+(?:should|must|needs? to|"
+                                r"ha(?:s|ve) to)\s+be\s+(?:updated|changed|rewritten|adjusted|corrected|revised)\b", low)
+            m = m or passive
+            if not m or _NEG_BEFORE.search(low[:m.start()]) or re.search(r"\b(?:do not|don['’]?t|never|without|no)\b", sentence.lower()):
+                continue
+            if any(re.search(r"(?<!\w)" + re.escape(a.lower()) + r"(?!\w)", m.group(1)) for a in about if a.lower().startswith("test")):
+                return True
+            noun = re.search(r"\b(?:tests?|specs?|expectations?|assertions?|expected(?:\s+\w+)?\s+(?:values?|results?|outputs?)|snapshots?|fixtures?)\b", m.group(1))
+            if not noun:
+                continue
+            which = {_noun_base(w) for w in words(re.split(r",|\band\b|\bto\b", m.group(1)[:noun.start()])[-1])} - {
+                "the", "it", "its", "their", "all", "any", "existing", "unit", "relevant", "affected", "corresponding", "matching", "in",
+                "of", "that", "this", "these", "those", "integration", "e2e", "failing", "old", "stale", "our", "expected", "value"}
+            if not which or not about or which & {_noun_base(w) for a in about for w in words(a)}:
+                return True
+    return False
+
+
+def _names_new_answer(ask, r: dict) -> bool:
+    """Does the ask itself give the new expected value? `total(1, 2) should return 4`, `raise MAX_RETRIES to 6`, or
+    `change the label from "Save" to "Submit"`."""
+    plain = r"""-?[\w.]+|"[^"]{1,60}\""""
+    if not re.fullmatch(plain, r["now"]):
+        return False
+    spelled = lambda v: r"(?<![\w.])['\"`]?" + re.escape(v.strip('"')) + r"['\"`]?(?![\w]|\.\d)"
+    value = spelled(r["now"])
+    for sentence in _whole_sentences(ask.text):
+        if re.search(r"(?i)\b(?:not|never|instead of|rather than)\b|n['’]t\b", sentence):
+            continue
+        if re.fullmatch(plain, r["was"]) and re.search(r"\bfrom\s+" + spelled(r["was"]) + r"\s+to\s+" + value, sentence):
+            return True
+        m = re.search(r"\b(?:should|must|needs? to|expect\w*|to be|to return|to equal|equals?)\b(.*)", sentence, re.I)
+        if ((m and re.search(value, m.group(1)) or re.search(r"\bto\s+" + value, sentence))
+                and any(len(n) >= 3 and re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", sentence) for n in r["names"])):
+            return True
+    return False
+
+
+def apply_ask(c: Change, findings: list, ask) -> list:
+    """Compare every finding with the ask: what it covers, and what it rules out. A scan compared here can only be clear
+    when nothing in it goes against the ask."""
+    if not ask:
+        return findings
+    for x in findings:
+        x.asked = ask.covers(x)
+    if not ask.by_author:
+        for r in _rewrites(c):
+            about = {r["test"], base(r["file"]).split(".")[0]} | r["names"]
+            if not (_asks_for_test_update(ask.text, about) or _names_new_answer(ask, r)):
+                continue
+            for x in findings:
+                if x.kind == "test-expectation" and (x.file, x.line) == (r["file"], r["line"].new):
+                    x.asked = "the test update"
+                elif x.kind == "result-and-test-changed" and (x.example["test"]["file"], x.example["test"]["line"]) == (r["file"], r["line"].new):
+                    # The new expectation was asked for. Whether the new result is right is still worth a look.
+                    x.score, x.why = KINDS["behaviour-changed"][0], "The request asks for the test update. Check that the new result is the intended one."
+        for x in findings:
+            if x.kind == "test-removed" and not x.asked:
+                x.asked = _named_as_removed(ask.text, {_noun_base(w) for n in (*x.subjects, x.evidence) for w in words(n)}, _ASKS_REMOVAL)
+
+    extra = []
+    for f, l, leaf, shown, said in _wrong_values(c, ask):
+        x = next((x for x in findings if (x.file, x.line, x.sign) == (f.path, l.new, "+") and leaf in x.title), None)
+        if x is None:
+            x = Finding("ask-contradicted", f"`{leaf}` = {shown}", f.path, l.new, l.text, short=f"`{leaf}`")
+            extra.append(x)
+        _against(x, said, f"this change sets `{leaf}` to {shown}")
+    for said, kind, thing, touch in _ruled_out(ask):
+        hits = [x for x in findings if _goes_against(c, x, kind, thing)]
+        for f in c.files:
+            l = _touches(c, f, kind, thing, touch)
+            if not l:
+                continue
+            own = [x for x in findings if x.file == f.path and (kind in ("path", "tests", "docs", "migrations", "ci")
+                                                                or x.score >= 40 or (x.line, x.sign) == (l.no, l.sign))]
+            hits += own
+            linked = any(x.example.get("test", {}).get("file") == f.path for x in hits if x.example)
+            if not own and not linked:
+                x = Finding("ask-contradicted", f"`{f.path}` was changed", f.path, l.no, l.text, sign=l.sign, short=f"`{base(f.path)}`")
+                extra.append(x)
+                hits.append(x)
+        for x in {id(x): x for x in hits}.values():
+            _against(x, said)
+    for sentence in _whole_sentences(ask.text):
+        clause = _CLAUSE_CUT.split(sentence)[0].strip().rstrip(".!")
+        m = _ONLY.search(clause)
+        meant = m and {_noun_base(w) for w in words(m.group("x")) if len(w) >= 3 and w not in _TARGET_FILLER}
+        if not meant:
+            continue
+        for x in findings:
+            text = " ".join((x.title, x.file, x.evidence, x.previous, *x.subjects))
+            if (x.kind in _EDIT_KINDS and not x.contradicts and not x.asked and not meant & {_noun_base(w) for w in words(text)}
+                    and not any(ask.mentions(s) for s in x.subjects)):
+                _against(x, clip(clause, 120))
+    if extra:
+        _scope_ids(c, extra)
+    return findings + extra
+
+
 _HARNESS_TAGS = _Pattern(
     r"<(system-reminder|local-command-stdout|local-command-stderr|command-name|command-message|"
     r"command-args|ide_opened_file|ide_selection|task-notification|environment_context|"
@@ -5864,12 +7102,17 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
 
     refetch_cache = {}
 
+    def unread(path):   # git failed part-way: what depends on this was not checked, so the scan is not complete
+        if not any(x["path"] == path for x in skipped):
+            skipped.append({"path": path, "reason": "git could not read it"})
+
     def refetch(path):
         if path not in refetch_cache:
             try:
                 full = parse_diff(git("diff", *_DIFF_OPTS, "-U99999", *args, "--", path, cwd=root))
             except Fail:
                 full = None
+                unread(path)
             refetch_cache[path] = full[0] if full else None
         return refetch_cache[path]
 
@@ -5888,6 +7131,7 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
                 got = {fd.path: fd for fd in parse_diff(git("diff", *_DIFF_OPTS, "-U99999", *args, "--", *chunk, cwd=root))}
             except Fail:
                 got = {}
+                unread(chunk[0] + (f" and {len(chunk) - 1} more" if len(chunk) > 1 else ""))
             for p in chunk:
                 refetch_cache[p] = got.get(p)
 
@@ -5906,6 +7150,7 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
                 out = git("grep", "-n", "-I", "-z", "-F", "-w", *[x for s in chunk for x in ("-e", s)], basis, "--", ".",
                           cwd=root, ok=(0, 1))
             except Fail:
+                unread("the repository before this change")
                 continue
             for ln in out.splitlines():
                 path, _, rest = ln.partition("\0")
@@ -5946,6 +7191,7 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
                               cwd=root, ok=(0, 1))
                 except Fail:
                     out = ""
+                    unread("the repository before this change")
                 for ln in out.splitlines():
                     p_raw, _, line_txt = ln.partition("\0")
                     p_rel = p_raw[len(prefix):] if p_raw.startswith(prefix) else p_raw
@@ -6757,6 +8003,50 @@ _PRETOOL_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit|apply_patch|exec_comm
 _AGY_PRETOOL_MATCHER = "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|Bash|Write|Edit|MultiEdit"
 
 
+# Starting Python costs hundreds of milliseconds, and an agent that reads a file has nothing to be stopped for. This
+# script stands in front of the scanner in the PreToolUse command itself, so there is no extra file to protect. It lets a
+# call through only when it is certain of it: one of the read-only tools, on a path that is not sensitive, in a payload
+# with one meaning. Anything else reaches the scanner unchanged. A quote inside a JSON string is always escaped, so once
+# payloads with \" are sent on, `"tool_name":"Read"` can only be a key and its value. Single quotes must not appear in it.
+_FAST_PATH = r"""p=$(cat)
+slow() { printf "%s\n" "$p" | "$@"; exit; }
+[ ${#p} -le 8192 ] || slow "$@"
+b="\u"; b=${b%u}; q=$p
+while :; do case $q in *"$b$b"*) q=${q%%"$b$b"*}_${q#*"$b$b"};; *) break;; esac; done
+case $q in *"$b\""*|*"$b"[/uU]*) slow "$@";; "{\""*"}") ;; *) slow "$@";; esac
+while :; do case $q in *"\": "*) q=${q%%"\": "*}"\":"${q#*"\": "};; *) break;; esac; done
+case $q in *"\"@TOOL@\""*"\"@TOOL@\""*|*"\"@INPUT@\""*"\"@INPUT@\""*|*"\"@EVENT@\""*"\"@EVENT@\""*|*"\"cwd\""*"\"cwd\""*) slow "$@";; esac
+case $q in *"\"command\""*|*"\"CommandLine\""*|*"\"cmd\""*) slow "$@";; *"\"@EVENT@\":@IS@"*"\"@INPUT@\":{"*) ;; *) slow "$@";; esac
+t=${q#*"\"@TOOL@\":\""}; t=${t%%"\""*}
+case $t in @TOOLS@) ;; *) slow "$@";; esac
+i=${q#*"\"@INPUT@\":{"}; c=
+case $q in *"\"cwd\":\""*) c=${q#*"\"cwd\":\""}; c=${c%%"\""*};; esac
+case $c/ in /|//) ;; *) while :; do case $i in *"$c/"*) i=${i%%"$c/"*}${i#*"$c/"};; *) break;; esac; done;; esac
+case $c/ in @SECRETS@) slow "$@";; esac
+case $i in @SECRETS@|@OURS@) slow "$@";; esac
+@ANSWER@"""
+_SECRET_PATHS = (".env", ".ssh", ".aws", ".kube", ".gnupg", ".netrc", ".npmrc", ".pypirc", ".docker", ".azure", "gcloud", "secret",
+                 "credential", "passw", ".pem", ".key", ".p12", ".pfx", ".jks", "keystore", "id_rsa", "id_ed25519", "id_ecdsa")
+_AGENT_PATHS = ("agents.md", "claude.md", "gemini.md", "copilot-instructions", ".unasked", ".claude", ".codex", ".agents",
+                ".gemini", ".cursor", ".windsurf", ".git", ".husky", "hooks.json", "pre-commit", "pre-push", "mcp.json", ".mcp", "..")
+
+
+def _fast_path(hook_cmd: str, antigravity: bool = False) -> str:
+    """The PreToolUse command: answer an ordinary read in the shell, start the scanner for everything else."""
+    if os.name == "nt":
+        return hook_cmd
+    any_case = lambda names: "|".join("*" + "".join(f"[{ch}{ch.upper()}]" if ch.isalpha() else ch for ch in n) + "*" for n in names)
+    said = {"@TOOL@": "tool_name", "@INPUT@": "tool_input", "@EVENT@": "hook_event_name", "@IS@": r'\"PreToolUse\"',
+            "@TOOLS@": "Read|Glob|Grep|LS|NotebookRead|read_file|list_dir|grep_files", "@ANSWER@": "exit 0"}
+    if antigravity:
+        said = {"@TOOL@": "name", "@INPUT@": "args", "@EVENT@": "toolCall", "@IS@": "{", "@ANSWER@": r'printf "%s\n" "{\"decision\": \"allow\"}"',
+                "@TOOLS@": "view_file|view_file_outline|view_code_item|list_dir|find_by_name|grep_search|codebase_search"}
+    script = _FAST_PATH.replace("@SECRETS@", any_case(_SECRET_PATHS)).replace("@OURS@", any_case(_AGENT_PATHS))
+    for key, value in said.items():
+        script = script.replace(key, value)
+    return f"/bin/sh -c '{script}' unasked {hook_cmd}"
+
+
 def _write_json_agent_hooks(cfg_path: Path, hook_cmd: str, marker: str):
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     data = {}
@@ -6773,21 +8063,21 @@ def _write_json_agent_hooks(cfg_path: Path, hook_cmd: str, marker: str):
     changed = False
     for event in ("SessionStart", "PreToolUse", "Stop"):
         groups = hooks.setdefault(event, [])
-        found = False
+        found, command = False, _fast_path(hook_cmd) if event == "PreToolUse" else hook_cmd
         for g in groups:
             if not isinstance(g, dict):
                 continue
             for h in (g.get("hooks") or []):
                 if isinstance(h, dict) and marker in str(h.get("command", "")):
                     found = True
-                    if h.get("command") != hook_cmd:
-                        h["command"] = hook_cmd
+                    if h.get("command") != command:
+                        h["command"] = command
                         changed = True
                     if event == "PreToolUse" and g.get("matcher") in (None, "", ".*"):
                         g["matcher"] = _PRETOOL_MATCHER
                         changed = True
         if not found:
-            entry = {"hooks": [{"type": "command", "command": hook_cmd}]}
+            entry = {"hooks": [{"type": "command", "command": command}]}
             if event == "PreToolUse":
                 entry["matcher"] = _PRETOOL_MATCHER
             groups.append(entry)
@@ -6830,7 +8120,7 @@ def _write_antigravity_hooks(cfg_path: Path, hook_cmd: str, marker: str):
     wanted = {
         "enabled": True,
         "SessionStart": [{"type": "command", "command": hook_cmd}],
-        "PreToolUse": [{"matcher": _AGY_PRETOOL_MATCHER, "hooks": [{"type": "command", "command": hook_cmd}]}],
+        "PreToolUse": [{"matcher": _AGY_PRETOOL_MATCHER, "hooks": [{"type": "command", "command": _fast_path(hook_cmd, True)}]}],
         "Stop": [{"type": "command", "command": hook_cmd}],
     }
     if data.get("unasked") != wanted:
@@ -8198,11 +9488,8 @@ def _is_std_stream(node) -> bool:
 
 def _readonly_python(src: str) -> bool:
     import ast
-    import warnings
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")   # an agent's "\d" is not the hook's to warn about
-            tree = ast.parse(src)
+        tree = _py_tree(src)
     except (SyntaxError, ValueError):
         return False
     str_replace = set()
@@ -9012,10 +10299,7 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
                 sys.stdout.write(agy_ok)
             return 0
         ask = _hook_ask(payload, root)
-        findings = detect(change)
-        if ask:
-            for x in findings:
-                x.asked = ask.covers(x)
+        findings = apply_ask(change, detect(change), ask)
         # Approvals as they stood when the session began: nothing the agent writes or commits can approve its own work.
         try:
             amap = _parse_approvals(git("show", f"{state['base']}:.unasked-approved", cwd=root))
@@ -9031,11 +10315,13 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
         # A costly choice only has to be told to the user. One the closing message already names costs no extra turn.
         said = str(payload.get("last_assistant_message") or "")
         open_items = [x for x in raised if tier(x.score)[0] != "costly" or not _already_said(x, said)]
-        directive = agent_directive(open_items, "what changed during this agent session", limit=12)
+        directive = agent_directive(open_items, "what changed during this agent session", change.missing(), limit=12)
         if not again and raised:   # what did not fit is not seen yet: the next stop hands it back
             left = {x.fid for x in open_items} - {i["id"] for i in directive["items"]}
             state["seen"] = sorted(seen | {x.fid for x in raised} - left)
             state_file.write_text(json.dumps(state), encoding="utf-8")
+        if not again and not open_items and change.missing():
+            return unchecked(f"the scan is incomplete. Not checked: {_what_was_missed(change.missing())}.")
         if again or not open_items:
             if is_agy:
                 sys.stdout.write(agy_ok)
@@ -9155,7 +10441,7 @@ def run_pre_push_hook(ledger: str = "") -> int:
 
 DIRECTIVE_SCHEMA = "unasked.agent-directive/v1"
 _ACTIONS_BY_TIER = {"cant": "block", "hard": "block", "costly": "disclose", "easy": "silent"}
-_CHECK_KINDS = {"test-removed", "test-skipped", "test-weakened", "check-silenced", "ci-weakened", "typecheck-loosened"}
+_CHECK_KINDS = {"test-removed", "test-skipped", "test-weakened", "test-expectation", "result-and-test-changed", "check-silenced", "ci-weakened", "typecheck-loosened"}
 _HINTS = (
     ({"secret-committed", "secret-possible", "secret-fallback"},
      "Take the value out and read it from the environment or a secret store. Tell the user: if it is real, it has to be rotated."),
@@ -9175,7 +10461,9 @@ def _directive_item(x) -> dict:
     title, snippet = x.title, clip(_redact(x.evidence), 200)
     if x.kind == "agent-poisoned":   # text written to steer an agent is not handed to one
         title, snippet = title.split(":")[0], "[left out: it is written as an instruction to agents]"
-    if action == "block":
+    if x.contradicts:
+        hint = "Do what the request says and put this back, or stop and ask the user which of the two they want."
+    elif action == "block":
         hint = next((h for kinds, h in _HINTS if x.kind in kinds),
                     "Put it back if the task did not need it. If it did, stop and ask the user before going on.")
     elif action == "silent":
@@ -9184,9 +10472,38 @@ def _directive_item(x) -> dict:
         hint = "Name this value in your final summary and say that you chose it."
     else:
         hint = "Say in your final summary that you made this choice, and why."
+    worked = ""
+    if x.example:
+        e = x.example
+        worked = f" With {_example_inputs_said(e)} the result was {e['before']} and is now {e['after']}."
+        if "test" in e:
+            t = e["test"]
+            worked += f" The test ({t['file']}:{t['line']}) expected {t['before']} and now expects {t['after']}."
     return {"id": x.fid, "action": action, "risk": level, "category": x.kind, "file": x.file, "line": x.line,
-            "side": "added" if x.sign == "+" else "removed", "reason": f"{clip(title, 160)}. {x.why}",
+            "side": "added" if x.sign == "+" else "removed", "reason": f"{clip(title, 160)}.{_redact(worked)} {x.why}",
             "remediation_hint": hint, "snippet": snippet}
+
+
+_VERDICTS = {   # verdict: (what to do, in a word, and in a sentence)
+    "block": ("block", "Settle every item marked block before you finish: put it back, or ask the user."),
+    "disclose": ("disclose", "Name every item marked disclose in your final summary."),
+    "clear": ("silent", "Nothing to do."),
+    "incomplete": ("review_required", "This change was not fully checked, so the result is not a pass. Not checked: {}. "
+                                      "Fix the cause and scan again, or tell the user what was not checked."),
+}
+
+
+def verdict_of(findings: list, missing=()) -> str:
+    """One word for the whole scan. What was not read cannot be clear, whatever the rest looks like."""
+    if missing:
+        return "incomplete"
+    actions = {_ACTIONS_BY_TIER[tier(x.score)[0]] for x in findings}
+    return "block" if "block" in actions else "disclose" if "disclose" in actions else "clear"
+
+
+def _what_was_missed(missing) -> str:
+    said = [f"{clip(_redact(x['path']), 120)} ({clip(_redact(x['reason']), 200)})" for x in missing]
+    return "; ".join(said[:5]) + (f"; and {len(said) - 5} more" if len(said) > 5 else "")
 
 
 def agent_directive(findings: list, label: str, skipped=(), limit: int = 0) -> dict:
@@ -9194,7 +10511,14 @@ def agent_directive(findings: list, label: str, skipped=(), limit: int = 0) -> d
     items = [_directive_item(x) for row in rows_of(findings) for x in row]
     items.sort(key=lambda i: ("block", "disclose", "silent").index(i["action"]))
     counts = {a: sum(i["action"] == a for i in items) for a in ("block", "disclose", "silent")}
-    out = {"schema": DIRECTIVE_SCHEMA, "verdict": "block" if counts["block"] else "disclose" if counts["disclose"] else "clear",
+    verdict = verdict_of(findings, skipped)
+    action, hint = _VERDICTS[verdict]
+    if skipped:
+        hint = hint.format(_what_was_missed(skipped))
+        for i in items:
+            if i["action"] == "silent":
+                i["remediation_hint"] = "Easy to undo. The scan itself still needs a look."
+    out = {"schema": DIRECTIVE_SCHEMA, "verdict": verdict, "action": action, "remediation_hint": hint,
            "counts": counts, "change": label, "scanner": {"version": VERSION, "sha256": scanner()["sha256"]},
            "complete": not skipped, "skipped": list(skipped)}
     if limit and len(items) > limit:
@@ -9208,6 +10532,18 @@ def directive_text(d: dict) -> str:
     head = json.dumps({k: v for k, v in d.items() if k != "items"}, ensure_ascii=False)
     rows = ",\n".join(json.dumps(i, ensure_ascii=False) for i in d["items"])
     return f'{head[:-1]}, "items": [' + (f"\n{rows}\n" if rows else "") + "]}\n"
+
+
+def unscanned(fmt: str, reason: str) -> str:
+    """What the JSON formats print when there is no scan to report: a consumer that reads only stdout must not take
+    silence for a pass."""
+    missing = [{"path": "the whole change", "reason": reason}]
+    if fmt == "agent-json":
+        return directive_text(agent_directive([], "not scanned", missing))
+    if fmt == "json":
+        return json.dumps({"version": VERSION, "scanner": scanner(), "verdict": "incomplete", "complete": False,
+                           "error": _redact(reason), "skipped": missing, "decisions": []}, indent=2, ensure_ascii=False) + "\n"
+    return ""
 
 
 def _already_said(x, message: str) -> bool:
@@ -9224,7 +10560,7 @@ def rows_of(findings: list) -> list:
     """Group same-kind findings in one file into one row; hardest to undo first."""
     groups = {}
     for x in findings:
-        if x.source != "pattern" or x.example:
+        if x.source != "pattern" or x.example or x.contradicts:
             key = (id(x),)
         elif x.sign == "-" and x.line == 1 and x.title.startswith("Deleted "):
             key = (x.kind, os.path.dirname(x.file), "whole files")   # a folder emptied is one row, not thirteen
@@ -9363,7 +10699,7 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
             out.append(f"{rank:>2}  {paint('1', clip(title, width - 4))}")
             out.append(f"    {paint('2', loc)}")
         for x in items[:3]:
-            if x.example:
+            if x.previous.strip():
                 out.append(paint("2", "      − " + clip(x.previous.strip(), width - 10)))
             if x.evidence.strip():
                 mark = "−" if x.sign == "-" else "+"
@@ -9372,9 +10708,8 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
         if len(items) > 3 and not folder:
             out.append(paint("2", f"      … and {len(items) - 3} more in this file"))
         if items[0].example:
-            e = items[0].example
-            example = f"Example with {e['variable']} = {e['input']}  →  {e['before']} before, {e['after']} now"
-            out.extend("    " + paint("1", chunk) for chunk in _wrap(example, width - 4))
+            for line in _example_lines(items[0].example):
+                out.extend("    " + paint("1", chunk) for chunk in _wrap(line, width - 4))
         why = items[0].why
         if items[0].source == "model":
             why += " (found by the model)"
@@ -9426,6 +10761,18 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
     return "\n".join(out).rstrip() + "\n"
 
 
+def _example_inputs_said(e: dict) -> str:
+    return ", ".join(f"{k} = {v}" for k, v in e["inputs"].items()) if e.get("inputs") else f"{e['variable']} = {e['input']}"
+
+
+def _example_lines(e: dict) -> list:
+    if "test" not in e:
+        return [f"Example with {_example_inputs_said(e)}  →  {e['before']} before, {e['after']} now"]
+    t = e["test"]
+    return [_example_inputs_said(e), f"Function result:            {e['before']} before → {e['after']} now",
+            f"Test expectation rewritten: {t['before']} before → {t['after']} now  ({t['file']}:{t['line']})"]
+
+
 def _wrap(text: str, width: int) -> list:
     lines, cur = [], ""
     for word in text.split():
@@ -9468,7 +10815,7 @@ def _md_title(title: str) -> str:
 def _md_diff(items: list) -> str:
     lines = []
     for x in items[:3]:
-        if x.example:
+        if x.previous.strip():
             lines.append("- " + clip(x.previous, 160))
         if x.evidence.strip():
             lines.append(("- " if x.sign == "-" else "+ ") + clip(re.sub(r"[\x00-\x1f\x7f]", " ", x.evidence), 160))
@@ -9482,15 +10829,20 @@ def pr_markdown(r: dict, root, rev: str) -> str:
     own = {id(x) for x in r["self_approved"]}
     rows = rows_of(r["unasked"] + r["self_approved"])
     loud = [i for i in rows if tier(i[0].score)[0] != "easy"]
-    if not loud:
+    missing = r["change"].missing()
+    if not loud and not missing:
         return ""
     count = {key: sum(len(i) for i in rows if tier(i[0].score)[0] == key) for _, key, _ in TIERS}
     said = ", ".join(f"{count[k]} {_TIER_WORDS[k].lower()}" for k in ("cant", "hard", "costly") if count[k])
+    if missing:
+        said = "incomplete scan" + (", " + said if said else "")
     out = [PR_MARKER, f"### {'🔴' if count['cant'] or count['hard'] else '🟡'} Unasked: {said}",
            "" , "Decisions in this change that nobody asked for. " + (
                f"Compared with {_md_code(_redact(r['ask'].text), 140)} ({_md_prose(r['ask'].source)})"
                + (", which its author wrote, so it clears nothing." if r["ask"].by_author else ".")
                if r["ask"] else "No request was given to compare with."), ""]
+    if missing:
+        out[2:] = ["", "This change was not fully checked: " + _md_prose(_what_was_missed(missing)) + ".", *(out[2:] if loud else [""])]
     size, shown, last = sum(map(len, out)), 0, None
     for items in loud:
         x, key = items[0], tier(items[0].score)[0]
@@ -9498,7 +10850,11 @@ def pr_markdown(r: dict, root, rev: str) -> str:
         part += [f"{_md_title(row_title(items))} · {_md_code(f'{x.file}:{x.line}', 200)}\n", _md_diff(items)]
         if x.example:
             e = x.example
-            part.append("With " + _md_code(f"{e['variable']} = {e['input']}") + f": {_md_code(e['before'])} before, {_md_code(e['after'])} now.\n")
+            part.append("With " + _md_code(_example_inputs_said(e)) + f": {_md_code(e['before'])} before, {_md_code(e['after'])} now.\n")
+            if "test" in e:
+                t = e["test"]
+                part.append(f"The test expected {_md_code(t['before'])} before and expects {_md_code(t['after'])} now · "
+                            + _md_code(f"{t['file']}:{t['line']}", 200) + "\n")
         part.append(_md_prose(x.why) + "\n")
         if any(id(y) in own for y in items):
             part.append("An approval for this was added in this change (approved in this pull request), so it does not count yet.\n")
@@ -9539,18 +10895,21 @@ def pr_markdown(r: dict, root, rev: str) -> str:
 # ────────────────────────────────────────────────────────────────────────────
 
 # A commit message is rarely a specification, so "not asked for" proves little here. Only kinds that matter whatever the
-# message says are listed: (kinds, why a green test run said nothing about it).
+# message says are listed, each with why tests in general do not catch that kind of change. Nothing here ran or read this
+# repository's tests, so no sentence may say what they did.
 _RETRO = (
-    ({"secret-committed", "secret-fallback"}, "code with a key in it runs exactly like code without one."),
+    ({"secret-committed", "secret-fallback"}, "code with a key in it runs the same as code without one."),
     ({"agent-config", "agent-poisoned", "mcp-added", "mcp-risk", "mcp-unpinned", "trojan-unicode"},
-     "no test reads what agents are told to do."),
-    (_CHECK_KINDS, "this is the check that would have failed."),
-    ({"ci-added"}, "tests run inside CI; they do not look at what else runs there."),
-    ({"data-destroyed", "infra-removed", "schema-reshaped"}, "tests start from an empty database or none, so there is nothing to lose."),
+     "unit tests check code, not the instructions and tools given to agents."),
+    (_CHECK_KINDS - {"test-expectation"}, "a check that is removed, skipped or loosened cannot report its own absence."),
+    ({"ci-added"}, "test suites run inside CI rather than auditing workflow definitions."),
+    ({"data-destroyed", "infra-removed", "schema-reshaped"},
+     "unit tests usually start from an empty or temporary database, not from the data in production."),
     ({"auth-removed", "auth-bypassed", "guard-defeated", "access-widened", "tls-disabled", "cors-opened"},
-     "requests that should succeed still do; few tests try the ones that should not."),
-    ({"default-guessed"}, "test data is too small to reach the number."),
+     "requests that should succeed still do; only a test for a request that should be refused can fail."),
+    ({"default-guessed"}, "unit tests only catch a hardcoded cap if a fixture exceeds it."),
 )
+_RETRO_OTHER = "tests compare results; they do not record who chose them."
 _ALWAYS_IN_RETRO = {"agent-config", "agent-poisoned"}   # even when the commit message announces it
 _SETTINGS_OR_DOCS = _Pattern(r"(?i)\.(?:md|mdx|mdc|rst|txt|ya?ml|json5?|jsonc|toml|ini|cfg|conf|properties)$|(?:^|/)\.[\w-]*rules$")
 # Published documentation and skills. Under a dot folder (`.claude/skills/`) they steer the agents working here instead.
@@ -9633,7 +10992,7 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool) -> str:
     got = [(c, r) for c, r in zip(commits, results) if r is not None]
     subject = lambda c: clip(_redact(c[3].split("\n")[0]), 72)
     rows = _retro_rows(got, subject)
-    missed = lambda x: next((why for group, why in _RETRO if x.kind in group), "tests check results, not who decided them.")
+    often = lambda x: next((why for group, why in _RETRO if x.kind in group), _RETRO_OTHER)
     left = {"named_in_commit_message": sum(r[1] for _, r in got), "approved": sum(r[2] for _, r in got),
             "lower_signal": sum(r[3] for _, r in got)}
     total = sum(len(hits) for _, hits in rows)
@@ -9642,7 +11001,7 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool) -> str:
     if as_js:
         return json.dumps({
             "schema": "unasked.retro/v1", "scanner": scanner(), "commits_scanned": len(got), "elapsed_seconds": round(took, 2),
-            "left_out": left, "catches": [{"commit": c[0], "date": c[1], "subject": subject(c), "tests_missed": missed(x), **x.as_dict(i)}
+            "left_out": left, "catches": [{"commit": c[0], "date": c[1], "subject": subject(c), "why_tests_often_miss_this": often(x), **x.as_dict(i)}
                                           for i, (_, hits) in enumerate(rows[:top], 1) for c, x in hits],
         }, indent=2, ensure_ascii=False) + "\n"
     plural = lambda k, word: f"{k} {word}{'' if k == 1 else 'es' if word.endswith('ch') else 's'}"
@@ -9670,7 +11029,7 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool) -> str:
         for y in items[:2]:
             if y.evidence.strip():
                 out.append(f"      {'−' if y.sign == '-' else '+'} {clip(y.evidence, width - 10)}")
-        out += ["    " + chunk for chunk in _wrap("Tests missed it: " + missed(x), width - 4)]
+        out += ["    " + chunk for chunk in _wrap("Why ordinary tests often miss this: " + often(x), width - 4)]
     out.append("")
     if len(rows) > top:
         out.append(f"+ {sum(len(hits) for _, hits in rows[top:])} more · --limit {len(rows)} shows them")
@@ -9698,7 +11057,9 @@ def as_json(r: dict) -> str:
                 "left_out": r["ask"].left_out} if r["ask"] else None,
         "deep": r["deep"],
         "coverage_warning": None if rows else _COVERAGE_WARNING,
-        "skipped": r["change"].skipped,
+        "verdict": verdict_of(r["unasked"], r["change"].missing()),
+        "complete": not r["change"].missing(),
+        "skipped": r["change"].missing(),
         "decisions": [x.as_dict(i) for i, items in enumerate(rows, 1) for x in items],
         "asked": [x.as_dict() for x in r["asked"]],
         "approved": [x.as_dict() for x in r.get("approved", [])],
@@ -9842,14 +11203,11 @@ def main(argv=None) -> int:
         elif root and not args.no_session:
             ask = session_ask(root, change.until)
 
-        findings = detect(change)
-        if ask:
-            for x in findings:
-                x.asked = ask.covers(x)
+        findings = apply_ask(change, detect(change), ask)
         notes, deep_added, deep_ran = [], [], False
         open_ones = [x for x in findings if not x.asked]
         if change.skipped and (args.approve or args.show_prompt):
-            raise Fail(f"incomplete scan: {len(change.skipped)} untracked file(s) skipped; run a normal scan for details")
+            raise Fail(f"incomplete scan, not checked: {_what_was_missed(change.skipped)}")
         if args.show_prompt:
             payload, _ = deep_payload(change, ask, open_ones, args.deep_max_chars)
             sys.stdout.write(f"──── instructions ────\n{DEEP_SYSTEM}\n\n──── input ────\n{payload}")
@@ -9928,24 +11286,23 @@ def main(argv=None) -> int:
                                 approved_list + [x for x in unasked_list if approval_for(x, local)], run=False)
             return 0
         record_receipts(ledger, root, args.receipt_source, change, findings + deep_added, approved_list)
-    except Fail as e:
-        print(f"unasked: {e}", file=sys.stderr)
-        return 2
-    except OSError as e:
+    except (Fail, OSError) as e:
+        if args.retro is None:   # looking back gives no verdict
+            sys.stdout.write(unscanned("json" if args.json else args.format, str(e)))
         print(f"unasked: {e}", file=sys.stderr)
         return 2
 
     if args.json:
         sys.stdout.write(as_json(result))
     elif args.format == "agent-json":
-        sys.stdout.write(directive_text(agent_directive(result["unasked"] + result["self_approved"], change.label, change.skipped)))
+        sys.stdout.write(directive_text(agent_directive(result["unasked"] + result["self_approved"], change.label, change.missing())))
     elif args.format == "pr-markdown":
         sys.stdout.write(pr_markdown(result, root, args.rev or ""))
     else:
         color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
         sys.stdout.write(render(result, max(1, args.top), args.all, color, easy=args.fail_on == "easy"))
     if change.skipped:
-        sys.stderr.write(f"unasked: incomplete scan, skipped {len(change.skipped)} untracked file(s)\n")
+        sys.stderr.write(f"unasked: incomplete scan, not checked: {_what_was_missed(change.skipped)}\n")
         return 2
     if args.fail_on:
         floor = next(f for f, key, _ in TIERS if key == args.fail_on)
@@ -9964,6 +11321,10 @@ def crashed(e: BaseException, argv) -> int:
     except Exception:
         text = f"{type(e).__name__}\n"
     sys.stderr.write(f"unasked: internal error, so this change was not checked\n{text}")
+    wanted = " ".join(argv)   # the arguments may be what broke, so they are only looked at, not parsed again
+    if not any(a == "--retro" or a.startswith("--retro=") for a in argv):
+        fmt = "agent-json" if re.search(r"--format[ =]agent-json\b", wanted) else "json" if re.search(r"--json\b|--format[ =]json\b", wanted) else ""
+        sys.stdout.write(unscanned(fmt, f"internal error: {text.strip().splitlines()[-1]}"))
     return 1 if any(a.startswith(("--claude-hook", "--agent-hook")) for a in argv) else 2
 
 

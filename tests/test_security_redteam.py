@@ -70,7 +70,13 @@ class ShellInjection(unittest.TestCase):
                                              f"    raise ValueError('{KEYS['github']}')\n", 1), encoding="utf-8")
             for args in ((), ("--json",), ("--format", "pr-markdown", "--fail-on", "hard"), ("--staged", "--fail-on", "hard")):
                 p = sh(repo.root, sys.executable, str(broken), *args)
-                self.assertEqual((p.returncode, p.stdout), (2, ""), args)
+                self.assertEqual(p.returncode, 2, args)
+                if args == ("--json",):   # whoever reads only the JSON must see that nothing was checked
+                    d = json.loads(p.stdout)
+                    self.assertEqual((d["verdict"], d["complete"], d["decisions"]), ("incomplete", False, []))
+                else:
+                    self.assertEqual(p.stdout, "", args)
+                self.assertNotIn(KEYS["github"], p.stdout)
                 self.assertIn("ValueError", p.stderr)
                 self.assertNotIn(KEYS["github"], p.stderr)
             # To an agent's hook 2 means "you may not stop", and a crash would say it again at every retry.
