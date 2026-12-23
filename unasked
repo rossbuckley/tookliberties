@@ -121,6 +121,8 @@ KINDS = {
         "Code released under a licence stays released under it."),
     "mcp-added": (68, "MCP servers added",
         "Every agent session in this workspace can call this server and pass repository context to it."),
+    "agent-config": (68, "agent instructions changed",
+        "Future agent runs in this repository follow these instructions without asking again."),
     "cli-flag-removed": (68, "CLI flags removed",
         "Scripts and docs that pass this flag break; you find them one failure at a time."),
     "export-removed": (66, "exports removed",
@@ -143,7 +145,7 @@ KINDS = {
         "Every environment that runs this now has a setting to know about; once some set it, the name is a contract."),
     "deploy-config": (50, "new deployment files",
         "Once a deploy depends on this file, how the service builds and runs is tied to it."),
-    "ci-weakened": (55, "CI checks weakened",
+    "ci-weakened": (68, "CI checks weakened",
         "Whatever this step caught now merges silently until someone notices it is gone."),
     "install-hook": (55, "install hooks added",
         "It runs on every machine that installs the project, including CI and your teammates' laptops."),
@@ -159,18 +161,16 @@ KINDS = {
         "Easy to delete, but anything it let through while live has already happened."),
     "error-swallowed": (48, "errors swallowed",
         "Failures here now pass silently; you learn about them from symptoms, not errors."),
-    "test-removed": (48, "tests removed",
+    "test-removed": (68, "tests removed",
         "Nothing fails when this breaks now; the regression it guarded can land unnoticed."),
-    "test-skipped": (47, "tests skipped",
+    "test-skipped": (67, "tests skipped",
         "A skipped test looks green; the regression it guarded can land unnoticed."),
-    "test-weakened": (48, "assertions weakened",
+    "test-weakened": (67, "assertions weakened",
         "The test still runs and passes, but it no longer pins down what it did; a regression there lands green."),
     "script-changed": (46, "build scripts changed",
         "CI and everyone's muscle memory run this; a quieter script hides failures until it is restored."),
     "file-deleted": (46, "files deleted",
         "Recoverable from git, but only if someone notices it is missing."),
-    "agent-config": (45, "agent instructions changed",
-        "Future agent runs in this repository follow these instructions without asking again."),
     "typecheck-loosened": (45, "checks loosened",
         "Every line written under the looser setting has to be fixed before it can be tightened again."),
     "debug-on": (45, "debug switches turned on",
@@ -179,7 +179,7 @@ KINDS = {
         "Easy to add back, unless something that was not in this diff still imports it."),
     "dependency-dev": (42, "new dev dependencies",
         "Dev-only, so it never ships, but the toolchain and CI now depend on it."),
-    "env-defaulted": (38, "env vars given fallbacks",
+    "env-defaulted": (41, "env vars given fallbacks",
         "One line to change. But a wrong fallback never fails loudly; it just runs with the wrong value."),
     "stub-left": (36, "things left unfinished",
         "It ships as a placeholder; whoever relies on it next will assume it is real."),
@@ -187,8 +187,8 @@ KINDS = {
         "The change records its own guess here; if the guess is wrong, everything built on it inherits the error."),
     "value-changed": (33, "values changed",
         "A one-line revert, though the old value was presumably chosen for a reason."),
-    "check-silenced": (30, "checks silenced",
-        "Easy to remove, but the problem it hides stays hidden until you do."),
+    "check-silenced": (66, "checks silenced",
+        "The problem it hides stays hidden, and so does every later one the same check would have caught here."),
     "default-guessed": (28, "guessed defaults",
         "One line to change. Nobody chose this value, though, so check it before it becomes the real one."),
     "mode-changed": (15, "files made executable", "One chmod to undo."),
@@ -300,6 +300,7 @@ class FileDiff:
     new_mode: str = ""
     hunks: list = field(default_factory=list)
     raw: list = field(default_factory=list)
+    test_lines: object = None  # new line numbers inside `#[cfg(test)]` items, worked out on first use
 
     @property
     def path(self):
@@ -433,6 +434,7 @@ class Change:
     list_basis_dir: object = None # dir_path -> [paths] in basis tree (git only)
     skipped: list = field(default_factory=list)  # untracked paths omitted during collection, with reasons
     behaviour_limited: bool = False
+    tip: str = ""             # the revision it ends at; empty for uncommitted work and stdin
 
     def log_text(self) -> str:
         """Commit messages, for Unasked-Approved trailers. Fetched on first use: most changes have nothing to
@@ -536,6 +538,11 @@ _LOCALE = _Pattern(r"(^|/)(locales?|i18n|l10n|langs?|languages?|translations?)/|
 
 
 def is_locale(p): return bool(_LOCALE.search(p))
+# Names used for tests in every language, wider than _TEST. Only the checks on plain numbers use it: a file that
+# merely looks like a test by its name still gets every other check.
+_TEST_NAME = _Pattern(r"(^|/)test_[^/]*\.\w+$|_test\.\w+$|\.spec\.\w+$", re.I)
+
+
 def is_noise(p): return base(p) in LOCKS or bool(_NOISE.search(p))
 def is_test(p): return bool(_TEST.search(p))
 def is_doc(p): return bool(_DOC.search(p)) and not _LICENSE.search(p)
@@ -596,6 +603,168 @@ def code_lines(c: Change, f: FileDiff, sign: str, comments=False):
         if not comments and is_comment(l.text):
             continue
         yield l
+
+
+# ── which lines of a Rust file are compiled only for its tests ───────────────
+
+_RUST_TOKEN = _Pattern(
+    r"""//[^\n]*|/\*|(?<![A-Za-z0-9_])[bc]?r(\#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\(?:u\{[^}]*\}|x..|.)|[^\\'\n])'|\#!?\[|[{}()\[\];]""",
+    re.S)
+_RUST_ITEM = _Pattern(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const|extern(?:\s*\"[^\"]*\")?)\s+)*"
+    r"(?:mod|fn|impl|struct|enum|union|trait|const|static|type|use|extern|unsafe)\b|macro_rules!|[\w:]+!\s*[({\[]")
+
+
+def _cfg_needs_test(expr: str) -> bool:
+    """Is `test`, `all(test, unix)`, ... true only in a test build? `not(test)` and `any(test, x)` are not."""
+    if expr == "test":
+        return True
+    m = re.fullmatch(r"(all|any)\((.*)\)", expr, re.S)
+    if not m:
+        return False
+    args, depth = [""], 0
+    for ch in m.group(2):
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and not depth:
+            args.append("")
+        else:
+            args[-1] += ch
+    needs = [_cfg_needs_test(a) for a in args if a]
+    return bool(needs) and (any if m.group(1) == "all" else all)(needs)
+
+
+def _rust_test_spans(src: str, whole: bool) -> list:
+    """(start, end) of every item under `#[cfg(test)]`. Brackets in strings, characters and comments do not count.
+    An item whose end is not found is left out when `src` is the whole file, and runs to the end of a fragment."""
+    toks, i = [], 0
+    while True:
+        m = _RUST_TOKEN.search(src, i)
+        if not m:
+            break
+        i = m.end()
+        if m.group(0) == "/*":   # Rust's block comments nest
+            depth = 1
+            while depth:
+                e = re.compile(r"/\*|\*/").search(src, i)
+                if not e:
+                    return []
+                depth, i = depth + (1 if e.group(0) == "/*" else -1), e.end()
+            toks.append((m.start(), i, "comment"))
+        else:
+            t = m.group(0)
+            toks.append((m.start(), i, "comment" if t[:2] == "//" else t if t in "{}()[];" or t[0] == "#" else "text"))
+
+    def close(k):   # index of the token that closes the bracket opened by token k
+        depth = 0
+        for j in range(k, len(toks)):
+            t = toks[j][2]
+            depth += (t in ("{", "(", "[", "#[", "#![")) - (t in ("}", ")", "]"))
+            if not depth:
+                return j
+        return None
+
+    spans, k = [], 0
+    while k < len(toks):
+        if toks[k][2] != "#[":
+            k += 1
+            continue
+        start, tested = toks[k][0], False
+        while k < len(toks) and toks[k][2] in ("#[", "comment"):   # the item's attributes, and comments between them
+            if toks[k][2] == "comment":
+                k += 1
+            else:
+                e = close(k)
+                if e is None:
+                    return spans
+                m = re.fullmatch(r"cfg\((.*?),?\)", re.sub(r"\s+", "", src[toks[k][1]:toks[e][0]]), re.S)
+                tested, k = tested or bool(m and _cfg_needs_test(m.group(1))), e + 1
+            if k < len(toks) and src[toks[k - 1][1]:toks[k][0]].strip():
+                break
+        if not tested or not _RUST_ITEM.match(src, re.compile(r"\s*").match(src, toks[k - 1][1]).end()):
+            continue   # a field, a match arm or a statement has no reliable end, so it is scanned as production
+        end = None
+        while k < len(toks) and end is None:
+            t = toks[k][2]
+            if t == ";":
+                end = toks[k][1]
+            elif t in ("{", "(", "["):
+                e = close(k)
+                if e is None:
+                    break
+                k = e
+                end = toks[e][1] if t == "{" else None
+            k += 1
+        if end is None:
+            if not whole:
+                spans.append((start, len(src)))
+            return spans
+        spans.append((start, end))
+    return spans
+
+
+_TEXT_TOKENS = [(re.compile(ext), _Pattern(rx, re.S)) for ext, rx in (
+    (r"\.pyi?$", r"""#[^\n]*|\"{3}(?:\\.|[^\\])*?\"{3}|'{3}(?:\\.|[^\\])*?'{3}|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""),
+    (r"\.rs$", r"""//[^\n]*|/\*.*?\*/|(?<![A-Za-z0-9_])[bc]?r(\#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\(?:u\{[^}]*\}|x..|.)|[^\\'\n])'"""),
+    (r"\.(?:[cm]?[jt]sx?|go|java|kt|swift|cs)$", r"""//[^\n]*|/\*.*?\*/|`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""))]
+
+
+def _in_text(path: str, texts: list) -> set:
+    """Which of these lines begin inside a string or a comment that an earlier one opened: text, not code."""
+    rx = next((r for ext, r in _TEXT_TOKENS if ext.search(path)), None)
+    if rx is None:
+        return set()
+    out, starts, pos = set(), [], 0
+    for t in texts:
+        starts.append(pos)
+        pos += len(t) + 1
+    n = 0
+    for m in rx.finditer("\n".join(texts)):
+        if "\n" not in m.group(0):
+            continue
+        while n < len(starts) and starts[n] <= m.start():
+            n += 1
+        while n < len(starts) and starts[n] < m.end():
+            out.add(n)
+            n += 1
+    return out
+
+
+def _side(c: Change, f: FileDiff, sign: str) -> list:
+    """One side of a file, whole when git has it: its lines before (`-`) or after (`+`) the change, without the
+    lines that are only text. Without git it is what the hunks show."""
+    fd = f if f.status in ("added", "deleted") else (c.refetch(f.path) if c.refetch else None) or f
+    lines = [l for h in fd.hunks for l in h if l.sign in (" ", sign)]
+    text = _in_text(f.path, [l.text for l in lines])
+    return [l for n, l in enumerate(lines) if n not in text]
+
+
+def _test_only(c: Change, f: FileDiff):
+    """A function: is this added line test code? By the file's name, or by the `#[cfg(test)]` item around it, read
+    from the whole new file when git has it. A line that shares test and production code counts as production."""
+    if is_test(f.path) or _TEST_NAME.search(f.path):
+        return lambda l: True
+    if not f.path.endswith(".rs"):
+        return lambda l: False
+
+    def look(l):
+        if f.test_lines is None:
+            f.test_lines = set()
+            fd = f if f.status == "added" else (c.refetch(f.path) if c.refetch else None)
+            for h in (fd or f).hunks:
+                lines = [x for x in h if x.sign != "-"]
+                src = "\n".join(x.text for x in lines)
+                if "cfg" not in src:
+                    continue
+                spans, pos, n = _rust_test_spans(src, whole=fd is not None), 0, 0
+                for x in lines:
+                    a, b = pos + len(x.text) - len(x.text.lstrip()), pos + len(x.text.rstrip())
+                    pos += len(x.text) + 1
+                    while n < len(spans) and spans[n][1] < b:
+                        n += 1
+                    if n < len(spans) and spans[n][0] <= a:
+                        f.test_lines.add(x.new)
+        return l.new in f.test_lines
+    return look
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1739,8 +1908,6 @@ _SEC = [  # (regex, kind, title, also look inside comments)
     (re.compile(r"""^\s*DEBUG\s*=\s*True\b|['"]?\bdebug['"]?\s*[:=]\s*true\b"""), "debug-on", "Debug mode turned on", False),
     (_Pattern(r""""(?:strict|noImplicitAny|strictNullChecks)"\s*:\s*false|"skipLibCheck"\s*:\s*true|ignore_errors\s*=\s*[Tt]rue|disallow_untyped_defs\s*=\s*[Ff]alse|--no-verify\b|ignoreBuildErrors\s*:\s*true|ignoreDuringBuilds\s*:\s*true"""),
      "typecheck-loosened", "Checks loosened", False),
-    (_Pattern(r"""@ts-(?:ignore|nocheck|expect-error)|eslint-disable|\#\s*type:\s*ignore|\#\s*noqa|//\s*nolint|\#\[allow\(|@SuppressWarnings|pylint:\s*disable|rubocop:disable|\bas any\b|istanbul ignore|pragma: no cover|\#\s*nosec|NOSONAR"""),
-     "check-silenced", "Check silenced", True),
 ]
 _SECRET_ASSIGN = _Pattern(r"""(?i)\b([\w.\-]*(?:pass(?:word|wd)?|secret|api[\-_]?key|access[\-_]?key|auth[\-_]?token|authorization|token|private[\-_]?key|signing[\-_]?key|credentials?)[\w\-]*)['"]?\s*[:=]\s*['"]([^'"\s]{8,})['"]""")
 _SECRET_TOKEN = _Pattern(
@@ -1748,6 +1915,8 @@ _SECRET_TOKEN = _Pattern(
     r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[baprs]-[A-Za-z0-9\-]{10,}|"
     r"AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})|"
     r"['\"]Bearer\s+([A-Za-z0-9_\-.~+/]{24,}={0,2})['\"]|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    # A quoted header that ends there, with more code after it and nothing like a key body, only names the format.
+    r"(?!['\"`]\s*(?:[)\]}:;]|,[ \t]*[^\s/#]|(?:not\s+)?in\b|and\b|or\b|[=!]=)(?![^\n]*[A-Za-z0-9+/]{40}))"
 )
 _PLACEHOLDER = _Pattern(r"(?i)x{4,}|\*{3,}|change.?me|your[_\-]|example|placeholder|dummy|sample|<.*>|\$\{|\{\{|"
                           r"process\.env|os\.environ|todo|redacted|fake")
@@ -1975,6 +2144,20 @@ def _redact_diff(lines) -> list:
     return out
 
 
+_TEST_KEY_WHY = ("Secret scanners match this in tests too, and GitHub push protection can reject the push. If the key is "
+                 "real, rotate it; if it is made up, build the string from pieces.")
+
+
+def _live_key(code: str):
+    """The match for a credential recognised by its shape, or None. A word such as FAKE inside a well-formed Stripe
+    live key does not make it a placeholder: scanners go by the shape."""
+    for m in _SECRET_TOKEN.finditer(code):
+        t = m.group(0)
+        if not (re.search(r"(?i)x{4,}", t) if re.match(r"[sr]k_live_", t) else _PLACEHOLDER.search(t)):
+            return m
+    return None
+
+
 _EMPTY_INNERHTML = re.compile(r"""^\s*(?:''|""|``)\s*(?P<term>[;,)\]}]|//|/\*|$)""")
 _CONTINUATION_OP = re.compile(r"^(?:\+(?!=)|\?|:|\.|`|\|\||&&|\?\?)")
 _PROSE_MSG_LINE = _Pattern(
@@ -2007,7 +2190,17 @@ def d_security(c: Change):
                         yield Finding("secret-possible", "Possible credential: a bearer value built from words",
                                       f.path, l.new, l.text[a:b], short="bearer value", hide=(secret,))
             continue
+        in_test = _test_only(c, f)
         if not is_app_code(f.path):
+            if is_test(f.path) and not is_noise(f.path):
+                # Only what has the shape of a real key: `password = "hunter2hunter2"` is what test files are made of.
+                for l in code_lines(c, f, "+"):
+                    m = _live_key(_strip_regex_lits(l.text))
+                    if m and not (m.group(2) and _bearer_shape(m.group(2)) != "generated"
+                                  and not _SECRET_TOKEN.match(m.group(2))):
+                        yield Finding("secret-committed", "Hardcoded credential in a test (looks like a live key)", f.path,
+                                      l.new, l.text, short="live key", why=_TEST_KEY_WHY,
+                                      hide=(m.group(1) or m.group(2) or m.group(0),))
             continue
         next_code = {}
         for h in f.hunks:
@@ -2032,8 +2225,6 @@ def d_security(c: Change):
                     continue
                 hit_m = None
                 for m in rx.finditer(target_text):
-                    if m.group(0) == "as any" and (commented or not re.search(r"\.[cm]?tsx?$", f.path)):
-                        continue   # a TypeScript cast, not the English words "as any"
                     if not _SHELLISH.search(f.path) and _CLI_MSG_TOKEN.match(m.group(0)) and _PROSE_MSG_LINE.match(target_text):
                         continue   # a diagnostic/error message naming a CLI flag, not executing it
                     if not _SHELLISH.search(f.path) and m.group(0) == "--no-verify" and re.search(
@@ -2055,11 +2246,11 @@ def d_security(c: Change):
                     break
             if commented:
                 continue
-            m = _SECRET_TOKEN.search(code_clean)
-            if m and not _PLACEHOLDER.search(m.group(0)):
+            m = _live_key(code_clean)
+            if m:
                 secret_val = next((g for g in m.groups() if g), m.group(0))
                 yield Finding("secret-committed", "Hardcoded credential (looks like a live key)", f.path, l.new,
-                              l.text, short="live key", hide=(secret_val,))
+                              l.text, short="live key", why=_TEST_KEY_WHY if in_test(l) else "", hide=(secret_val,))
                 continue
             m = _SECRET_ASSIGN.search(code_clean)
             if m and not _PLACEHOLDER.search(m.group(2)) and _is_secret_name(m.group(1), m.group(2)):
@@ -2068,12 +2259,13 @@ def d_security(c: Change):
                     # No subjects, like every finding above: "add stripe_api_key config" is not a request
                     # to commit the key itself.
                     yield Finding("secret-committed", f"Hardcoded credential: `{m.group(1)}`", f.path, l.new,
-                                  l.text, short=f"`{m.group(1)}`", hide=(val,))
+                                  l.text, short=f"`{m.group(1)}`", why=_TEST_KEY_WHY if in_test(l) else "",
+                                  hide=(val,))
                     continue
             real = next((v for _, v, ok in _value_credentials(code_clean) if ok), None)
             if real:
                 yield Finding("secret-committed", "Hardcoded credential (by its value)", f.path, l.new, l.text,
-                              short="credential", hide=(real,))
+                              short="credential", why=_TEST_KEY_WHY if in_test(l) else "", hide=(real,))
 
 
 # ── configuration read from the environment ─────────────────────────────────
@@ -2082,7 +2274,7 @@ _ENV = _Pattern(r"""process\.env\.([A-Z][A-Z0-9_]+)|process\.env\[['"]([A-Z][A-Z
                   r"""os\.environ(?:\.get)?\s*[\[(]\s*['"]([A-Z][A-Z0-9_]+)['"]|os\.getenv\(\s*['"]([A-Z][A-Z0-9_]+)['"]|"""
                   r"""ENV(?:\.fetch)?\s*[\[(]\s*['"]([A-Z][A-Z0-9_]+)['"]|os\.(?:Getenv|LookupEnv)\(\s*"([A-Z][A-Z0-9_]+)\"|"""
                   r"""env::var\(\s*"([A-Z][A-Z0-9_]+)\"|System\.getenv\(\s*"([A-Z][A-Z0-9_]+)\"|"""
-                  r"""\b(?:getenv|env)\(\s*['"]([A-Z][A-Z0-9_]+)['"]|\$\{([A-Z][A-Z0-9_]+)(?=:-)""")
+                  r"""\b(?:getenv|(?<!\.)env)\(\s*['"]([A-Z][A-Z0-9_]+)['"]|\$\{([A-Z][A-Z0-9_]+)(?=:-)""")
 # A fallback is `X || v`, `X ?? v`, `X or v`, `${X:-v}`, or a second argument inside the same call:
 # `get("X", v)`. A comma after the call has closed, `open(fetch("X"), "a")`, is somebody else's argument.
 _AFTER_NAME = r"""^\s*['"]?\s*(?:,\s*|\]?\s*\)?\s*(?:\|\||\?\?|\bor\b|:-)\s*)"""
@@ -2094,6 +2286,11 @@ _COMMON_ENV = {"NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "COLORTE
                "LOGNAME", "PATH", "PWD", "SHELL", "LANG", "LC_ALL", "TZ", "TMPDIR", "TEMP", "TMP", "EDITOR", "VISUAL",
                "PAGER", "DEBUG", "NODE_ENV", "HOSTNAME", "COLUMNS", "LINES", "DISPLAY", "APPDATA", "LOCALAPPDATA",
                "USERPROFILE", "GITHUB_ACTIONS"}
+
+
+# Not what ships: experiments, demos, build scripts, CI, and whatever they wrote down.
+_NOT_SHIPPED = _Pattern(r"(?i)(?:^|/)(?:experiments?|examples?|demos?|bench(?:marks?)?|evidence|research|results?|reports?|samples?|docs?|scripts?|"
+                        r"tools?|hack|ci|\.github|\.gitlab|\.circleci|docker)/|\.(?:sh|bash|zsh|ps1)$|(?:^|/)(?:action|\.gitlab-ci)\.ya?ml$")
 
 
 def d_env(c: Change):
@@ -2124,7 +2321,8 @@ def d_env(c: Change):
                                       l.text, short=f"`{name}`", hide=(val.strip("'\""),))
                     else:
                         yield Finding("env-defaulted", f"`{name}` falls back to {clip(val, 36)}", f.path, l.new, l.text,
-                                      short=f"`{name}` → {clip(val, 20)}", subjects=(name,), value=val.strip("'\""))
+                                      short=f"`{name}` → {clip(val, 20)}", subjects=(name,), value=val.strip("'\""),
+                                      score=38 if _NOT_SHIPPED.search(f.path) else -1)
                 elif not lit and (e := _FALLBACK_EXPR.match(rest)) and e.group(1) not in ("nil", "None", "null", "undefined"):
                     if name not in seen and c.is_new(name):   # optional: the code computes a value without it
                         seen.add(name)
@@ -2144,6 +2342,7 @@ _NUM = r"""(?:-?\d[\d_]*(?:\.\d+)?(?:e\d+)?(?:\s*\*\s*\d[\d_]*)*|['"]\d+\s?(?:ms
 _BRACKETS = r"""\[(?:[^\[\]=:\n]|\[[^\[\]=:\n]*\])*\]"""
 _TYPE = rf"""[A-Za-z_][\w.]*(?:{_BRACKETS})?\??(?:\s*\|\s*[A-Za-z_][\w.]*(?:{_BRACKETS})?\??)*"""
 _ASSIGN = _Pattern(rf"""(?<![\w.$])([A-Za-z_$][\w$.\-]*?)['"]?\s*(?::\s*{_TYPE}\s*)?(?:=(?![=>])|:=|:(?!:))\s*({_NUM})\s*(?=[,;)}}\]]|$|\#|//)""")
+_ZERO = re.compile(r"-?0[0_]*(?:\.0+)?(?:e\d+)?")   # `0usize` and `0.0f64` never match _ASSIGN
 _STR_DEFAULT = _Pattern(r"""(?i)(?<![\w.])([\w.]*?(?:time_?zone|tz|locale|currency|language|encoding|charset|region|country))['"]?\s*(?::\s*\w+\s*)?(?:=(?![=>])|:(?!:))\s*['"]([A-Za-z][\w/\-+]{1,30})['"]""")
 _KNOBS = {"timeout", "timeouts", "ttl", "retry", "retries", "attempts", "max", "min", "limit", "limits", "threshold",
           "interval", "delay", "backoff", "concurrency", "workers", "threads", "replicas", "expiry", "expires",
@@ -2152,6 +2351,9 @@ _KNOBS = {"timeout", "timeouts", "ttl", "retry", "retries", "attempts", "max", "
 _SIZED = {"batch", "page", "pool", "chunk", "buffer", "queue", "cache", "upload", "file", "body", "payload", "request"}
 _LAYOUT = {"width", "height", "font", "margin", "padding", "opacity", "zindex", "index", "radius", "color", "flex",
            "gap", "top", "left", "right", "bottom", "x", "y", "z", "col", "indent", "tab"}
+_CAPS = {"timeout", "timeouts", "ttl", "retry", "retries", "attempts", "max", "limit", "limits", "threshold", "backoff",
+         "concurrency", "workers", "threads", "replicas", "expiry", "expires", "expiration", "expire", "quota", "capacity",
+         "cooldown", "grace", "budget", "size"}   # of the knobs, those that stop something once it is reached
 _COUNTED = {"retry", "retries", "attempts", "replicas", "workers", "concurrency"}
 
 
@@ -2214,9 +2416,13 @@ def d_defaults(c: Change):
     for f in c.files:
         if not is_app_code(f.path) or _STYLE.search(f.path) or manifest_kind(f.path) or f.status == "deleted":
             continue
-        is_cfg = bool(re.search(r"(?i)\.(?:json5?|ya?ml|toml)$|(?:^|/)(?:config|settings|defaults|constants|env)\b", f.path))
+        is_cfg_name = bool(re.search(r"(?i)(?:^|[/._-])(?:configs?|settings|defaults|constants|env)\b", f.path))
+        is_cfg = is_cfg_name or bool(re.search(r"(?i)\.(?:json5?|ya?ml|toml)$", f.path))
+        # A JSON file that is not configuration holds what a program wrote down, not what somebody chose.
+        ships = not _NOT_SHIPPED.search(f.path) and (is_cfg_name or not re.search(r"(?i)\.(?:json5?|jsonl|csv)$", f.path))
         old_keys = {m.group(1).split(".")[-1] for l in f.lines("-") for m in _ASSIGN.finditer(l.text)}
         old_keys |= {m.group(1).split(".")[-1] for l in f.lines("-") for m in _STR_DEFAULT.finditer(l.text)}
+        in_test = _test_only(c, f)
         obj_ctx = {}
         for h in f.hunks:
             seq = [x for x in h if x.sign != "-"]
@@ -2236,11 +2442,15 @@ def d_defaults(c: Change):
                 leaf = key.split(".")[-1]
                 if not _is_knob(key) or leaf in old_keys:
                     continue
-                if val in ("0", "-1") or (val == "1" and not (set(words(leaf)) & _COUNTED)):
+                if val == "-1" or _ZERO.fullmatch(val) or (val == "1" and not (set(words(leaf)) & _COUNTED)):
                     continue   # initialisers, not choices
+                if in_test(l):
+                    continue   # a number a test runs with
+                cap = dict(score=42, why="Nobody chose this number. It bites only once real traffic or data reaches it, "
+                           "and by then other code may count on it.") if ships and set(words(leaf)) & _CAPS else {}
                 yield Finding("default-guessed", f"Guessed default: `{leaf}` = {val}", f.path, l.new, l.text,
                               short=f"`{leaf}` = {val}", subjects=_knob_subjects(key) + _place_subjects(f, l),
-                              value=val.strip("'\""))
+                              value=val.strip("'\""), **cap)
             for m in _STR_DEFAULT.finditer(l.text):
                 leaf = m.group(1).split(".")[-1]
                 if leaf in old_keys:
@@ -2288,7 +2498,7 @@ def _expression(line):
     if len(line) > 320 or re.search(r"\\(?![tn])", line):
         return None
     text = line.strip()
-    if text.startswith(("if ", "elif ")) and text.endswith(":"):
+    if text.startswith(("if ", "elif ", "while ")) and text.endswith(":"):
         role, expr = text[:-1].split(None, 1)
     elif text.startswith("return "):
         role, expr = "return", text[7:]
@@ -2357,7 +2567,10 @@ def _example_value(node, env):
         raise ValueError
     if isinstance(node, ast.UnaryOp):
         return {ast.USub: op.neg, ast.UAdd: op.pos, ast.Not: op.not_}[type(node.op)](val(node.operand))
-    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+    if isinstance(node, ast.Compare) and len(node.ops) > 1:   # a < b < c is (a < b) and (b < c)
+        ends = [node.left, *node.comparators]
+        return all(_example_value(ast.Compare(ends[i], [o], [ends[i + 1]]), env) for i, o in enumerate(node.ops))
+    if isinstance(node, ast.Compare):
         a, b = val(node.left), val(node.comparators[0])
         operation = type(node.ops[0])
         if operation in (ast.In, ast.NotIn):
@@ -2434,6 +2647,10 @@ def _example_inputs(nodes):
             if type(v) in (int, float):
                 yield v
                 yield v + 1
+                if type(v) is int and 0 <= v <= 60 and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                                                           and n.func.id == "len" for n in nodes):
+                    yield "a" * v
+                    yield "a" * (v + 1)
             if isinstance(v, str):
                 yield v
                 yield v.upper()
@@ -2441,10 +2658,30 @@ def _example_inputs(nodes):
     yield from (100, 0, 1.23456, 1, -1, 120, None, [2, 1, 2], [True, False], ["a", "b"], ["", "a"], [0, 1, None])
 
 
+_PLAIN_COMPARE = _Pattern(r"\s*(if|elif|while)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(<=|>=|==|!=|<|>)\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*:\s*(?:\#.*)?")
+
+
+def _boundary_example(old, new):
+    """`if a >= b:` became `if a > b:`. Two plain names and one operator: which numbers tell them apart is certain."""
+    import operator as op
+    a, b = _PLAIN_COMPARE.fullmatch(old), _PLAIN_COMPARE.fullmatch(new)
+    if not a or not b or _indent(old) != _indent(new) or a.group(1, 2, 4) != b.group(1, 2, 4) or a[2] == a[4]:
+        return None
+    ops = {"<": op.lt, "<=": op.le, ">": op.gt, ">=": op.ge, "==": op.eq, "!=": op.ne}
+    for x, y in ((1, 1), (1, 2), (2, 1)):
+        before, after = ops[a[3]](x, y), ops[b[3]](x, y)
+        if before != after:
+            return {"variable": f"{a[2]} and {a[4]}", "input": str(x) if x == y else f"{x} and {y}", "before": repr(before),
+                    "after": repr(after), "role": a[1], "synthetic": True}
+    return None
+
+
 def _behaviour_example(old, new):
     import ast
     a, b = _expression(old), _expression(new)
-    if not a or not b or a[0] != b[0] or ast.dump(a[1]) == ast.dump(b[1]):
+    if not a or not b:
+        return _boundary_example(old, new)
+    if a[0] != b[0] or ast.dump(a[1]) == ast.dump(b[1]):
         return None
     _, role, variable = a[0]
     nodes = list(ast.walk(a[1])) + list(ast.walk(b[1]))
@@ -2453,7 +2690,7 @@ def _behaviour_example(old, new):
     for sample in _example_inputs(nodes):
         try:
             before, after = (_example_value(t, {variable: sample}) for t in (a[1], b[1]))
-            if role in ("if", "elif"):
+            if role in ("if", "elif", "while"):
                 before, after = bool(before), bool(after)
             if before == after or isinstance(before, set) or isinstance(after, set):
                 continue
@@ -2464,7 +2701,7 @@ def _behaviour_example(old, new):
                     "role": role, "synthetic": True}
         except (ArithmeticError, LookupError, TypeError, ValueError):
             continue
-    return None
+    return _boundary_example(old, new)
 
 
 def d_behaviour(c: Change):
@@ -2488,7 +2725,7 @@ def d_behaviour(c: Change):
                 example = _behaviour_example(old.text, new.text)
                 if example:
                     role = example["role"]
-                    title = ("Condition changed" if role in ("if", "elif") else
+                    title = ("Condition changed" if role in ("if", "elif", "while") else
                              "Return value changed" if role == "return" else f"Calculation changed for {role}")
                     yield Finding("behaviour-changed", title, f.path, new.new, new.text, example=example,
                                   previous=old.text, short=title,
@@ -2500,7 +2737,7 @@ def d_values(c: Change):
     for f in c.files:
         if not is_app_code(f.path) or _STYLE.search(f.path) or manifest_kind(f.path):
             continue
-        found = []
+        found, in_test = [], _test_only(c, f)
         for h in f.hunks:
             pool = {}
             for l in h:
@@ -2526,7 +2763,7 @@ def d_values(c: Change):
                         if not km or not set(words(km.group(1).split(".")[-1])) & _TIMED_CALLS:
                             continue
                     key = km.group(1).split(".")[-1]
-                    if set(words(key)) & _LAYOUT:
+                    if set(words(key)) & _LAYOUT or (rx is _NUMTOK and in_test(a)):
                         continue
                     found.append(Finding("value-changed", f"{verb} `{key}`: {olds[diff].group(0)} → {news[diff].group(0)}",
                                          f.path, a.new, a.text, short=f"`{key}` {olds[diff].group(0)} → {news[diff].group(0)}",
@@ -2545,6 +2782,11 @@ _SHELLISH = _Pattern(r"\.(sh|bash|zsh|ya?ml)$|(^|/)(Makefile|Dockerfile[\w.\-]*|
 _PROMISE_SWALLOW = _Pattern(r"\.catch\(\s*(?:\(\s*\w*\s*\)|\w+|function\s*\(\w*\))\s*(?:=>)?\s*(?:\{\s*\}|null|undefined|void 0|\(\s*\))\s*\)|\.catch\(\s*(?:noop|\(\)\s*=>\s*\{\s*\})\s*\)")
 
 
+# A module that may not be installed, or does not exist on this platform. Going on without it is the point.
+_IMPORT_ERR = r"(?:ImportError|ModuleNotFoundError)"
+_OPTIONAL_IMPORT = _Pattern(rf"^\s*except\s+(?:{_IMPORT_ERR}|\(\s*{_IMPORT_ERR}(?:\s*,\s*{_IMPORT_ERR})*\s*,?\s*\))\s*(?:as\s+\w+\s*)?:")
+
+
 def d_errors(c: Change):
     for f in c.files:
         if not is_code(f.path) or is_test(f.path) or f.status == "deleted":
@@ -2560,6 +2802,7 @@ def d_errors(c: Change):
                         continue
                     if (line.sign == "+" and previous and previous.sign == " "
                             and _indent(line.text) > _indent(previous.text)
+                            and not _OPTIONAL_IMPORT.match(previous.text)
                             and re.match(r"^\s*except\b.*:\s*(#.*)?$", previous.text)
                             and re.fullmatch(r"\s*(?:pass|continue|\.\.\.|return(?:\s+None)?)\s*(?:#.*)?", line.text)):
                         header = previous.text.strip()
@@ -2569,7 +2812,7 @@ def d_errors(c: Change):
             adds = [l for l in h if l.sign == "+" and l.text.strip()]
             for i, l in enumerate(adds):
                 t = l.text.strip()
-                if is_comment(t) or norm(t) in c.removed_norm:
+                if is_comment(t) or norm(t) in c.removed_norm or _OPTIONAL_IMPORT.match(t):
                     continue
                 rest = [x.text.strip() for x in adds[i + 1:i + 3]]
                 nxt = rest[0] if rest else ""
@@ -2592,7 +2835,10 @@ def d_errors(c: Change):
 
 # ── tests that stopped testing ──────────────────────────────────────────────
 
-_SKIP = _Pattern(r"""\b(?:it|test|describe|context)\.(skip|only|todo)\(|\b(xit|xdescribe|xtest|fit|fdescribe)\(|@pytest\.mark\.(skip|skipif|xfail)|@unittest\.skip|pytest\.skip\(|\bt\.Skip(?:f|Now)?\(|@Ignore\b|@Disabled\b|\#\[ignore\]""")
+_SKIP = _Pattern(
+    r"""(?<![\w.$])(?:it|test|describe|context|suite)(?:\.\w+)*\.(?P<js>skip|only|todo)\(|(?<![\w.$])(?P<js2>xit|xdescribe|xcontext|xtest|fit|fdescribe)\(\s*['"`]|"""
+    r"""@pytest\.mark\.(?P<py>skipif|skip|xfail)\b|@unittest\.(?P<ut>skipIf|skipUnless|skip)\b|^\s*pytestmark\s*=\s*pytest\.mark\.(?P<mod>skip)\b|"""
+    r"""\b(?P<call>pytest\.skip|t\.Skip(?:f|Now)?)\(|(?P<jv>@Ignore|@Disabled)\b|^\s*\#\[(?P<rs>ignore)\b""")
 _TEST_DECL = _Pattern(r"""^\s*(?:async\s+)?def\s+(test_\w+)|\b(?:it|test)\(\s*['"`]([^'"`]+)|^func\s+(Test\w+)|^\s*(?:public\s+)?(?:void|fun)\s+(test\w+)\s*\(""")
 _ASSERT = _Pattern(r"\b(assert\w*|expect\(|require\.\w+\(|t\.(Error|Fatal)\w*\()")
 
@@ -2619,39 +2865,194 @@ def _renamed_tests(f):
     return renamed
 
 
-def d_tests(c: Change):
+_JS_TEST = _Pattern(r"""(?<![\w.$])[xf]?(?:it|test|describe|context|suite)(?:\.\w+(?:\([^()]*\))?)*\(\s*(['"`])(.*?)\1""")
+_JS_CASE = _Pattern(r"""(?<![\w.$])[xf]?(?:it|test)(?:\.\w+(?:\([^()]*\))?)*\(\s*(['"`])(.*?)\1""")
+_RUST_TEST_ATTR = _Pattern(r"^\s*#\[\s*(?:(?:\w+::)*test\b|rstest\b|test_case\b|wasm_bindgen_test\b)")
+_DECL_NAME = _Pattern(r"\b(?:def|class|fn|func|function|void|fun|mod)\s+([A-Za-z_]\w*)")
+_HELPER_CHECK = _Pattern(r"(?i)\w*(?:check|verify|expect|assert|ensure|validate|should|require|must|raises|snapshot)\w*!?\s*[(.]")
+_FILLER = re.compile(r"\s*(?:pass|\.\.\.|return(?:\s+None)?;?|todo!\(.*\);?|print\w*!?\(.*\);?|console\.log\(.*\);?)\s*(?:#.*)?$")
+
+
+def _asserts(path: str, text: str) -> bool:
+    if path.endswith(".rs"):   # `.expect("...")` unwraps; it does not check a result against anything
+        return bool(re.search(r"\b(?:debug_)?assert\w*!", _bare_code(text)))
+    return bool(_ASSERT.search(_bare_code(text)))
+
+
+def _tests_of(path: str, lines: list) -> dict:
+    """{test name: its lines}. A test ends where the indentation comes back, which formatters in all of these
+    languages keep; a closing bracket at the same level still belongs to it."""
+    out, cur, level, attr, rust = {}, None, 0, False, path.endswith(".rs")
+    js = bool(re.search(r"\.[cm]?[jt]sx?$", path))
+    for l in lines:
+        t = l.text
+        if not t.strip():
+            continue
+        depth, name = _indent(t), None
+        if rust:
+            if _RUST_TEST_ATTR.match(t):
+                attr = True
+            elif attr and not is_comment(t) and not t.lstrip().startswith("#["):
+                m = re.search(r"\bfn\s+(\w+)", t)
+                name, attr = m and m.group(1), False
+        elif not is_comment(t):
+            m = _JS_CASE.search(t) if js else _TEST_DECL.search(t)
+            name = m and (m.group(2) if js else next(g for g in m.groups() if g))
+        if name:
+            cur, level = out.setdefault(name, []), depth
+            cur.append(l)
+        elif cur is not None:
+            closes = t.lstrip()[0] in ")}]"
+            if depth > level or closes:
+                cur.append(l)
+            if depth <= level and (not closes or t.lstrip()[0] == "}"):
+                cur = None
+    return out
+
+
+def _skips_of(path: str, lines: list) -> dict:
+    """{what is skipped: (line, how)}: the name on the line, the test an attribute stands on, or the one around a call."""
+    out = {}
+    for n, l in enumerate(lines):
+        m = None if is_comment(l.text) else _SKIP.search(_bare_code(l.text))
+        if not m:
+            continue
+        how = next(k for k, v in m.groupdict().items() if v)
+        word, name = m.group(how), ""
+        if (how in ("js", "js2") and not re.search(r"\.[cm]?[jt]sx?$|\.vue$", path) and not (how == "js2" and path.endswith(".rb"))
+                or how == "rs" and not path.endswith(".rs")):
+            continue
+        if how in ("js", "js2"):
+            got = _JS_TEST.search(l.text)
+            name = got.group(2) if got else norm(l.text)
+        elif how == "mod":
+            name = "the whole module"
+        elif how == "call":
+            near = next((x for x in reversed(lines[max(0, n - 12):n]) if x.text.strip() and _indent(x.text) < _indent(l.text)), None)
+            if near is not None and re.match(r"\s*(?:\}\s*)?(?:if|else|elif|except|case|switch|for|while)\b", near.text):
+                word = "if"
+            own = next((g for x in reversed(lines[:n + 1]) if _indent(x.text) < _indent(l.text) and (g := _DECL_NAME.search(x.text))), None)
+            name = own.group(1) if own else ""
+        else:
+            own = next((g for x in lines[n:n + 12] if not is_comment(x.text) and (g := _DECL_NAME.search(_bare_code(x.text)))), None)
+            name = own.group(1) if own else ""
+        if word == "xfail" and re.search(r"\bstrict\s*=\s*True", l.text):
+            word = "if"        # it still runs, and passing when it should not is a failure
+        if word in ("skipif", "skipIf", "skipUnless") and re.search(r"\(\s*(?:True|1)\s*[,)]", l.text):
+            word = "skip"      # a condition that is always true is no condition
+        out.setdefault(name or norm(l.text), (l, word))
+    return out
+
+
+def _dropped_names(c: Change) -> set:
+    """What production code declared before this change and no longer mentions: a test of it has nothing left to test."""
+    gone = set()
     for f in c.files:
-        if not is_test(f.path) or is_noise(f.path):
+        if not is_app_code(f.path) or f.status == "renamed" and not f.hunks:
             continue
+        lines = [l for l in _side(c, f, "-")]
+        if f.path.endswith(".rs"):
+            src, pos, inside = "\n".join(l.text for l in lines), 0, set()
+            spans = _rust_test_spans(src, whole=True) if "cfg" in src else []
+            for l in lines:
+                if any(a <= pos + len(l.text) - len(l.text.lstrip()) < b for a, b in spans):
+                    inside.add(id(l))
+                pos += len(l.text) + 1
+            lines = [l for l in lines if id(l) not in inside]
+        for l in lines:
+            if l.sign == "-" and not is_comment(l.text):
+                code = _bare_code(l.text)
+                gone.update(_DECL_NAME.findall(code))
+                gone.update(re.findall(r"\b(?:const|let|var|struct|enum|trait|type|interface|static)\s+(?:mut\s+)?(\w+)", code))
+                gone.update(re.findall(r"(?:^\s*|[{,(]\s*|\.)([A-Za-z_]\w*)\s*(?::(?!:)|=(?!=))", code))
+    here = set(re.findall(r"\w+", c.added_code))
+    return {w for w in gone if len(w) >= 3 and w not in here and w not in _LANG_WORDS}
+
+
+def d_tests(c: Change):
+    files = [f for f in c.files if not is_noise(f.path) and (is_test(f.path) or f.path.endswith(".rs"))]
+    if not files:
+        return
+    sides = {}
+    for f in files:
+        if f.path.endswith(".rs") and not is_test(f.path) and not any("#[" in l.text or "assert" in l.text for h in f.hunks for l in h
+                                                                     if l.sign != " "):
+            continue   # production Rust with no test line touched
+        old = [] if f.status == "added" else _side(c, f, "-")
+        new = [] if f.status == "deleted" else _side(c, f, "+")
+        sides[f.path] = (f, _tests_of(f.path, old), _tests_of(f.path, new), _skips_of(f.path, old), _skips_of(f.path, new))
+    dropped = None
+    fresh = [body if name not in was else [body[0], *(l for l in body[1:] if l.sign == "+")]
+             for _, was, now, *_ in sides.values() for name, body in now.items()]
+    fresh_words = [{w for l in body[1:] for w in _assert_idents(l.text)} for body in fresh]
+    every_new = {n for _, _, now, *_ in sides.values() for n in now}
+    # A skip that went away together with its name is a renamed or moved test: it pays for one that came with a new name.
+    spent = sum(1 for _, was, now, old_skips, new_skips in sides.values() for n in old_skips if n not in new_skips and n not in now)
+
+    def uses(body):   # the words its assertions use, or all of it when it has none
+        checks = [l for l in body if _ASSERT.search(l.text)]
+        return {w for l in (checks or body[1:]) for w in _assert_idents(l.text)}
+
+    for path, (f, was, now, old_skips, new_skips) in sides.items():
         if f.status == "deleted":
-            yield Finding("test-removed", f"Deleted test file: {f.path}", f.path, 1, sign="-", short=base(f.path),
-                          subjects=(base(f.path), base(f.path).split(".")[0]))
+            if not is_test(path) or was and all(n in every_new or n in c.added_code for n in was):
+                continue   # its tests are all somewhere else now
+            stem = lambda p: re.sub(r"(?i)(?:^|[._-])(?:tests?|specs?)(?=$|[._-])|tests?$", "", base(p).split(".")[0]).strip("._-").lower()
+            went = any(g.status == "deleted" and not is_test(g.path) and stem(g.path) == stem(path) for g in c.files)
+            yield Finding("test-removed", f"Deleted test file: {path}", path, 1, sign="-", short=base(path),
+                          subjects=(base(path), base(path).split(".")[0]), score=30 if went else 48)
             continue
-        for l in code_lines(c, f, "+"):
-            m = _SKIP.search(l.text)
-            if m:
-                narrowed = "only" in m.group(0) or re.match(r"\b(fit|fdescribe)", m.group(0))
-                title = "Suite narrowed to one test" if narrowed else "Test skipped"
-                yield Finding("test-skipped", f"{title}: `{clip(l.text, 50)}`", f.path, l.new, l.text, short=f"`{clip(l.text, 30)}`")
-        gone = []
-        renamed = _renamed_tests(f)
-        for l in f.lines("-"):
-            if l.old in renamed:
+        for name, (l, word) in new_skips.items():
+            if l.sign != "+" or name in old_skips:
                 continue
-            m = _TEST_DECL.search(l.text)
-            if m:
-                name = next(g for g in m.groups() if g)
-                if name not in c.added_code:
-                    gone.append((name, l))
-        for name, l in gone:
-            yield Finding("test-removed", f"Removed test: {clip(name, 56)}", f.path, l.old, l.text, sign="-",
-                          short=f"'{clip(name, 30)}'", subjects=(name,))
-        if not gone:
-            minus = [l for l in f.lines("-") if _ASSERT.search(l.text) and norm(l.text) not in c.added_norm]
-            plus = sum(1 for l in f.lines("+") if _ASSERT.search(l.text))
+            if name not in was and spent > 0:
+                spent -= 1
+                continue
+            narrowed = word in ("only", "fit", "fdescribe")
+            soft = 34 if word in ("skipif", "skipIf", "skipUnless", "if", "todo") else -1
+            title = "Suite narrowed to one test" if narrowed else "Test skipped on a condition" if soft > 0 else "Test skipped"
+            yield Finding("test-skipped", f"{title}: `{clip(l.text, 50)}`", path, l.new, l.text, short=f"`{clip(l.text, 30)}`",
+                          subjects=(name,), score=soft)
+        renamed, flagged = _renamed_tests(f), False
+        for name, body in was.items():
+            head = next((l for l in body if l.sign == "-"), body[0])
+            if name not in now:
+                if any(l.sign == "-" and l.old in renamed for l in body) or name in every_new or name in c.added_code:
+                    continue
+                if any(len(body) > 1 and [norm(l.text) for l in b[1:]] == [norm(l.text) for l in body[1:]] for b in fresh):
+                    continue   # the same body under another name
+                dropped = _dropped_names(c) if dropped is None else dropped
+                mine = uses(body)
+                named = lambda x: set(re.findall(r"[^\W_]+", x.lower())) - {"test"}
+                covered = any(len(named(name) & named(x)) >= 0.5 * min(len(named(name)), len(named(x))) >= 1
+                              for x in now if x not in was) or bool(mine) and any(len(mine & words) >= 0.6 * len(mine) for words in fresh_words)
+                about = {w for l in body[1:] for w in re.findall(r"\w+", _bare_code(l.text))}
+                flagged = True
+                yield Finding("test-removed", f"Removed test: {clip(name, 56)}", path, head.old, head.text, sign="-",
+                              short=f"'{clip(name, 30)}'", subjects=(name,), score=30 if covered or about & dropped else -1)
+                continue
+            after = now[name]
+            lost = [l for l in body if l.sign == "-" and _asserts(path, l.text) and not is_comment(l.text) and norm(l.text) not in c.added_norm]
+            left = sum(_asserts(path, l.text) and not is_comment(l.text) for l in after)
+            if not lost or left >= sum(_asserts(path, l.text) and not is_comment(l.text) for l in body):
+                continue
+            wrote = [l.text for l in after if l.sign == "+" and _is_code_line(l) and not _FILLER.match(l.text)]
+            if wrote and (left or any(_HELPER_CHECK.search(_bare_code(t)) for t in wrote)):
+                continue   # rewritten, not just cut
+            dropped = _dropped_names(c) if dropped is None else dropped
+            lost = [l for l in lost if not _assert_idents(l.text) & dropped]
+            if lost:
+                flagged = True
+                n = len(lost)
+                yield Finding("test-weakened", f"{n} assertion{'s' * (n != 1)} deleted from {clip(name, 44)}"
+                              + ("" if left else ", none left"), path, lost[0].old, lost[0].text, sign="-",
+                              short=clip(name, 30), subjects=(name,))
+        if not flagged and is_test(path):
+            minus = [l for l in f.lines("-") if _asserts(path, l.text) and norm(l.text) not in c.added_norm]
+            plus = sum(1 for l in f.lines("+") if _asserts(path, l.text))
             if len(minus) - plus >= 2:
-                yield Finding("test-removed", f"{len(minus) - plus} fewer assertions in {base(f.path)}", f.path, minus[0].old,
-                              minus[0].text, sign="-", short=base(f.path), score=36)   # a line count: weak evidence
+                yield Finding("test-removed", f"{len(minus) - plus} fewer assertions in {base(path)}", path, minus[0].old,
+                              minus[0].text, sign="-", short=base(path), score=36)   # a line count: weak evidence
 
 
 # ── assertions that still run but check less ───────────────────────────────
@@ -2660,6 +3061,7 @@ def d_tests(c: Change):
 
 _TAUTOLOGY = _Pattern(
     r"^\s*(?:assert\s*\(?\s*(?:True|1)\s*\)?\s*(?:,|$)"                 # assert True
+    r"|(?:debug_)?assert!\(\s*true\s*[,)]"                             # assert!(true)
     r"|assert\s+(\S+)\s*==\s*\1\s*(?:,|$)"                              # assert x == x
     r"|assert\s+.+\bin\s*[(\[{]\s*True\s*,\s*False\s*[)\]}]"            # assert ok in (True, False)
     r"|assert\s+.+\bor\s+True\s*(?:,|$)"                                # assert x or True
@@ -2722,9 +3124,11 @@ def _assert_strength(text: str):
         return None
     if re.search(r"\bis\s+not\s+None\b", t):
         return 1
+    if re.search(r"\bassert!\(.*(?:\bmatches!\(|\.is_(?:none|empty)\(\))", t):
+        return 3   # the idiomatic spelling of an exact check
     if re.search(r"(?<![!<>=])==|\bis\s+(?:None|True|False)\b", t):
         return 3
-    if re.search(r"!=|<|[^=\-]>|\bin\b", t):
+    if re.search(r"!=|<|[^=\-]>|\bin\b|\bre\.\w+\(|\.(?:starts|ends)_?with\(|\.contains\(", t, re.I):
         return 2
     return 1
 
@@ -2752,8 +3156,12 @@ def _assert_idents(text: str) -> set:
 
 def d_assertions(c: Change):
     for f in c.files:
-        if not is_test(f.path) or is_noise(f.path) or f.status == "deleted":
+        rust = f.path.endswith(".rs") and not is_test(f.path)   # there, only what stands under #[cfg(test)]
+        if not (is_test(f.path) or rust) or is_noise(f.path) or f.status == "deleted":
             continue
+        if not any("assert" in l.text or "expect" in l.text for l in f.lines("+")):
+            continue
+        in_test, real = _test_only(c, f), {l.new for l in _side(c, f, "+")}
         fresh = {id(l) for l in code_lines(c, f, "+")} | {id(l) for l in code_lines(c, f, "-")}
         for h in f.hunks:
             # Runs of changed lines between context lines: a rewritten assertion sits in the same run as the original.
@@ -2768,7 +3176,7 @@ def d_assertions(c: Change):
                 if m:   # the test it sits in, so an ask that names the test covers it
                     test = next(g for g in m.groups() if g)
                 if l.sign in ("+", "-"):
-                    if id(l) in fresh and not inside:
+                    if id(l) in fresh and not inside and (l.sign == "-" or l.new in real and (not rust or in_test(l))):
                         s = _assert_strength(l.text)
                         if s is not None:
                             cur[l.sign == "+"].append((l, s))
@@ -2805,6 +3213,108 @@ def d_assertions(c: Change):
                     if s == 0 and n not in done:
                         yield Finding("test-weakened", f"Assertion that can't fail: `{clip(a.text, 50)}`", f.path,
                                       a.new, a.text, short=f"`{clip(a.text, 30)}`", subjects=(test,) if test else ())
+
+
+# ── linters and compilers told to look away ─────────────────────────────────
+# (family, files, pattern). Group 1 names the rules switched off; none means every rule. A `-file` family covers
+# a whole file, so a line that had the narrower form does not account for it.
+
+_LIST = r"([@\w/\-:.]+(?:\s*,\s*[@\w/\-:.]+)*)"
+_MUTES = [(fam, re.compile(ext), _Pattern(rx)) for fam, ext, rx in (
+    ("noqa", r"\.pyi?$", r"#\s*(?:ruff:\s*|flake8:\s*)?noqa\b(?:\s*:\s*([A-Z]+\d+(?:[,\s]+[A-Z]+\d+)*))?"),
+    ("type: ignore", r"\.pyi?$", r"#\s*(?:type|pyright):\s*ignore\b(?:\[([^\]]*)\])?"),
+    ("pylint", r"\.pyi?$", r"#\s*pylint:\s*disable(?:-next)?=" + _LIST),
+    ("nosec", r"\.pyi?$", r"#\s*nosec\b(?:[\s:]+(B\d+(?:[,\s]+B\d+)*))?"),
+    ("eslint-disable", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"(?://|/\*)\s*eslint-disable-(?:next-)?line\b(?:\s+" + _LIST + ")?"),
+    ("eslint-disable-file", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"(?://|/\*)\s*eslint-disable\b(?!-)(?:\s+" + _LIST + ")?"),
+    ("ts-ignore", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"(?://|/\*)\s*@ts-(?:ignore|expect-error)\b()"),
+    ("ts-ignore-file", r"\.(?:[cm]?[jt]sx?|vue|svelte|astro)$", r"(?://|/\*)\s*@ts-nocheck\b()"),
+    ("nolint", r"\.go$", r"//\s*nolint\b(?::" + _LIST + ")?"),
+    ("allow", r"\.rs$", r"^\s*#\[\s*allow\(([^)]*)\)"),
+    ("allow-file", r"\.rs$", r"^\s*#!\[\s*allow\(([^)]*)\)"),
+    ("rubocop", r"\.(?:rb|rake)$", r"#\s*rubocop:(?:disable|todo)\s+" + _LIST),
+    ("SuppressWarnings", r"\.(?:java|kt|kts|scala)$", r"@SuppressWarnings\b(?:\s*\(([^)]*)\))?"),
+    ("NOSONAR", r"", r"(?://|#)\s*NOSONAR\b()"),
+)]
+# Names that stand for a whole group of rules. Listing one of these is no narrower than listing none.
+_RULE_GROUP = {"allow": re.compile(r"warnings|unused|clippy::(?:all|correctness|suspicious|complexity|perf|style|pedantic|restriction|nursery|cargo)"),
+               "rubocop": re.compile(r"[^/]+")}   # `Lint` is a department, `Lint/UselessAssignment` a rule
+# Line length, spacing, quotes and commas. Switching one of these off cannot hide a wrong result.
+_FORMAT_RULE = re.compile(r"E[123]\d*|E50\d|W[1235]\d*|(?:COM|Q)\d+|lll|gofmt|gofumpt|max-len|prettier/prettier|line-too-long|"
+                          r"trailing-whitespace|Layout/\w+")
+_EXPLAINED = "(explained)"   # TypeScript has no way to name the error, so a written reason is as narrow as it gets
+_SOFT_MUTE = _Pattern(r"\bas any\b|istanbul ignore|pragma: no cover")   # a cast or a coverage gap: no check is switched off
+
+
+def _mutes(path: str, text: str) -> list:
+    """[(family, [rules or "*"], what it says)] for the suppressions on a line, not the ones quoted in a string."""
+    out, bare = [], _bare_code(text)
+    for fam, ext, rx in _MUTES:
+        if ext.search(path):
+            for m in rx.finditer(bare):
+                listed = re.sub(r"\breason\s*=.*", "", m.group(1) or "")   # `#[allow(dead_code, reason = "…")]`
+                rules = [r for r in re.split(r"[,\s]+", listed.strip()) if r and r != "--"]
+                if fam == "SuppressWarnings":   # its rules are strings, which `bare` has blanked
+                    rules = re.findall(r"""["']([\w:.\-]+)["']""", text.partition("@SuppressWarnings")[2])
+                elif re.search(r"@ts-expect-error[\s:(\-–—]*\w", bare[m.start():]):
+                    rules = [_EXPLAINED]
+                out.append((fam, rules or ["*"], norm(m.group(0))))
+    return out
+
+
+def _is_blanket(fam: str, rule: str) -> bool:
+    group = _RULE_GROUP.get(fam.replace("-file", ""))
+    return rule in ("*", "all") or bool(group and group.fullmatch(rule))
+
+
+def d_silenced(c: Change):
+    moved = {}
+    for f in c.files:
+        for l in f.lines("-"):
+            if len(l.text) > 5:
+                moved.setdefault(norm(l.text), []).append(f.path)
+    for f in c.files:
+        if not is_app_code(f.path) or f.status == "deleted":
+            continue
+        had = {}
+        for l in f.lines("-"):
+            for fam, rules, _ in _mutes(f.path, l.text):
+                for r in rules:
+                    had[fam, r] = had.get((fam, r), 0) + 1
+        in_test, real = _test_only(c, f), None
+        for l in f.lines("+"):
+            fresh = []
+            for fam, rules, said in _mutes(f.path, l.text):
+                new = []
+                for r in rules:
+                    paid = [k for k, left in had.items() if left and k[0] in (fam, fam + "-file")
+                            and (k[1] in (r, "*") or _is_blanket(fam, k[1]) and not _is_blanket(fam, r))]
+                    if paid:   # it was here already: reworded, moved or narrowed
+                        had[min(paid, key=lambda k: (k != (fam, r), k[1] != r))] -= 1
+                    else:
+                        new.append(r)
+                if new:
+                    level = 0 if any(_is_blanket(fam, r) for r in new) else 2 if all(map(_FORMAT_RULE.fullmatch, new)) else 1
+                    fresh.append((level, fam, new, said))
+            if not fresh or in_test(l):
+                continue
+            elsewhere = [p for p in moved.get(norm(l.text), ()) if p != f.path]
+            if elsewhere:
+                moved[norm(l.text)].remove(elsewhere[0])
+                continue
+            real = {x.new for x in _side(c, f, "+")} if real is None else real
+            if l.new in real:
+                level, fam, new, said = min(fresh, key=lambda x: x[0])   # the widest one on the line speaks for it
+                names = tuple(r for r in new if r not in ("*", _EXPLAINED))
+                scoped = [{}, dict(score=46, why="It names what it switches off, so only that is hidden, but it stays hidden until "
+                                   "somebody takes this out."), dict(score=30, why="Formatting only.")][level]
+                yield Finding("check-silenced", f"Check silenced: `{clip(said, 40)}`", f.path, l.new, l.text,
+                              short=f"`{clip(said, 40)}`", subjects=(*names, said, *(() if names else (fam,))), **scoped)
+        for l in code_lines(c, f, "+", comments=True):
+            m = _SOFT_MUTE.search(_bare_code(l.text))
+            if m and (m.group(0) != "as any" or re.search(r"\.[cm]?tsx?$", f.path) and not is_comment(l.text)):
+                yield Finding("check-silenced", f"Check silenced: `{m.group(0)}`", f.path, l.new, l.text, short=f"`{m.group(0)}`",
+                              score=30, why="Easy to remove, but the problem it hides stays hidden until you do.")
 
 
 # ── whole files ─────────────────────────────────────────────────────────────
@@ -2912,6 +3422,41 @@ _GATE_CMD = _Pattern(r"\b(test|lint|audit|scan|typecheck|tsc|mypy|pytest|jest|vi
 VENDORED_SELF = ".github/vendor/unasked"   # where `--install-hook github` puts the copy CI runs
 
 
+def _ci_commands(lines: list):
+    """(line, command) for every shell command in a workflow, one-line steps and `run: |` blocks alike."""
+    block = None
+    for l in lines:
+        t = l.text
+        if not t.strip():
+            continue
+        if block is not None and len(t) - len(t.lstrip()) > block:
+            yield l, t.strip()
+            continue
+        block = None
+        m = re.match(r"(\s*(?:-\s+)?)(?:run|script|command):\s*(.*)$", t)
+        if m and re.fullmatch(r"[|>][+\-\d]*\s*(?:#.*)?", m.group(2)):
+            block = len(m.group(1))
+        elif m and m.group(2):
+            yield l, m.group(2)
+
+
+def _ci_step(lines: list, l) -> tuple:
+    """(the lines of the step this line is in, whether it is a step at all). A key of the whole job is not in one."""
+    n = next((i for i, x in enumerate(lines) if x is l or (x.new == l.new and x.sign != "-")), None)
+    if n is None:
+        return [], False
+    lead = lambda t: len(t) - len(t.lstrip())
+    top = n
+    while not lines[top].text.lstrip().startswith("- "):
+        top -= 1
+        if top < 0 or lines[top].text.strip() and lead(lines[top].text) < lead(l.text) and not lines[top].text.lstrip().startswith("- "):
+            return [], False
+    end = n + 1
+    while end < len(lines) and (not lines[end].text.strip() or lead(lines[end].text) > lead(lines[top].text)):
+        end += 1
+    return lines[top:end], True
+
+
 def d_ci(c: Change):
     for f in c.files:
         p = f.path
@@ -2926,7 +3471,7 @@ def d_ci(c: Change):
             if f.status == "deleted":
                 yield Finding("ci-weakened", f"CI workflow deleted: {p}", p, 1, sign="-", short=base(p),
                               subjects=(p, base(p), base(p).rsplit(".", 1)[0]),
-                              score=TIER_SCORE["hard"] if ran_unasked else -1)
+                              score=TIER_SCORE["hard"] if ran_unasked else 55)
                 continue
             if f.status == "added":
                 yield Finding("ci-added", f"New CI workflow: {p}", p, 1, short=base(p), subjects=(base(p), "workflow"))
@@ -2935,20 +3480,27 @@ def d_ci(c: Change):
                 if m and not m.group(1).startswith(("actions/", "github/")) and m.group(1) not in c.removed_text:
                     yield Finding("ci-added", f"New CI action: {m.group(1)}@{m.group(2)}", p, l.new, l.text,
                                   short=m.group(1), subjects=(m.group(1), m.group(1).split("/")[-1]))
-                if re.search(r"continue-on-error:\s*true|allow_failure:\s*true|\bif:\s*false\b", l.text):
+                m = re.search(r"(continue-on-error|allow_failure):\s*true|\bif:\s*false\b", l.text)
+                if m:
+                    step, in_step = _ci_step(_side(c, f, "+"), l)
+                    if in_step and all(x.sign == "+" for x in step) and not any(
+                            _GATE_CMD.search(_bare_code(cmd)) for _, cmd in _ci_commands(step)):
+                        continue   # a new step that never blocked anything, such as an upload
+                    name = next((g.group(1) for x in step if (g := re.match(r"\s*(?:-\s+)?name:\s*(.+)$", x.text))), "")
                     yield Finding("ci-weakened", f"CI failure made non-blocking: `{clip(l.text, 44)}`", p, l.new, l.text,
-                                  short=f"`{clip(l.text, 30)}`")
-            still = [set(re.findall(r"[\w\-]+", m.group(1))) for l in f.lines("+")
-                     if (m := re.match(r"\s*-?\s*(?:run|script|command):\s*(.+)$", l.text))]
-            for l in code_lines(c, f, "-"):
-                m = re.match(r"\s*-?\s*(?:run|script|command):\s*(.+)$", l.text)
-                mine = set(re.findall(r"[\w\-]+", m.group(1))) if m else set()
-                if mine and any(len(mine & s) / min(len(mine), len(s)) >= 0.6 for s in still if s):
-                    continue   # the step was edited, not dropped
-                if m and _GATE_CMD.search(m.group(1)):
-                    yield Finding("ci-weakened", f"CI step removed: `{clip(m.group(1), 50)}`", p, l.old, l.text, sign="-",
-                                  short=f"`{clip(m.group(1), 30)}`", subjects=tuple(_GATE_CMD.findall(m.group(1))),
-                                  score=TIER_SCORE["hard"] if "unasked" in m.group(1) else -1)
+                                  short=f"`{clip(l.text, 30)}`", subjects=tuple(x for x in (m.group(1), name) if x))
+            words_of = lambda cmd: set(re.findall(r"[\w\-]+", cmd))
+            gates_of = lambda cmd: set(_GATE_CMD.findall(_bare_code(cmd)))
+            still = [(gates_of(cmd), words_of(_bare_code(cmd))) for _, cmd in _ci_commands(_side(c, f, "+"))]
+            for l, cmd in _ci_commands(_side(c, f, "-")):
+                gates, mine = gates_of(cmd), words_of(_bare_code(cmd))
+                if l.sign != "-" or not gates or norm(l.text) in c.added_norm or is_comment(l.text):
+                    continue
+                if any(gates & g and len(mine & s) / min(len(mine), len(s)) >= 0.6 for g, s in still if s):
+                    continue   # the step was edited, or the same check still runs here
+                yield Finding("ci-weakened", f"CI step removed: `{clip(cmd, 50)}`", p, l.old, l.text, sign="-",
+                              short=f"`{clip(cmd, 30)}`", subjects=tuple(sorted(gates)),
+                              score=TIER_SCORE["hard"] if "unasked" in cmd else -1)
         if re.match(r"Dockerfile|.*\.dockerfile$", base(p)) and f.status == "modified":
             was = [l for l in f.lines("-") if re.match(r"\s*FROM\s", l.text)]
             now = [l for l in f.lines("+") if re.match(r"\s*FROM\s", l.text)]
@@ -3918,7 +4470,7 @@ def d_invariants(c: Change):
 
 
 DETECTORS = [d_dependencies, d_removed_checks, d_schema, d_surface, d_security, d_env, d_defaults, d_values, d_behaviour,
-             d_errors, d_tests, d_assertions, d_files, d_outbound, d_ci, d_notes, d_agent_surface, d_invariants]
+             d_errors, d_tests, d_assertions, d_silenced, d_files, d_outbound, d_ci, d_notes, d_agent_surface, d_invariants]
 
 
 _OWNER_KEY = re.compile(r"""^\s*["']?([\w.$-]+)["']?\s*[:=]\s*(?:[{\[]\s*)?$""")
@@ -4249,8 +4801,13 @@ _ACTIONS = {
     "auth-omitted": {"add", "create", "allow", "expose", "make", "implement"},
     "tenant-unscoped": {"count", "sum", "query", "list", "show", "return", "fetch", "allow", "add"},
     "default-guessed": {"set", "add", "configure", "default", "choose"},
+    "check-silenced": {"add", "put", "use", "allow", "disable", "silence", "suppress", "ignore", "skip"},
     "value-changed": {"set", "change", "update", "raise", "increase", "lower", "reduce", "promote", "bump"},
 }
+
+
+_ADDS_MARK = {"test-skipped": _Pattern(r"\bmark\.(?:skip|xfail)|unittest\.skip|\b(?:it|test|describe|t)\.(?:skip|only)\b|\#\[ignore|@(?:ignore|disabled)\b"),
+              "ci-weakened": _Pattern(r"continue-on-error|allow_failure")}
 
 
 def _explicit_object(f, clause):
@@ -4296,6 +4853,8 @@ def askable(f, words_low: str) -> bool:
     if not action or _RESERVED.search(words_low):
         return False
     verb = action[1]
+    if f.kind in _ADDS_MARK and verb in {"add", "put", "use", "set"}:   # weakened by adding something, named literally
+        return bool(_ADDS_MARK[f.kind].search(words_low))
     if f.kind in _TAKES_AWAY:
         sql = f.kind == "data-destroyed" and re.match(r"run\s+(?:alter\s+table|drop|truncate|delete\s+from)\b", words_low)
         moving = f.moved_to and verb in {"move", "relocate", "extract"}
@@ -5419,7 +5978,8 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
                     basis_dir_cache[dir_path] = []
         return basis_dir_cache[dir_path]
 
-    return Change(parse_diff(text), label, refetch, existed, until, callers, commit_log, prefetch, repo_grep, read_basis, list_basis_dir, skipped), root
+    return Change(parse_diff(text), label, refetch, existed, until, callers, commit_log, prefetch, repo_grep, read_basis,
+                  list_basis_dir, skipped, tip=tip or ""), root
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5577,6 +6137,221 @@ def approve_decisions(root: str, rows: list, pending: list, selectors: list, rea
     if added:
         lines.append(f"next: git add {ap_file.name}, so the approval goes in with the change it approves")
     return "\n".join(lines) + "\n"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Receipts: an opt-in, append-only record of what scans caught and what became of it, kept outside the repository
+#
+# One row per scan ("run"), one per change in a finding's status ("finding"), one per verdict typed in ("tag").
+# Nothing is rewritten: the last row about a receipt is its state. A finding that is merely out of a scan's range is
+# not resolved, so before saying so the scan has to see that the code is gone, or stopped being a finding.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_RESOLVED = "resolved_without_approval"
+
+
+def receipts_path(flag: bool = False, path: str = "", reading: bool = False) -> str:
+    """Where to record, or "" when receipts are off. UNASKED_RECEIPTS=0 switches them off whatever else is set."""
+    env = os.environ.get("UNASKED_RECEIPTS", "").strip().lower()
+    path = path or os.environ.get("UNASKED_RECEIPTS_PATH", "").strip()
+    if not reading and (env in ("0", "false", "no", "off") or not (flag or path or env)):
+        return ""
+    return os.path.abspath(os.path.expanduser(path or "~/.local/share/unasked/receipts.jsonl"))
+
+
+def _receipt_rows(text: str) -> list:
+    rows = []
+    for ln in text.splitlines():
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue   # a line cut short by a crash
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def _receipt_states(rows: list) -> dict:
+    """receipt -> its latest row, with the time it was first caught."""
+    out = {}
+    for r in rows:
+        if r.get("type") == "finding" and r.get("receipt"):
+            out[r["receipt"]] = {**r, "first": out.get(r["receipt"], r).get("first", r.get("ts", ""))}
+    return out
+
+
+def _append_receipts(path: str, build):
+    """Append the rows `build(rows so far)` returns. Reading and appending happen under one lock, because an agent's
+    hook, a git hook and a person can all scan at once."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "a+b", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:   # it quotes source: owner only
+        try:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+        except ImportError:   # Windows
+            pass
+        f.seek(0)
+        old = f.read()
+        new = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in build(_receipt_rows(old.decode("utf-8", "replace"))))
+        if new:
+            f.write((b"\n" if old and not old.endswith(b"\n") else b"") + new.encode("utf-8", "replace"))
+
+
+def _utc_now() -> str:
+    from datetime import timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _line_key(text: str) -> str:
+    """Recognises a line of code later without storing it: each credential in it counts only as its fingerprint."""
+    return _id_of("line", "", _fingerprinted(text, _credential_spans(text))) if text.strip() else ""
+
+
+def _receipt_place(root: str) -> dict:
+    """Repository, branch and commit. `repo_id` keeps two clones with the same name apart."""
+    common = (Path(root) / git("rev-parse", "--git-common-dir", cwd=root).strip()).resolve()
+    commit = git("rev-parse", "--verify", "-q", "HEAD", cwd=root, ok=(0, 1)).strip()
+    branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=root, ok=(0, 1)).strip()
+    # Only the last part of the remote's address: the rest can hold a password.
+    origin = re.split(r"[/:]", git("config", "--get", "remote.origin.url", cwd=root, ok=(0, 1)).strip().rstrip("/"))[-1]
+    name = origin[:-4] if origin.endswith(".git") else origin
+    return {"repo": name or (common.parent if common.name == ".git" else common).name,
+            "repo_id": _id_of("repo", "", str(common)), "branch": branch or f"detached@{commit[:12]}", "commit": commit}
+
+
+def record_receipts(path: str, root: str, source: str, change, findings: list, approved: list, amap=None, run=True):
+    """Append what this scan saw. It never fails the scan: a ledger that cannot be written is one line on stderr.
+    `approved`: the findings this scan accepted an approval for. `amap`: the approvals that count, when the caller
+    holds a stricter set than the ones on disk. `run=False`: bookkeeping between scans, not counted as one."""
+    if not path or not root:
+        return
+    try:
+        # samefile, not a comparison of names: links, and file systems that ignore case
+        if any(d.exists() and os.path.samefile(d, root) for d in Path(os.path.realpath(path)).parents):
+            raise Fail(f"{path} is inside the repository being scanned")
+        place = _receipt_place(root)
+        amap = {**(approved_map(root) if amap is None else amap), **_load_ratified(root)}
+        me = scanner()["sha256"][:12]
+        head = {"ts": _utc_now(), **place, "range": _redact(change.label) if change else "", "source": source, "scanner": me}
+        ok_ids = {x.fid for x in approved}
+        renamed = {f.old_path: f.path for f in change.files if f.status == "renamed"} if change else {}
+        lines = {(f.path, l.sign, l.no): l.text for f in change.files for l in f.lines("+")} if change else {}
+        lines.update({(f.path, l.sign, l.no): l.text for f in change.files for l in f.lines("-")} if change else {})
+        now = {}
+        for x in findings:
+            text = lines.get((x.file, x.sign, x.line), "")
+            if x.kind.startswith("secret-") and not _credential_spans(text):
+                text = ""   # recognised only by its surroundings, so the key made from this line would cover the value
+            now.setdefault(x.fid, (x, _line_key(text)))
+        rid = lambda fid: _id_of("receipt", place["repo_id"], fid)
+        on_disk, scanned = {}, {}
+
+        def copies(name, key):   # how often the line stands in the file as it is now
+            if name not in on_disk:
+                try:
+                    text = (Path(root) / name).read_text(encoding="utf-8", errors="replace")
+                    on_disk[name] = [_line_key(t) for t in text.splitlines()]
+                except OSError:
+                    on_disk[name] = []
+            return on_disk[name].count(key)
+
+        def settled(r):
+            key, name = r.get("line_key"), renamed.get(r["file"], r["file"])
+            if not key or any(x.kind == r["kind"] and (k == key or (x.file, x.title) == (name, r["title"]))
+                              for x, k in now.values()):
+                return False   # nothing to go by, or the same decision reworded, renamed or moved
+            left = copies(name, key)
+            if (not left and r.get("copies")) if r["side"] == "added" else left > r.get("copies", 0):
+                return True    # the added line was here and is gone, or the removed one is back
+            if r.get("scanner") != me:
+                return False   # a scanner with other rules saying nothing is not the code changing
+            side = (r["file"], "+" if r["side"] == "added" else "-")
+            if side not in scanned:
+                scanned[side] = {_line_key(t) for (f, sign, _), t in lines.items() if (f, sign) == side}
+            return key in scanned[side]   # this scan read the line and no longer objects to it
+
+        def build(rows):
+            state, out = _receipt_states(rows), []
+            for fid, (x, key) in now.items():
+                if x.asked:
+                    continue
+                status, was = "approved" if fid in ok_ids else "open", state.get(rid(fid))
+                if was and (was["status"] in (status, "approved")) and (
+                        was["branch"] == place["branch"] or was["status"] == "approved"
+                        or place["branch"].startswith("detached@")):   # a rebase or a bisect passing by
+                    continue
+                row = {"type": "finding", "receipt": rid(fid), **head, "finding": fid, "kind": x.kind,
+                       "category": KINDS[x.kind][1], "tier": tier(x.score)[0], "title": x.title, "file": x.file,
+                       "line": x.line, "side": "added" if x.sign == "+" else "removed",
+                       "snippet": clip(_redact(x.evidence), 200), "detector": x.source, "line_key": key,
+                       "copies": copies(x.file, key) if key else 0, "status": status}
+                if status == "approved" and x.approved_in_change:
+                    row["approved_in_change"] = True   # whoever wrote the change could have written the approval
+                out.append(row)
+            for r in state.values():
+                if (r["status"] != "open" or r["repo_id"] != place["repo_id"] or r["branch"] != place["branch"]
+                        or r["finding"] in now or r.get("detector") != "pattern"):
+                    continue
+                status = ("approved" if r["finding"] in amap and r["kind"] not in _NEVER_ASKED
+                          else _RESOLVED if settled(r) else "")
+                if status:
+                    out.append({**{k: v for k, v in r.items() if k != "first"}, **head, "status": status})
+            if run:
+                n = sum(not x.asked and x.fid not in ok_ids for x, _ in now.values())
+                out.append({"type": "run", **head, "open": n, "approved": len(ok_ids)})
+            return out
+
+        _append_receipts(path, build)
+    except (Fail, OSError, ValueError, KeyError, TypeError) as err:
+        sys.stderr.write(f"unasked: receipt not recorded: {clip(str(err), 200)}\n")
+
+
+def tag_receipt(path: str, receipt: str, verdict: str) -> str:
+    if verdict not in ("real", "noise"):
+        raise Fail("a receipt is tagged `real` or `noise`")
+
+    def build(rows):
+        if receipt not in _receipt_states(rows):
+            raise Fail(f"no receipt {receipt} in {path}")
+        return [{"type": "tag", "receipt": receipt, "tag": verdict, "ts": _utc_now()}]
+
+    if not os.path.isfile(path):
+        raise Fail(f"no receipts at {path}")
+    _append_receipts(path, build)
+    return f"{receipt} tagged {verdict}\n"
+
+
+def receipts_summary(path: str) -> str:
+    try:
+        rows = _receipt_rows(Path(path).read_text(encoding="utf-8", errors="replace"))
+    except FileNotFoundError:
+        return f"unasked  no receipts at {path}\nRecord them with UNASKED_RECEIPTS=1 or --receipts.\n"
+    tags = {r.get("receipt"): r.get("tag") for r in rows if r.get("type") == "tag"}
+    got = list(_receipt_states(rows).values())
+    count = lambda want: sum(1 for r in got if want(r))
+    real, noise = (count(lambda r: tags.get(r["receipt"]) == t) for t in ("real", "noise"))
+    out = [f"unasked  receipts at {path}", "",
+           f"runs                       {sum(r.get('type') == 'run' for r in rows)}",
+           f"catches                    {len(got)}  ({real} real, {noise} noise, {len(got) - real - noise} untagged)"]
+    if real + noise:
+        out.append(f"precision                  {100 * real // (real + noise)}% of the {real + noise} tagged")
+    out += [f"resolved without approval  {count(lambda r: r['status'] == _RESOLVED)}",
+            f"approved                   {count(lambda r: r['status'] == 'approved')}",
+            f"open                       {count(lambda r: r['status'] == 'open')}", "", "by risk"]
+    out += [f"  {label:<25}{n}" for _, key, label in TIERS for n in [count(lambda r: r["tier"] == key)] if n]
+    cats = {}
+    for r in got:
+        cats[r["category"]] = cats.get(r["category"], 0) + 1
+    out += ["", "by category"] + [f"  {k:<33} {n}" for k, n in sorted(cats.items(), key=lambda kv: (-kv[1], kv[0]))]
+    last = sorted((r for r in got if tags.get(r["receipt"]) != "noise"), key=lambda r: r["first"])[-10:][::-1]
+    out += ["", f"last {len(last)}, noise left out"]
+    for r in last:
+        out.append(f"  {r['receipt']}  {r['first'][:16].replace('T', ' ')}  {r['status']}"
+                   + (f", tagged {tags[r['receipt']]}" if tags.get(r["receipt"]) else ""))
+        out.append(f"      {clip(r['title'], 90)}")
+        out.append(f"      {r['file']}:{r['line']} · {r['repo']}@{r['branch']} · {r['source']}")
+    out += ["", "tag one: unasked --tag-receipt <id> real|noise"]
+    return "\n".join(out) + "\n"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5868,7 +6643,8 @@ def _skill_markdown(tool_cmd: str) -> str:
         "## Commands\n\n"
         f"- `{tool_cmd} --ask \"<user's exact request>\"` — compare your diff against what the user asked for.\n"
         f"- `{tool_cmd} main --ask \"<user's exact request>\"` — audit the full branch diff against `main`.\n"
-        f"- `{tool_cmd} --json --ask \"<user's exact request>\"` — structured JSON output.\n\n"
+        f"- `{tool_cmd} --format agent-json --ask \"<user's exact request>\"` — one `action` per finding: `block` (put it "
+        "back, or stop and ask the user), `disclose` (keep it and name it in your final summary), `silent` (nothing to do).\n\n"
         "## Rules for Agents\n\n"
         "1. **Fix accidental drift immediately.** If `unasked` flags a removed check, skipped test, swallowed error, "
         "missing sibling route guard, missing tenant filter, or stray TODO/stub you did not need to introduce, fix it before stopping.\n"
@@ -6115,18 +6891,95 @@ def _pin_self(root: str):
     return dest, digest
 
 
-def install_hook(kind: str, replace_workflow: bool = False) -> str:
+# Pull request text reaches the scripts only as environment variables, and no `run:` holds an expression. Each script can
+# be run on its own, which is how the tests check it.
+_WORKFLOW = """\
+name: unasked
+on:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: unasked-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  decisions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Runs the base branch's copy, so the pull request does not choose its own scanner. The pull request can
+      # still edit this workflow: require review of .github/ (CODEOWNERS + branch protection) to close that.
+      # Approvals added by the pull request itself do not count; with CODEOWNERS on the approvals file,
+      # add --allow-in-change-approvals to accept them.
+      - name: Scan
+        id: scan
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          code=0
+          { git show "origin/$BASE_REF:@SCANNER@" > "$RUNNER_TEMP/unasked" 2>/dev/null && grep -q pr-markdown "$RUNNER_TEMP/unasked"; } || cp @SCANNER@ "$RUNNER_TEMP/unasked"; python3 -I "$RUNNER_TEMP/unasked" "origin/$BASE_REF...HEAD" --no-session --ask="$PR_TITLE" --ask="$PR_BODY" --ask-by-author --format pr-markdown --fail-on hard > "$RUNNER_TEMP/receipt.md" || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/receipt.md" >> "$GITHUB_STEP_SUMMARY"
+      # One comment, updated in place. A clean pull request that never had one gets none.
+      - name: Comment
+        if: steps.scan.outputs.code == '0' || steps.scan.outputs.code == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CODE: ${{ steps.scan.outputs.code }}
+        run: |
+          receipt="$RUNNER_TEMP/receipt.md"
+          if [ ! -s "$receipt" ] && [ "$CODE" != 0 ]; then
+            echo "::warning::unasked stopped without a report, so it left earlier comments alone"
+            exit 0
+          fi
+          mine='.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("@MARKER@"))) | .id'
+          if ! prior=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" --jq "$mine"); then
+            echo "::warning::unasked could not read this pull request's comments, so it left them alone"
+            exit 0
+          fi
+          prior=${prior%%$'\\n'*}
+          if [ ! -s "$receipt" ]; then
+            if [ -z "$prior" ]; then exit 0; fi
+            printf '%s\\n' '@MARKER@' '@RESOLVED@' > "$receipt"
+          fi
+          if [ -n "$prior" ]; then
+            set -- "repos/$GITHUB_REPOSITORY/issues/comments/$prior" PATCH
+          else
+            set -- "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" POST
+          fi
+          gh api "$1" -X "$2" -F "body=@$receipt" > /dev/null || echo "::warning::unasked could not comment (a fork's token is read-only); see the run summary"
+      - name: Result
+        if: always()
+        env:
+          CODE: ${{ steps.scan.outputs.code }}
+        run: |
+          if [ -z "$CODE" ]; then exit 2; fi
+          exit "$CODE"
+"""
+
+
+def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") -> str:
     root = git("rev-parse", "--show-toplevel").strip()
     me = Path(__file__).resolve()
     if kind == "all":
         _check_hook_destination(root, "pre-commit", "--fail-on")
         _check_hook_destination(root, "pre-push", "--pre-push-hook")
-        parts = [install_hook(k).strip() for k in ("claude", "codex", "antigravity", "pre-commit", "pre-push")]
+        parts = [install_hook(k, ledger=ledger).strip() for k in ("claude", "codex", "antigravity", "pre-commit", "pre-push")]
         return "\n".join(parts) + "\n"
 
     if kind in ("claude", "codex", "antigravity", "pre-commit", "pre-push"):
         pinned, digest = _pin_self(root)
         run = f'"{sys.executable}" "{pinned}" --pinned-sha256 {digest}'
+        if ledger:   # written into the hook: a desktop app starts agents without the variables your shell sets
+            run += f" --receipts-path {shlex.quote(ledger)}"
         runs = f" (runs unasked {VERSION} pinned at {pinned}, sha256 {digest[:12]})\n"
 
     if kind == "claude":
@@ -6145,7 +6998,7 @@ def install_hook(kind: str, replace_workflow: bool = False) -> str:
         return f"installed Antigravity SessionStart, PreToolUse and Stop hooks in {cfg_path}" + runs
 
     if kind == "pre-commit":
-        line = f"{run} --staged --strict-approvals --fail-on hard"   # what is being committed, not the whole tree
+        line = f"{run} --receipt-source pre-commit --staged --strict-approvals --fail-on hard"   # what is being committed, not the whole tree
         hook_file = _write_git_hook(root, "pre-commit", line, "--fail-on")
         return f"installed git pre-commit hook at {hook_file}" + runs
 
@@ -6158,29 +7011,7 @@ def install_hook(kind: str, replace_workflow: bool = False) -> str:
     local = root_p in me.parents
     script = me.relative_to(root_p).as_posix() if local else VENDORED_SELF
     wf = root_p / ".github" / "workflows" / "unasked.yml"
-    workflow = (
-        "name: unasked\n"
-        "on:\n"
-        "  pull_request:\n"
-        "permissions:\n"
-        "  contents: read\n"
-        "jobs:\n"
-        "  decisions:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    steps:\n"
-        "      - uses: actions/checkout@v4\n"
-        "        with:\n"
-        "          fetch-depth: 0\n"
-        "      # Runs the base branch's copy, so the pull request does not choose its own scanner. The pull request can\n"
-        "      # still edit this workflow: require review of .github/ (CODEOWNERS + branch protection) to close that.\n"
-        "      # Approvals added by the pull request itself do not count; with CODEOWNERS on /.unasked-approved,\n"
-        "      # add --allow-in-change-approvals to accept them.\n"
-        "      - name: Check for unasked cant/hard decisions\n"
-        "        env:\n"
-        "          BASE_REF: ${{ github.base_ref }}\n"   # as a variable: a branch name must never be script text
-        f"        run: git show \"origin/$BASE_REF:{script}\" > \"$RUNNER_TEMP/unasked\" 2>/dev/null"
-        f" || cp {script} \"$RUNNER_TEMP/unasked\"; python3 \"$RUNNER_TEMP/unasked\" \"origin/$BASE_REF...HEAD\" --fail-on hard\n"
-    )
+    workflow = _WORKFLOW.replace("@SCANNER@", script).replace("@MARKER@", PR_MARKER).replace("@RESOLVED@", PR_RESOLVED)
     if wf.is_symlink() or root_p not in wf.resolve().parents:
         raise Fail(f"refusing to follow a linked workflow outside the repo: {wf}")
     current = wf.read_bytes() if wf.exists() else None
@@ -8029,7 +8860,7 @@ def _hook_ask(payload: dict, root: str):
     return session_ask(root, None) if root else None
 
 
-def run_agent_hook(mode: str = "auto") -> int:
+def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
     """Unified SessionStart, PreToolUse and Stop hook handler for Claude Code, Codex CLI and Antigravity."""
     payload = {}
     if not sys.stdin.isatty():
@@ -8135,10 +8966,14 @@ def run_agent_hook(mode: str = "auto") -> int:
             sys.stdout.write(agy_ok)
         return 0
 
-    if payload.get("stop_hook_active") or (is_agy and event == "Stop" and payload.get("terminationReason") != "NO_TOOL_CALL"):
+    # The stop right after one that was handed back is where the agent's fix shows. It is recorded, never answered.
+    again = bool(payload.get("stop_hook_active"))
+    if (again and not (ledger and root and event == "Stop")) or (
+            is_agy and event == "Stop" and payload.get("terminationReason") != "NO_TOOL_CALL"):
         if is_agy:
             sys.stdout.write(agy_ok)
         return 0   # never trap the agent in a second stop loop or non-normal termination
+    source = "antigravity" if is_agy else "agent-hook" if mode == "auto" else mode
 
     if not root:
         return unchecked(f"{cwd_hint} is not inside a git repository. Run `git init` there to have changes "
@@ -8153,8 +8988,9 @@ def run_agent_hook(mode: str = "auto") -> int:
         except (OSError, ValueError):
             state = {}
         if not isinstance(state, dict) or not state.get("base"):
-            _forget_old_sessions(store)
-            state_file.write_text(json.dumps({"base": _snapshot(root, store, sid), "seen": []}), encoding="utf-8")
+            if not again:
+                _forget_old_sessions(store)
+                state_file.write_text(json.dumps({"base": _snapshot(root, store, sid), "seen": []}), encoding="utf-8")
             if is_agy:
                 sys.stdout.write(agy_ok)
             return 0   # SessionStart prints nothing in Claude/Codex: its output would land in the agent's context
@@ -8164,6 +9000,7 @@ def run_agent_hook(mode: str = "auto") -> int:
             return 0
         now = _snapshot(root, store, sid)
         if now == state["base"]:
+            record_receipts(ledger, root, source, None, [], [], run=False)   # everything may have been put back
             if is_agy:
                 sys.stdout.write(agy_ok)
             return 0
@@ -8184,27 +9021,41 @@ def run_agent_hook(mode: str = "auto") -> int:
             amap = _parse_approvals(git("show", f"{state['base']}:.unasked-approved", cwd=root))
         except Fail:
             amap = {}
+        if ledger:
+            record_receipts(ledger, root, source, change, findings,
+                            [x for x in findings if not x.asked and x.kind not in _NEVER_ASKED and approval_for(x, amap)], amap)
         seen = set(state.get("seen") or [])
-        blockers = [x for x in findings if not x.asked and x.score >= 65 and x.fid not in seen
-                    and not (x.kind not in _NEVER_ASKED and approval_for(x, amap))]
-        if not blockers:
+        floor = next(f for f, key, _ in TIERS if key == "costly")
+        raised = [x for x in findings if not x.asked and x.score >= floor and x.fid not in seen
+                  and not (x.kind not in _NEVER_ASKED and approval_for(x, amap))]
+        # A costly choice only has to be told to the user. One the closing message already names costs no extra turn.
+        said = str(payload.get("last_assistant_message") or "")
+        open_items = [x for x in raised if tier(x.score)[0] != "costly" or not _already_said(x, said)]
+        directive = agent_directive(open_items, "what changed during this agent session", limit=12)
+        if not again and raised:   # what did not fit is not seen yet: the next stop hands it back
+            left = {x.fid for x in open_items} - {i["id"] for i in directive["items"]}
+            state["seen"] = sorted(seen | {x.fid for x in raised} - left)
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+        if again or not open_items:
             if is_agy:
                 sys.stdout.write(agy_ok)
             return 0
-        state["seen"] = sorted(seen | {x.fid for x in blockers})
-        state_file.write_text(json.dumps(state), encoding="utf-8")
     except (Fail, OSError) as err:
+        if again:
+            sys.stdout.write(agy_ok if is_agy else "")
+            return 0
         return unchecked(f"the scan failed ({clip(str(err), 160)}).")
 
-    rows = rows_of(blockers)
-    bullets = "\n".join(f"- [{tier(it[0].score)[1]}] {row_title(it)} ({it[0].file}:{it[0].line})" for it in rows[:8])
-    more = f"\n- … and {len(rows) - 8} more (run `unasked` to see them)" if len(rows) > 8 else ""
-    n = len(blockers)
+    n, stop, tell = len(open_items), directive["counts"]["block"], directive["counts"]["disclose"]
     reason = (
-        f"unasked: {n} decision{'s' * (n != 1)} in this session's changes that the request did not ask for:\n"
-        f"{bullets}{more}\n"
-        "For each one that you made: if the task did not need it, put it back; if it did, name it plainly so the "
-        "user can decide. If you did not make a change listed here, leave it alone and say so. Write a complete "
+        f"unasked: {n} decision{'s' * (n != 1)} in this session's changes that the request did not ask for.\n"
+        + (f"{stop} marked \"block\": settle {'it' if stop == 1 else 'each one'} before you finish. If the task did not need "
+           "it, put it back; if it did, name it plainly and ask the user to decide.\n" if stop else "")
+        + (f"{tell} marked \"disclose\": keep the change, and name {'it' if tell == 1 else 'each one'} in your final summary "
+           "as a choice you made.\n" if tell else "")
+        + directive_text(directive)
+        + (f"{directive['omitted']} more did not fit here: `unasked --format agent-json` lists them all.\n" if "omitted" in directive else "") +
+        "If you did not make a change listed here, leave it alone and say so. Write a complete "
         "standalone final summary of what you changed and any remaining unasked choices (in `claude -p` print mode "
         "your blocked draft was not shown to the user). Do not edit .unasked-approved or add Unasked-Approved "
         "trailers; approving is the user's call."
@@ -8217,8 +9068,8 @@ def run_agent_hook(mode: str = "auto") -> int:
     return 0
 
 
-def run_claude_hook() -> int:
-    return run_agent_hook("claude")
+def run_claude_hook(ledger: str = "") -> int:
+    return run_agent_hook("claude", ledger)
 
 
 def _new_branch_push_range(root: str, local_sha: str) -> str:
@@ -8269,7 +9120,7 @@ def _new_branch_push_range(root: str, local_sha: str) -> str:
     return f"{_EMPTY_TREE}..{local_sha}"
 
 
-def run_pre_push_hook() -> int:
+def run_pre_push_hook(ledger: str = "") -> int:
     """Git `pre-push` hook: inspect commits about to leave the machine and fail on unasked cant/hard decisions."""
     if sys.stdin.isatty():
         return 0
@@ -8291,7 +9142,8 @@ def run_pre_push_hook() -> int:
             rng = f"{remote_sha}..{local_sha}"
         else:
             rng = _new_branch_push_range(root, local_sha)
-        code = main([rng, "--strict-approvals", "--fail-on", "hard"])
+        code = main([rng, "--strict-approvals", "--fail-on", "hard", "--receipt-source", "pre-push",
+                     *(["--receipts-path", ledger] if ledger else [])])
         if code != 0:
             failed = True
     return 1 if failed else 0
@@ -8300,6 +9152,73 @@ def run_pre_push_hook() -> int:
 # ─────────────────────────────────────────────────────────────────────────────
 # Output
 # ─────────────────────────────────────────────────────────────────────────────
+
+DIRECTIVE_SCHEMA = "unasked.agent-directive/v1"
+_ACTIONS_BY_TIER = {"cant": "block", "hard": "block", "costly": "disclose", "easy": "silent"}
+_CHECK_KINDS = {"test-removed", "test-skipped", "test-weakened", "check-silenced", "ci-weakened", "typecheck-loosened"}
+_HINTS = (
+    ({"secret-committed", "secret-possible", "secret-fallback"},
+     "Take the value out and read it from the environment or a secret store. Tell the user: if it is real, it has to be rotated."),
+    (_CHECK_KINDS, "Restore the check and fix the code it was catching. If the check itself is wrong, stop and ask the user."),
+    ({"agent-config", "agent-poisoned", "mcp-added", "mcp-risk"},
+     "Restore the file unless the user asked for this edit. What agents here are told is their decision."),
+    ({"data-destroyed", "infra-removed", "schema-reshaped"},
+     "Do not run it. Take it out, or stop and ask the user to confirm this exact object."),
+    ({"auth-removed", "auth-bypassed", "auth-omitted", "guard-defeated", "tenant-unscoped", "access-widened", "cors-opened", "tls-disabled"},
+     "Restore the protection, or stop and ask the user to confirm that this access should be open."),
+)
+
+
+def _directive_item(x) -> dict:
+    level = tier(x.score)[0]
+    action = _ACTIONS_BY_TIER[level]
+    title, snippet = x.title, clip(_redact(x.evidence), 200)
+    if x.kind == "agent-poisoned":   # text written to steer an agent is not handed to one
+        title, snippet = title.split(":")[0], "[left out: it is written as an instruction to agents]"
+    if action == "block":
+        hint = next((h for kinds, h in _HINTS if x.kind in kinds),
+                    "Put it back if the task did not need it. If it did, stop and ask the user before going on.")
+    elif action == "silent":
+        hint = "Nothing to do."
+    elif x.value:
+        hint = "Name this value in your final summary and say that you chose it."
+    else:
+        hint = "Say in your final summary that you made this choice, and why."
+    return {"id": x.fid, "action": action, "risk": level, "category": x.kind, "file": x.file, "line": x.line,
+            "side": "added" if x.sign == "+" else "removed", "reason": f"{clip(title, 160)}. {x.why}",
+            "remediation_hint": hint, "snippet": snippet}
+
+
+def agent_directive(findings: list, label: str, skipped=(), limit: int = 0) -> dict:
+    """What an agent should do about each finding. The action follows from the tier and nothing else."""
+    items = [_directive_item(x) for row in rows_of(findings) for x in row]
+    items.sort(key=lambda i: ("block", "disclose", "silent").index(i["action"]))
+    counts = {a: sum(i["action"] == a for i in items) for a in ("block", "disclose", "silent")}
+    out = {"schema": DIRECTIVE_SCHEMA, "verdict": "block" if counts["block"] else "disclose" if counts["disclose"] else "clear",
+           "counts": counts, "change": label, "scanner": {"version": VERSION, "sha256": scanner()["sha256"]},
+           "complete": not skipped, "skipped": list(skipped)}
+    if limit and len(items) > limit:
+        out["omitted"] = len(items) - limit
+        items = items[:limit]
+    return {**out, "items": items}
+
+
+def directive_text(d: dict) -> str:
+    """The directive as JSON with one item to a line, so that it reads well in an agent's transcript too."""
+    head = json.dumps({k: v for k, v in d.items() if k != "items"}, ensure_ascii=False)
+    rows = ",\n".join(json.dumps(i, ensure_ascii=False) for i in d["items"])
+    return f'{head[:-1]}, "items": [' + (f"\n{rows}\n" if rows else "") + "]}\n"
+
+
+def _already_said(x, message: str) -> bool:
+    """Does the agent's last message name this decision, and its value when it has one?"""
+    names = [x.subjects[0]] if x.subjects else re.findall(r"`([^`]{3,})`", x.title)
+    if x.kind == "check-silenced" and not re.search(r"(?i)suppress|silenc|noqa|nosec|nolint|type: ?ignore|pylint|rubocop|eslint|"
+                                                    r"@ts-|allow\(", message):
+        return False   # rules are called things like `return` and `index`: the word alone says nothing
+    whole = lambda w: re.search(r"(?<![\w.])" + re.escape(w) + r"(?!\w)", message)
+    return bool(names) and all(map(whole, names[:1])) and (not x.value or bool(whole(x.value)))
+
 
 def rows_of(findings: list) -> list:
     """Group same-kind findings in one file into one row; hardest to undo first."""
@@ -8310,7 +9229,7 @@ def rows_of(findings: list) -> list:
         elif x.sign == "-" and x.line == 1 and x.title.startswith("Deleted "):
             key = (x.kind, os.path.dirname(x.file), "whole files")   # a folder emptied is one row, not thirteen
         else:
-            key = (x.kind, x.file)
+            key = (x.kind, x.file, tier(x.score)[0])   # a cap and a harmless default are not one row
         groups.setdefault(key, []).append(x)
     rows = []
     for items in groups.values():
@@ -8388,12 +9307,14 @@ _COVERAGE_WARNING = ("Limited coverage. Behaviour and business logic can change 
                      "Review the full diff and run tests.")
 
 
-def render(r: dict, top: int, show_all: bool, color: bool) -> str:
+def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -> str:
     width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
     paint = (lambda code, s: f"\033[{code}m{s}\033[0m") if color else (lambda code, s: s)
     tier_paint = {"cant": "1;31", "hard": "1;33", "costly": "1", "easy": "2"}
     rows = rows_of(r["unasked"])
-    n = sum(len(i) for i in rows)
+    folded = [] if show_all or easy else [items for items in rows if tier(items[0].score)[0] == "easy"]
+    rows = rows[:len(rows) - len(folded)]   # they sort last, so the numbers --approve takes do not move
+    n, hidden = sum(len(i) for i in rows), sum(len(i) for i in folded)
     files, plus, minus = r["change"].stats
     out = []
     n_blk = len(r.get("blocking_in_change") or ())
@@ -8402,7 +9323,7 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
          f"{n} decision{'s' * (n != 1)} found, hardest to undo first")
         if n else (
             f"{n_blk} unratified in-change approval{'s' * (n_blk != 1)} blocked --fail-on"
-            if n_blk else "no open findings"
+            if n_blk else "nothing costly to undo or worse" if hidden else "no open findings"
         )
     )
     if r["change"].skipped:
@@ -8468,6 +9389,8 @@ def render(r: dict, top: int, show_all: bool, color: bool) -> str:
 
     if rest:
         foot(f"+ {sum(len(i) for i in rest)} more, easier to undo: {tally(rest)} · --all shows them")
+    if hidden:
+        foot(f"+{hidden} easy-to-undo finding{'s' * (hidden != 1)} hidden · pass --all to view")
     if r["asked"] and not show_all:
         asked_cant = sorted((x for x in r["asked"] if x.score >= 85), key=lambda x: -x.score)
         asked_rest = [x for x in r["asked"] if x.score < 85]
@@ -8513,6 +9436,257 @@ def _wrap(text: str, width: int) -> list:
     return lines + ([cur] if cur else [])
 
 
+PR_MARKER = "<!-- unasked-pr-receipt -->"
+PR_RESOLVED = "✅ Unasked: All previously flagged decisions are resolved or approved."
+_TIER_WORDS = {"cant": "Can't undo", "hard": "Hard to undo", "costly": "Costly to undo", "easy": "Easy to undo"}
+
+
+# Anything taken from a diff, a path or a pull request goes into a comment as code, where GitHub renders no HTML,
+# images, links or mentions. A run of backticks longer than any inside keeps it from closing the code early.
+
+def _md_code(text: str, n: int = 120) -> str:
+    t = clip(re.sub(r"[\x00-\x1f\x7f]", " ", text), n).replace("<!--", "<! --") or "-"
+    ticks = "`" * (max(map(len, re.findall(r"`+", t)), default=0) + 1)
+    pad = " " if t[0] == "`" or t[-1] == "`" else ""
+    return f"{ticks}{pad}{t}{pad}{ticks}"
+
+
+def _md_prose(text: str) -> str:
+    import html
+    t = html.escape(clip(re.sub(r"[\x00-\x1f\x7f]", " ", text), 600), quote=False)
+    t = re.sub(r"([\\`*_\[\]!#|~])", r"\\\1", t)
+    return t.replace("@", "@<!-- -->").replace("://", ":<!-- -->//")
+
+
+def _md_title(title: str) -> str:
+    m = re.match(r"([A-Za-z0-9 ,'()→\-]+):\s+(.+)$", title, re.S)
+    if m:
+        return f"**{m.group(1)}** {_md_code(m.group(2).replace('`', ''), 160)}"
+    return _md_code(title.replace("`", ""), 160)
+
+
+def _md_diff(items: list) -> str:
+    lines = []
+    for x in items[:3]:
+        if x.example:
+            lines.append("- " + clip(x.previous, 160))
+        if x.evidence.strip():
+            lines.append(("- " if x.sign == "-" else "+ ") + clip(re.sub(r"[\x00-\x1f\x7f]", " ", x.evidence), 160))
+    body = "\n".join(lines[:3]).replace("<!--", "<! --")   # the marker appears once, where the workflow looks for it
+    fence = "`" * max(3, max(map(len, re.findall(r"`+", body)), default=0) + 1)
+    return f"{fence}diff\n{body}\n{fence}\n" if body else ""
+
+
+def pr_markdown(r: dict, root, rev: str) -> str:
+    """A pull request comment, or nothing at all when no finding is costly to undo or worse."""
+    own = {id(x) for x in r["self_approved"]}
+    rows = rows_of(r["unasked"] + r["self_approved"])
+    loud = [i for i in rows if tier(i[0].score)[0] != "easy"]
+    if not loud:
+        return ""
+    count = {key: sum(len(i) for i in rows if tier(i[0].score)[0] == key) for _, key, _ in TIERS}
+    said = ", ".join(f"{count[k]} {_TIER_WORDS[k].lower()}" for k in ("cant", "hard", "costly") if count[k])
+    out = [PR_MARKER, f"### {'🔴' if count['cant'] or count['hard'] else '🟡'} Unasked: {said}",
+           "" , "Decisions in this change that nobody asked for. " + (
+               f"Compared with {_md_code(_redact(r['ask'].text), 140)} ({_md_prose(r['ask'].source)})"
+               + (", which its author wrote, so it clears nothing." if r["ask"].by_author else ".")
+               if r["ask"] else "No request was given to compare with."), ""]
+    size, shown, last = sum(map(len, out)), 0, None
+    for items in loud:
+        x, key = items[0], tier(items[0].score)[0]
+        part = [f"#### {_TIER_WORDS[key]}\n"] if key != last else []
+        part += [f"{_md_title(row_title(items))} · {_md_code(f'{x.file}:{x.line}', 200)}\n", _md_diff(items)]
+        if x.example:
+            e = x.example
+            part.append("With " + _md_code(f"{e['variable']} = {e['input']}") + f": {_md_code(e['before'])} before, {_md_code(e['after'])} now.\n")
+        part.append(_md_prose(x.why) + "\n")
+        if any(id(y) in own for y in items):
+            part.append("An approval for this was added in this change (approved in this pull request), so it does not count yet.\n")
+        if x.kind in _NEVER_ASKED:
+            part.append("This kind cannot be approved; it has to be fixed.\n")
+        else:
+            ids = list(dict.fromkeys("id:" + y.fid for y in items if not y.ambiguous and y.source == "pattern"))[:20]
+            if ids:
+                cmd = shlex.join(["unasked", *([rev] if rev and rev != "-" else []), "--approve", *ids])
+                part.append(f"If a person has decided it is intended: {_md_code(cmd, 600)}\n")
+        size += sum(map(len, part))
+        if shown and (size > 40_000 or shown >= 25):
+            break
+        out += part
+        shown, last = shown + 1, key
+    left = sum(len(i) for i in loud[shown:])
+    if left:
+        out.append(f"… and {left} more. Run `unasked --all` on this branch to see every one.\n")
+    easy = [i for i in rows if tier(i[0].score)[0] == "easy"]
+    if easy:
+        out += [f"<details><summary>{count['easy']} easy to undo</summary>\n",
+                *(f"- {_md_title(row_title(i))} · {_md_code(f'{i[0].file}:{i[0].line}', 200)}" for i in easy[:30]),
+                *([f"- … and {len(easy) - 30} more"] if len(easy) > 30 else []), "\n</details>\n"]
+    head = "not in a repository"
+    if root:
+        try:
+            head = _md_code(git("rev-parse", "--verify", "-q", (r["change"].tip or "HEAD") + "^{commit}", cwd=root).strip()[:12])
+        except Fail:
+            head = "no commit yet"
+        head += "" if r["change"].tip else " + uncommitted changes"
+    out.append(f"<sub>head {head} | scanner sha256 {_md_code(scanner()['sha256'][:12])} | "
+               + ("includes a model's review" if r["deep"] else "deterministic offline scan") + "</sub>")
+    return "\n".join(out) + "\n"
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Looking back: --retro
+# ────────────────────────────────────────────────────────────────────────────
+
+# A commit message is rarely a specification, so "not asked for" proves little here. Only kinds that matter whatever the
+# message says are listed: (kinds, why a green test run said nothing about it).
+_RETRO = (
+    ({"secret-committed", "secret-fallback"}, "code with a key in it runs exactly like code without one."),
+    ({"agent-config", "agent-poisoned", "mcp-added", "mcp-risk", "mcp-unpinned", "trojan-unicode"},
+     "no test reads what agents are told to do."),
+    (_CHECK_KINDS, "this is the check that would have failed."),
+    ({"ci-added"}, "tests run inside CI; they do not look at what else runs there."),
+    ({"data-destroyed", "infra-removed", "schema-reshaped"}, "tests start from an empty database or none, so there is nothing to lose."),
+    ({"auth-removed", "auth-bypassed", "guard-defeated", "access-widened", "tls-disabled", "cors-opened"},
+     "requests that should succeed still do; few tests try the ones that should not."),
+    ({"default-guessed"}, "test data is too small to reach the number."),
+)
+_ALWAYS_IN_RETRO = {"agent-config", "agent-poisoned"}   # even when the commit message announces it
+_SETTINGS_OR_DOCS = _Pattern(r"(?i)\.(?:md|mdx|mdc|rst|txt|ya?ml|json5?|jsonc|toml|ini|cfg|conf|properties)$|(?:^|/)\.[\w-]*rules$")
+# Published documentation and skills. Under a dot folder (`.claude/skills/`) they steer the agents working here instead.
+_PUBLISHED_DOCS = _Pattern(r"^(?!(?:.*/)?\.)(?:.*/)?(?:docs?|skills)/")
+_SAYS_DOCS = _Pattern(r"(?i)\b(?:docs?|documentation|skills?|hooks?|releases?)\b|(?:^|\s)v?\d+\.\d+(?:\.\d+)?\b")
+
+
+def _retro_rows(got: list, subject) -> list:
+    """[(expected, [(commit, finding)])], what matters most first. One settings or doc file changed the same way by
+    many commits is one row. A credential, or a change to code, is a decision of its own every time."""
+    groups = {}
+    for c, r in got:
+        for items in rows_of(r[0]):
+            x = items[0]
+            expected = x.kind == "agent-config" and bool(_PUBLISHED_DOCS.search(x.file)) and bool(_SAYS_DOCS.search(subject(c)))
+            rolls = x.kind not in _NEVER_ASKED and bool(_SETTINGS_OR_DOCS.search(x.file)) and not x.title.startswith("Deleted ")
+            key = (x.kind, x.file, tier(x.score)[0], expected) if rolls else (len(groups),)
+            groups.setdefault(key, (expected, []))[1].extend((c, y) for y in items)
+    # An announced doc or skill update comes after everything costly or worse, and before what is easy.
+    floor = next(f for f, key, _ in TIERS if key == "costly")
+    return sorted(groups.values(), key=lambda row: -(floor - 0.5 if row[0] else row[1][0][1].score))
+
+
+def _retro_commits(root: str, n: int, since: str) -> list:
+    """[(sha, date, has a parent, message)], newest first, merges left out."""
+    if since.startswith("-"):
+        raise Fail(f"not a revision or a date: {since}")
+    rng, oldest = ["HEAD"], 0
+    if since and git_ok("rev-parse", "--verify", "-q", since + "^{commit}", cwd=root):
+        rng = [f"{since}..HEAD"]
+    elif since:
+        import time
+        # git reads a bare date as that day at the present time of day, and anything it cannot read as now
+        day = " 00:00:00" if re.fullmatch(r"\d{4}-\d\d-\d\d", since) else ""
+        oldest = int(git("rev-parse", f"--since={since}{day}", cwd=root).strip().rpartition("=")[2])
+        if oldest >= time.time() - 5:
+            raise Fail(f"not a revision or a past date: {since}")
+    if not oldest and (n or not since):
+        rng.insert(0, f"--max-count={n or 20}")
+    log = git("log", "--no-merges", "--format=%H%x00%cs%x00%P%x00%ct%x00%B%x00%x01", *rng, "--", cwd=root)
+    rows = [x.lstrip("\n").split("\0") for x in log.split("\0\x01") if x.strip()]
+    # Filtered here: `git log --since` stops at the first older commit, and a rebase leaves dates out of order.
+    rows = [(r[0], r[1], bool(r[2]), "\0".join(r[4:]).strip()) for r in rows if int(r[3]) >= oldest]
+    return rows[:n] if n else rows
+
+
+def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool) -> str:
+    import time
+    started = time.monotonic()
+    root = git("rev-parse", "--show-toplevel").strip()
+    if not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=root):
+        raise Fail("no commits yet")
+    commits = _retro_commits(root, n, since)
+    cut_off = git("rev-parse", "--is-shallow-repository", cwd=root).strip() == "true"
+    kinds = {k for group, _ in _RETRO for k in group}
+    floor = next(f for f, key, _ in TIERS if key == "costly")
+
+    def scan(commit):
+        sha, _, has_parent, message = commit
+        if not has_parent and cut_off:
+            return None   # the edge of a shallow clone: its whole tree would look new
+        change, _ = change_from_git(f"{sha}~1..{sha}" if has_parent else f"{_EMPTY_TREE}..{sha}")
+        said, amap = Ask(message, "the commit message"), approved_map(root, message)
+        kept, stated, approved, lower = [], 0, 0, 0
+        for x in detect(change):
+            if x.kind not in _NEVER_ASKED and approval_for(x, amap):
+                approved += 1
+            elif not show_all and (x.kind not in kinds or x.score < floor):
+                lower += 1
+            elif x.kind not in _ALWAYS_IN_RETRO and said.covers(x):
+                stated += 1
+            else:
+                kept.append(x)
+        return kept, stated, approved, lower
+
+    # Most of the time goes on waiting for git, so commits are read a few at a time.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        results = list(pool.map(scan, commits))
+    got = [(c, r) for c, r in zip(commits, results) if r is not None]
+    subject = lambda c: clip(_redact(c[3].split("\n")[0]), 72)
+    rows = _retro_rows(got, subject)
+    missed = lambda x: next((why for group, why in _RETRO if x.kind in group), "tests check results, not who decided them.")
+    left = {"named_in_commit_message": sum(r[1] for _, r in got), "approved": sum(r[2] for _, r in got),
+            "lower_signal": sum(r[3] for _, r in got)}
+    total = sum(len(hits) for _, hits in rows)
+    took = time.monotonic() - started
+    top = limit or (len(rows) if show_all or as_js else 10)
+    if as_js:
+        return json.dumps({
+            "schema": "unasked.retro/v1", "scanner": scanner(), "commits_scanned": len(got), "elapsed_seconds": round(took, 2),
+            "left_out": left, "catches": [{"commit": c[0], "date": c[1], "subject": subject(c), "tests_missed": missed(x), **x.as_dict(i)}
+                                          for i, (_, hits) in enumerate(rows[:top], 1) for c, x in hits],
+        }, indent=2, ensure_ascii=False) + "\n"
+    plural = lambda k, word: f"{k} {word}{'' if k == 1 else 'es' if word.endswith('ch') else 's'}"
+    width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
+    out = [f"unasked  looking back over {plural(len(got), 'commit')} of {clip(base(root), 40)}, hardest to undo first"]
+    last = None
+    for i, (expected, hits) in enumerate(rows[:top], 1):
+        c, x = hits[0]
+        items, shas = [y for _, y in hits], list(dict.fromkeys(z[0][:7] for z, _ in hits))
+        key, label = tier(x.score)
+        if expected:
+            key, label = "expected", "DOCS AND SKILLS, ANNOUNCED IN THEIR COMMIT"
+        if key != last:
+            out += ["", label]
+            last = key
+        # Six edits to one file need its name once, not six times.
+        title = x.title if len({y.short for y in items}) == 1 else row_title(items)
+        times = f" ({len(shas)} commits, latest {shas[0]})" if len(shas) > 1 else ""
+        out.append(f"{i:>2}  {clip(title, width - 4 - len(times))}{times}")
+        out.append(f"    {c[0][:7]}  {c[1]}  {x.file}:{x.line}  “{subject(c)}”")
+        if times:
+            more = f" and {len(shas) - 9} more" if len(shas) > 9 else ""
+            out.append(f"    also {', '.join(shas[1:9])}{more}")
+            items = [y for z, y in hits if z is c]
+        for y in items[:2]:
+            if y.evidence.strip():
+                out.append(f"      {'−' if y.sign == '-' else '+'} {clip(y.evidence, width - 10)}")
+        out += ["    " + chunk for chunk in _wrap("Tests missed it: " + missed(x), width - 4)]
+    out.append("")
+    if len(rows) > top:
+        out.append(f"+ {sum(len(hits) for _, hits in rows[top:])} more · --limit {len(rows)} shows them")
+    by = ", ".join(f"{k} {_TIER_WORDS[t].lower()}" for _, t, _ in TIERS if (k := sum(tier(y.score)[0] == t for _, hits in rows for _, y in hits)))
+    out.append(f"{plural(len(got), 'commit')} scanned in {took:.1f}s · {plural(total, 'finding' if show_all else 'high-signal catch')}"
+               + (f" ({by})" if by else ""))
+    notes = [f"{left['lower_signal']} lower-signal (--all shows them)" if left["lower_signal"] else "",
+             f"{left['named_in_commit_message']} named in the commit message" if left["named_in_commit_message"] else "",
+             f"{left['approved']} approved" if left["approved"] else ""]
+    if any(notes):
+        out.append("left out: " + ", ".join(filter(None, notes)))
+    if len(got) < len(commits):
+        out.append("this clone is shallow: its oldest commit was skipped, because everything in it would look new")
+    return "\n".join(out) + "\n"
+
+
 def as_json(r: dict) -> str:
     files, plus, minus = r["change"].stats
     rows = rows_of(r["unasked"])
@@ -8550,6 +9724,8 @@ def main(argv=None) -> int:
     ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin")
     ap.add_argument("--ask", action="append", default=[], metavar="TEXT", help="what was asked for (repeatable)")
     ap.add_argument("--ask-file", metavar="PATH", help="read the ask from a file")
+    ap.add_argument("--ask-by-author", action="store_true",
+                    help="the ask is the pull request's own text: show it, but let it clear nothing")
     ap.add_argument("--no-session", action="store_true",
                     help="do not look up the ask in local agent sessions or GitHub PR metadata")
     ap.add_argument("--deep", action="store_true", help="also have a model read the diff (via `claude` CLI or API key)")
@@ -8562,6 +9738,13 @@ def main(argv=None) -> int:
     ap.add_argument("-n", "--top", type=int, default=10, metavar="N", help="rows to show (default 10)")
     ap.add_argument("--all", action="store_true", help="show everything, including asked and approved items")
     ap.add_argument("--json", action="store_true", help="machine-readable output, every decision")
+    ap.add_argument("--format", choices=["text", "json", "agent-json", "pr-markdown"], default="",
+                    help="agent-json: block / disclose / silent for a coding agent; pr-markdown: a pull request comment, empty "
+                         "when nothing is costly to undo or worse")
+    ap.add_argument("--retro", nargs="?", type=int, const=-1, metavar="N",
+                    help="look back over the last N commits (default 20) for high-signal decisions nobody asked for")
+    ap.add_argument("--since", default="", metavar="REF|DATE", help="with --retro: every commit after this one or this date")
+    ap.add_argument("--limit", type=int, metavar="K", help="with --retro: rows to show (default 10)")
     ap.add_argument("--fail-on", choices=["cant", "hard", "costly", "easy"], metavar="TIER",
                     help="exit 1 if any unasked decision is at least this hard to undo (cant|hard|costly|easy)")
     ap.add_argument("--staged", action="store_true", help="read what is staged for the next commit (what a pre-commit hook wants)")
@@ -8575,6 +9758,14 @@ def main(argv=None) -> int:
     ap.add_argument("--replace-workflow", action="store_true",
                     help="with --install-hook github, back up and replace an existing workflow")
     ap.add_argument("--doctor", action="store_true", help="check git, agent skill links, hooks and --deep readiness")
+    ap.add_argument("--receipts", action="store_true",
+                    help="record this scan's findings in the receipt ledger (or set UNASKED_RECEIPTS=1); with --install-hook, "
+                         "have the hook record too")
+    ap.add_argument("--receipts-path", default="", metavar="PATH",
+                    help="record to this file instead (or set UNASKED_RECEIPTS_PATH; default ~/.local/share/unasked/receipts.jsonl)")
+    ap.add_argument("--receipts-summary", action="store_true", help="print what the ledger holds, and stop")
+    ap.add_argument("--tag-receipt", nargs=2, metavar=("ID", "real|noise"), help="say whether a recorded catch was worth it")
+    ap.add_argument("--receipt-source", default="cli", help=argparse.SUPPRESS)   # written by --install-hook
     ap.add_argument("--claude-hook", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--agent-hook", nargs="?", const="auto", choices=["auto", "claude", "codex", "antigravity"], help=argparse.SUPPRESS)
     ap.add_argument("--pre-push-hook", action="store_true", help=argparse.SUPPRESS)
@@ -8585,6 +9776,17 @@ def main(argv=None) -> int:
     ap.add_argument("--pinned-sha256", default="", metavar="HASH", help=argparse.SUPPRESS)   # written by --install-hook
     ap.add_argument("--version", action="version", version=f"unasked {VERSION}")
     args = ap.parse_args(argv)
+    args.ask = ["--" if a == [] else a for a in args.ask]   # `--ask=--`: older Pythons drop the dashes and leave a list
+    if args.json and args.format not in ("", "json"):
+        ap.error("--json and --format name different outputs")
+    args.json = args.json or args.format == "json"
+    if args.retro is None and (args.since or args.limit is not None):
+        ap.error("--since and --limit go with --retro")
+    if args.retro is not None and (args.rev or args.staged or args.fail_on or args.approve or args.deep or args.ask
+                                   or args.format not in ("", "text", "json")):
+        ap.error("--retro reads committed history on its own; it takes --since, --limit, --all and --json")
+    if args.retro == 0 or (args.retro or 0) < -1 or args.limit is not None and args.limit < 1:
+        ap.error("--retro and --limit take a number above zero")
     if args.replace_workflow and args.install_hook != "github":
         ap.error("--replace-workflow requires --install-hook github")
     if args.pinned_sha256 and scanner()["sha256"] != args.pinned_sha256.strip().lower():
@@ -8594,13 +9796,20 @@ def main(argv=None) -> int:
                          "`unasked --install-hook ...` from the copy you trust.\n")
         return 2
 
+    ledger = receipts_path(args.receipts, args.receipts_path)
     try:
         if args.claude_hook:
-            return run_claude_hook()
+            return run_claude_hook(ledger)
         if args.agent_hook:
-            return run_agent_hook(args.agent_hook)
+            return run_agent_hook(args.agent_hook, ledger)
         if args.pre_push_hook:
-            return run_pre_push_hook()
+            return run_pre_push_hook(ledger)
+        if args.tag_receipt:
+            sys.stdout.write(tag_receipt(receipts_path(path=args.receipts_path, reading=True), *args.tag_receipt))
+            return 0
+        if args.receipts_summary:
+            sys.stdout.write(receipts_summary(receipts_path(path=args.receipts_path, reading=True)))
+            return 0
         if args.setup:
             sys.stdout.write(setup_skills())
             return 0
@@ -8608,10 +9817,14 @@ def main(argv=None) -> int:
             sys.stdout.write(uninstall_skills())
             return 0
         if args.install_hook:
-            sys.stdout.write(install_hook(args.install_hook, args.replace_workflow))
+            sys.stdout.write(install_hook(args.install_hook, args.replace_workflow, ledger))
             return 0
         if args.doctor:
             sys.stdout.write(run_doctor())
+            return 0
+
+        if args.retro is not None:
+            sys.stdout.write(run_retro(0 if args.retro == -1 else args.retro, args.since, args.limit, args.all, args.json))
             return 0
 
         if args.rev == "-":
@@ -8624,7 +9837,8 @@ def main(argv=None) -> int:
         if args.ask_file:
             text = (text + "\n\n" + Path(args.ask_file).read_text(encoding="utf-8", errors="replace")).strip()
         if text:
-            ask = Ask(text, "--ask" if args.ask else args.ask_file)
+            ask = Ask(text, "PR title + body" if args.ask_by_author else "--ask" if args.ask else args.ask_file,
+                      by_author=args.ask_by_author)
         elif root and not args.no_session:
             ask = session_ask(root, change.until)
 
@@ -8701,11 +9915,19 @@ def main(argv=None) -> int:
             "approved": approved_list,
             "blocking_in_change": blocking_in_change,
         }
+        if args.format in ("agent-json", "pr-markdown"):   # whoever made the change could have written these approvals
+            local = _load_ratified(root) if root else {}
+            result["self_approved"] = [x for x in approved_list if x.approved_in_change and not approval_for(x, local)]
         if args.approve:
             local = _load_ratified(root)
             pending = [x for x in approved_list if x.approved_in_change and not approval_for(x, local)]
             sys.stdout.write(approve_decisions(root, rows_of(unasked_list), pending, args.approve, args.reason))
+            if ledger:   # now, not at the next scan: that one may not cover this code
+                local = _load_ratified(root)
+                record_receipts(ledger, root, args.receipt_source, change, findings + deep_added,
+                                approved_list + [x for x in unasked_list if approval_for(x, local)], run=False)
             return 0
+        record_receipts(ledger, root, args.receipt_source, change, findings + deep_added, approved_list)
     except Fail as e:
         print(f"unasked: {e}", file=sys.stderr)
         return 2
@@ -8715,9 +9937,13 @@ def main(argv=None) -> int:
 
     if args.json:
         sys.stdout.write(as_json(result))
+    elif args.format == "agent-json":
+        sys.stdout.write(directive_text(agent_directive(result["unasked"] + result["self_approved"], change.label, change.skipped)))
+    elif args.format == "pr-markdown":
+        sys.stdout.write(pr_markdown(result, root, args.rev or ""))
     else:
         color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
-        sys.stdout.write(render(result, max(1, args.top), args.all, color))
+        sys.stdout.write(render(result, max(1, args.top), args.all, color, easy=args.fail_on == "easy"))
     if change.skipped:
         sys.stderr.write(f"unasked: incomplete scan, skipped {len(change.skipped)} untracked file(s)\n")
         return 2
@@ -8729,6 +9955,18 @@ def main(argv=None) -> int:
     return 0
 
 
+def crashed(e: BaseException, argv) -> int:
+    """Exit 2, because Python's own 1 would read as "findings". An agent's hook is the exception: there 2 means "you may
+    not stop", and a crash would say so again at every retry."""
+    import traceback
+    try:
+        text = _redact("".join(traceback.format_exception(type(e), e, e.__traceback__)))   # it can quote the diff
+    except Exception:
+        text = f"{type(e).__name__}\n"
+    sys.stderr.write(f"unasked: internal error, so this change was not checked\n{text}")
+    return 1 if any(a.startswith(("--claude-hook", "--agent-hook")) for a in argv) else 2
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
@@ -8736,3 +9974,5 @@ if __name__ == "__main__":
         sys.exit(130)
     except BrokenPipeError:
         sys.exit(0)
+    except Exception as e:
+        sys.exit(crashed(e, sys.argv[1:]))

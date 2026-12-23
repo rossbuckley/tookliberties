@@ -20,7 +20,11 @@ One file, Python 3.9+ and Git. Follow the [verified installation steps](../READM
 | `unasked --staged` | what is staged for the next commit |
 | `git diff … \| unasked -` | a diff on stdin |
 
-Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see below), `--approve RANK|id:ID …` (record an approval), `--setup` / `--install-hook claude|codex|antigravity|pre-commit|pre-push|github|all` (agent skills and active guard hooks), `-n 10` (rows shown), `--all`, `--json`, `--fail-on cant|hard|costly|easy` (exit 1 for CI), `--no-session`.
+Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see below), `--approve RANK|id:ID …` (record an approval), `--setup` / `--install-hook claude|codex|antigravity|pre-commit|pre-push|github|all` (agent skills and active guard hooks), `-n 10` (rows shown), `--all`, `--json`, `--format text|json|agent-json|pr-markdown`, `--retro [N]` with `--since` and `--limit` (see below), `--ask-by-author` (the ask is a pull request's own text: shown, clears nothing), `--fail-on cant|hard|costly|easy` (exit 1 for CI), `--no-session`.
+
+**Easy findings are folded.** The report ends with `+N easy-to-undo findings hidden · pass --all to view`. `--all` and `--fail-on easy` list them, and `--json` always holds them. The numbers `--approve` takes are the same either way.
+
+**Exit codes.** 0: the scan finished and `--fail-on` was not reached. 1: `--fail-on` was reached. 2: the scan failed or was incomplete. The GitHub workflow fails on 1 and 2, and only a finished scan can mark an earlier comment as resolved.
 
 **No open findings.** The terminal shows a limited coverage warning even when all findings were requested or approved. JSON returns the same message in `coverage_warning` when `decisions` is empty and returns `null` otherwise. A zero exit code does not establish that behaviour is unchanged. Check the diff and run tests for calculations, boundaries, ordering and error handling.
 
@@ -69,23 +73,80 @@ An approval is a line of text, and the tool cannot tell who wrote it. So:
 
 **Hooks.** Each of these is one command, run inside the repository (`unasked --install-hook all` installs the first five together):
 
-- `unasked --install-hook claude` (`.claude/settings.local.json`), `codex` (`.codex/hooks.json`) and `antigravity` (`.agents/hooks.json`) install `SessionStart`, `PreToolUse` and `Stop` hooks. `PreToolUse` actively blocks dangerous actions before execution: forging `.unasked-approved` or `Unasked-Approved:` trailers, disabling safety hooks, bypassing git hooks (`--no-verify`, `core.hooksPath`), catastrophic shell/git/CLI-DB destruction (`rm -rf`, `curl | sh`, unasked `git push --force`, `git reset --hard`, `DROP TABLE` / `TRUNCATE`), and writing Trojan Unicode, poisoned agent instructions or hardcoded live credentials. `SessionStart` snapshots the working tree into `.git/unasked/` without touching your index; `Stop` diffs against that baseline and hands any unasked can't-undo or hard-to-undo decision back to the agent before its turn finishes, ignoring self-approvals added during the session. When it cannot examine anything (the folder is not in a git repository, or the scan fails) it says so to the user once per session instead of passing in silence (Claude Code and Codex; Antigravity's hook reply has no message for the user, so there it still passes silently); it does not block the agent over it.
+- `unasked --install-hook claude` (`.claude/settings.local.json`), `codex` (`.codex/hooks.json`) and `antigravity` (`.agents/hooks.json`) install `SessionStart`, `PreToolUse` and `Stop` hooks. `PreToolUse` actively blocks dangerous actions before execution: forging `.unasked-approved` or `Unasked-Approved:` trailers, disabling safety hooks, bypassing git hooks (`--no-verify`, `core.hooksPath`), catastrophic shell/git/CLI-DB destruction (`rm -rf`, `curl | sh`, unasked `git push --force`, `git reset --hard`, `DROP TABLE` / `TRUNCATE`), and writing Trojan Unicode, poisoned agent instructions or hardcoded live credentials. `SessionStart` snapshots the working tree into `.git/unasked/` without touching your index; `Stop` diffs against that baseline and hands any unasked can't-undo, hard-to-undo or costly decision back to the agent once before its turn finishes, as a [directive](#for-coding-agents), ignoring self-approvals added during the session. A costly one that the agent's closing message already names, with its value, is not handed back, where the agent passes that message to the hook. Easy ones never are. When it cannot examine anything (the folder is not in a git repository, or the scan fails) it says so to the user once per session instead of passing in silence (Claude Code and Codex; Antigravity's hook reply has no message for the user, so there it still passes silently); it does not block the agent over it.
 - `unasked --install-hook pre-commit` adds `unasked --staged --fail-on hard` to the git pre-commit hook, and `unasked --install-hook pre-push` checks commits before they are pushed to a remote.
-- `unasked --install-hook github` writes a pull-request workflow and copies this file to `.github/vendor/unasked`. The workflow runs the base branch's copy, not the pull request's, with read-only permissions, and does not accept approvals the pull request adds to itself unless you add `--allow-in-change-approvals` (do that only with CODEOWNERS on `/.unasked-approved`). In Actions, with no local session to read, the pull request title and description count as the ask, under the rule above: they clear nothing in the top two tiers.
+- `unasked --install-hook github` writes a pull-request workflow and copies this file to `.github/vendor/unasked`. The workflow runs the base branch's copy, not the pull request's, and does not accept approvals the pull request adds to itself unless you add `--allow-in-change-approvals` (do that only with CODEOWNERS on `/.unasked-approved`). In Actions, with no local session to read, the pull request title and description count as the ask, under the rule above: they clear nothing. The workflow can read the code and write pull request comments, nothing else. It keeps one comment up to date: a pull request with nothing costly or worse gets none, and one whose findings have gone has its comment changed to say so. Pull requests from forks have a read-only token, so there the receipt appears only in the run summary.
 
 The local hooks never run a working copy. `--install-hook` copies this file into the repository's git directory as `.git/unasked/pinned/unasked-<version>-<hash>`, read-only, and each hook runs that copy with `--pinned-sha256 <hash>`. Editing `unasked` in a checkout (yours, or another agent's in another worktree of the same repository) does not change the rules the hooks enforce, and a pinned copy whose hash no longer matches refuses to run, which blocks the commit, push, tool call or stop. Run `--install-hook` again to move the hooks to another version. Every result says which scanner produced it: a `scanner` line in the report, a `scanner` object (version, sha256, pinned) in `--json`, and the version and hash on gate and hook messages.
 
 `unasked --setup` installs a `SKILL.md` into `~/.agents/skills/unasked`, which Codex, Cursor, Gemini CLI, Copilot CLI, Windsurf / Devin Desktop and OpenClaw read themselves. For the tools that do not, it adds a link (Claude Code) or a copy (Antigravity, Hermes) in their own skills folder; Hermes gets a copy because it edits skills where it finds them. It leaves alone anything of the same name that is not its own, and clears away links an earlier version left where they are not needed. `--uninstall-setup` removes what it added. The folder locations were checked against each tool's documentation in November 2026.
 
-**How the ranking works.** Each kind has a score in the `KINDS` table at the top of the file, with the reason it is hard or easy to reverse. Four tiers: can't undo (data destroyed, credentials committed, cloud resources removed), hard (contracts others build on, security exposure, omitted sibling or tenant guards, poisoned agent instructions), costly (dependencies, infrastructure, silent failures), easy (a one-line change). The top tier is kept for things a revert does not bring back. Edit the table if your team weighs things differently.
+**How the ranking works.** Each kind has a score in the `KINDS` table at the top of the file, with the reason it is hard or easy to reverse. Four tiers: can't undo (data destroyed, credentials committed, cloud resources removed), hard (contracts others build on, security exposure, omitted sibling or tenant guards, changed or poisoned agent instructions), costly (dependencies, infrastructure, silent failures, invented limits, environment fallbacks), easy (a one-line change). The top tier is kept for things a revert does not bring back. Edit the table if your team weighs things differently.
+
+**Weakened checks** are hard to undo, because nothing fails afterwards, except where this list says otherwise:
+
+- A test newly skipped, removed, emptied or left with fewer assertions and no new code. Quiet: a skip or test that was moved or renamed. Easy: a skip with a condition, a strict `xfail`, a removed test whose feature went too or whose assertions a new test covers. Costly: a whole test file deleted while the code it tested stays.
+- A new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, `//nolint`, `#[allow(…)]` or similar in production code. A blanket one is hard: no rule named, or a whole group (`warnings`, `unused`, `clippy::all`, `nolint:all`), with or without a reason beside it. One that names its rules is costly: `# noqa: BLE001`, `# type: ignore[import-untyped]`, `#[allow(clippy::too_many_arguments)]`. One that names only formatting rules, such as `# noqa: E501`, is easy. TypeScript cannot name an error, so `@ts-expect-error` followed by a reason is costly, and `@ts-ignore` is always hard. Each one removed pays for one added, so moving or narrowing is quiet.
+- `continue-on-error: true`, or a test, lint or audit command that no longer runs in a workflow. An edited command is quiet.
+
+Asking for it by name ("skip test_refund", "allow dead_code") clears it.
+
+**Invented limits.** A number is costly when its name says it stops something (`max`, `limit`, `timeout`, `ttl`, `retries`, `quota`, …) in code or configuration that ships. Scripts, experiments, examples, CI and JSON that is not configuration stay easy: numbers there are mostly measurements. Environment fallbacks in those places stay easy too.
+
+**Numbers in tests.** Zero initialisers and plain numbers in test code are not reported as guessed defaults or changed values. Test code means a test file by its path or name, or an item under `#[cfg(test)]` in a Rust file, read from the whole file so that production code above and below the module is still checked. `#[cfg(not(test))]` and `#[cfg(any(test, …))]` are production. When the boundary cannot be worked out, for example in a diff on stdin that does not show the attribute, the number is reported. Changing an existing production value to zero is reported.
+
+**Credentials in tests.** A value with the shape of a real key, token or private key is reported in tests too, because secret scanners and push protection match it there. Like any credential finding it cannot be approved: build a made-up key from pieces instead. In test files, names alone (`password = "hunter2hunter2"`) are not enough. A word like `FAKE` inside a well-formed `sk_live_` key does not clear it.
+
+## Receipts
+
+An opt-in log of what scans caught and what became of it, so that precision can be measured instead of remembered. It is off unless you turn it on:
+
+| | |
+| --- | --- |
+| `UNASKED_RECEIPTS=1` | record every scan, by hand or from a hook, to `~/.local/share/unasked/receipts.jsonl` |
+| `UNASKED_RECEIPTS_PATH=PATH` | record to this file instead |
+| `--receipts`, `--receipts-path PATH` | the same for one command |
+| `UNASKED_RECEIPTS=0` | off, whatever else is set |
+| `unasked --receipts-summary` | runs, catches by risk and category, fixes, and the last ten catches not tagged as noise |
+| `unasked --tag-receipt ID real` or `noise` | say whether a catch was worth it; the last tag wins |
+
+Desktop apps often start agents without your shell's variables. Install a hook while receipts are on, `unasked --install-hook all --receipts`, and the setting is written into the hook itself. Hooks installed by an earlier version run a pinned copy that knows nothing of receipts: reinstall them.
+
+The file is append-only JSON lines, readable only by you. There is one `run` row per scan, and a `finding` row when a finding first appears and when its status changes, so a decision scanned forty times is one catch. A finding the ask covers is not a catch. Snippets are redacted the same way as the report: a recognised credential is cut to its first three characters before anything is written. A path inside the scanned repository is refused, and a ledger that cannot be written prints one line on stderr and changes nothing else. A diff on stdin has no repository and is not recorded.
+
+The statuses are `open`, `approved` and `resolved_without_approval`. A finding is not resolved just because a scan did not mention it: committing a change, or scanning a narrower range, does that too. The scan has to be of the same checkout and branch, and either the flagged line is gone from the working tree (or the removed line is back), or the same version of the scanner read the line again and no longer objected.
+
+What it cannot tell: a value edited from 256 to 512 counts as one catch resolved and a new one opened; a file renamed in a commit no scan covered looks like its lines went away; and work merged to another branch before it was fixed stays open. It says that the code changed, not who changed it or why.
+
+## For coding agents
+
+`unasked --format agent-json --ask "…"` prints one JSON object, schema `unasked.agent-directive/v1`. The `Stop` hooks hand back the same object, without the easy items.
+
+| `action` | Tier | What the agent should do |
+| --- | --- | --- |
+| `block` | can't undo, hard | put it back, or stop and ask the user |
+| `disclose` | costly | keep it, and name it in the final summary as a choice it made |
+| `silent` | easy | nothing |
+
+`verdict` is `block`, `disclose` or `clear`. Each item has `id`, `action`, `risk`, `category`, `file`, `line`, `side`, `reason`, `remediation_hint` and a redacted `snippet`. The action follows from the tier alone. Text that was written to steer an agent is reported without being repeated. The command exits 0 unless `--fail-on` says otherwise: read `verdict`.
+
+## Looking back
+
+`unasked --retro [N]` reads the last N commits (20 if you give no number), or everything after `--since REF|DATE`, and writes nothing. Merges are skipped. It lists only what matters whatever the commit message says: credentials, agent instructions and workflows, weakened checks, destructive schema and data changes, removed or opened access, and invented limits. `--all` lists every finding, `--limit K` sets the rows shown (10), and `--json` prints schema `unasked.retro/v1`.
+
+A decision that its commit message names is left out and counted in the last line. Credentials and changes to agent instructions are always listed. Commits that change one settings, workflow or doc file in the same way share a row, with their count and each commit's hash; credentials, poisoned instructions and changes to code never share one. An update to agent instructions under `docs/` or `skills/` whose commit subject mentions docs, a skill, a hook, a release or a version is listed after everything costly or worse. Folders such as `.claude/skills/` are not moved down, and neither is anything in the live scan or the hooks. A commit message is not a specification, so read the list as "worth a look", not as faults.
+
+## Pull request comment
+
+`--format pr-markdown` prints the comment the GitHub workflow posts, or nothing when no finding is costly or worse. Everything taken from the diff or the pull request is shown as code or escaped, so it cannot add images, links, mentions or HTML. An approval added by the pull request itself is listed as not counting.
 
 ## Behaviour examples
 
-Unasked compares isolated one-line replacements in Python application files. It pairs returns, matching assignments and branch conditions at the same indentation. It requires one shared input name. A small interpreter walks Python syntax trees and uses built-in data only. It does not evaluate source with Python's execution functions, import the project, resolve user-defined names or call application code.
+Unasked compares isolated one-line replacements in Python application files. It pairs returns, matching assignments and branch conditions at the same indentation. It requires one shared input name, or two plain names compared with each other (`if used >= limit:`). A small interpreter walks Python syntax trees and uses built-in data only. It does not evaluate source with Python's execution functions, import the project, resolve user-defined names or call application code.
 
 The supported subset includes arithmetic, comparisons, simple conditionals, slicing, rounding, sorting, membership, string case, field selection, joins, selected aggregates and simple filters. A result appears only when both sides produce different values for a synthetic input. It assumes ordinary Python built-ins and ignores type annotations and upstream validation. A changed branch is reported as a Boolean. A different result is a prompt to inspect the change. It cannot prove a bug, an actual production effect or user intent.
 
-The scan considers up to 128 candidate replacements. It adds a note if that budget runs out. Each expression is limited to a 320-character source line, 40 syntax nodes, small literals and a fixed sample strategy. Unsupported syntax, larger blocks, multiple inputs, project-specific functions, errors and changes outside the sample values can produce no example. JavaScript and other languages retain their existing pattern checks. Passing tests and full diff review remain necessary.
+The scan considers up to 128 candidate replacements. It adds a note if that budget runs out. Each expression is limited to a 320-character source line, 40 syntax nodes, small literals and a fixed sample strategy. Unsupported syntax, larger blocks, other expressions with several inputs, project-specific functions, errors and changes outside the sample values can produce no example. JavaScript and other languages retain their existing pattern checks. Passing tests and full diff review remain necessary.
 
 A `behaviour-changed` item is ranked costly. It includes the previous expression and an `example` object with variable, input, before, after, role and a synthetic flag. The displayed values are strings to preserve Python representations. The ID covers both sides as well as the owner. The scanner never infers approval of a behavioural result from keywords. It can stop `--fail-on costly` or `--fail-on easy`. The hard threshold stays advisory for this item.
 
@@ -104,6 +165,7 @@ Local examples cover only a subset of Python expressions. Changes that span func
 
 ## Limits
 
+- The accuracy figures below were measured on the versions they name. The rules for skipped and removed tests, suppressions, CI steps and invented limits are newer. They were tuned by reading what they added on recent commits of one developer's own repositories, which is not an independent test.
 - The pattern scan is a floor, not a guarantee. It has no idea what your code means; semantic choices need `--deep` or a reviewer. On 50 controlled two-file tasks (23 November 2026) it found 10 of 25 seeded issues and none of the 10 behavioural regressions; `--deep` found all 25.
 - It raises false alarms. On 200 real Homebrew commits it had never been run on, it stayed silent on 185 and reported 23 findings on the rest; by the author's reading 2 were wrong, 8 were worth a reviewer's glance and 13 were true but minor (mostly "fewer assertions" in a rewritten test).
 - The checks added in 0.2 (agent files, hidden Unicode, MCP servers, missing sibling guards, defeated Python guards) were run on 715 further real commits: 400 from Homebrew and 315 from a Python project. They added five findings, all "agent instructions changed" and all true; three were cleared by the commit message. Those commits contain none of the attacks these checks exist for, so the run shows they stay quiet on ordinary work. That they catch the real thing rests on the planted cases in the tests.
