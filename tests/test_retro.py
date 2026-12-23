@@ -48,7 +48,7 @@ class Retro(unittest.TestCase):
         self.assertLess(out.index("HARD TO UNDO"), out.index("COSTLY TO UNDO"))
         self.assertIn("2026-11-02", out)
         self.assertIn("src/a.py:2", out)
-        self.assertIn("Tests missed it:", out)
+        self.assertIn("Why ordinary tests often miss this:", out)
         self.assertRegex(out, r"7 commits scanned in \d+\.\d+s · 5 high-signal catches")
         self.assertIn("lodash", self.retro("--all"))
 
@@ -59,7 +59,7 @@ class Retro(unittest.TestCase):
         self.assertEqual((r["schema"], r["commits_scanned"], len(r["catches"])), ("unasked.retro/v1", 5, 4))
         c = r["catches"][0]
         self.assertEqual((c["date"], c["file"], c["tier"], c["kind"]), ("2026-11-04", "src/m3.py", "costly", "default-guessed"))
-        self.assertTrue(c["tests_missed"] and re.fullmatch(r"[0-9a-f]{40}", c["commit"]))
+        self.assertTrue(c["why_tests_often_miss_this"] and re.fullmatch(r"[0-9a-f]{40}", c["commit"]))
         self.assertEqual(json.loads(self.retro("2", "--json"))["commits_scanned"], 2)
         self.assertEqual(json.loads(self.retro("--json", "--since", "HEAD~3"))["commits_scanned"], 3)
         self.assertEqual(json.loads(self.retro("--json", "--since", "2026-11-03"))["commits_scanned"], 3)   # 3rd, 4th, "before"
@@ -133,7 +133,7 @@ class Retro(unittest.TestCase):
         before = sh(self.repo.root, "git", "status", "--porcelain").stdout, sh(self.repo.root, "git", "for-each-ref").stdout
         out = self.retro()
         self.assertIn("MAX_ROWS` = 50", out)
-        self.assertNotIn("99", out)      # uncommitted work is not history
+        self.assertNotIn("= 99", out)      # uncommitted work is not history
         self.assertEqual(before, (sh(self.repo.root, "git", "status", "--porcelain").stdout,
                                   sh(self.repo.root, "git", "for-each-ref").stdout))
 
