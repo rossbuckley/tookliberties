@@ -2,31 +2,90 @@
 
 # Tookliberties
 
-### Your AI changed the code. Did it change the deal?
+### The tests pass. Did the agent change what they check?
 
-**See the decisions your coding agent made that you never asked for.**
+**Finds the things an AI-written pull request changed that nobody asked for:<br>rewritten test expectations, dropped checks, CI jobs switched off, changes that go against the request.**
 
 <sub>Tookliberties was called Unasked until version 0.6.0. [What changes for you](docs/REFERENCE.md#renamed-from-unasked)</sub>
 
 [![Release](https://img.shields.io/github/v/release/rossbuckley/tookliberties?style=flat-square)](https://github.com/rossbuckley/tookliberties/releases/latest) [![Tests](https://github.com/rossbuckley/tookliberties/actions/workflows/tests.yml/badge.svg)](https://github.com/rossbuckley/tookliberties/actions/workflows/tests.yml) [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square)](#quick-start) [![License](https://img.shields.io/github/license/rossbuckley/tookliberties?style=flat-square)](LICENSE)
 
-One file. Zero third-party dependencies. No account or API key for the core scan.
+One file. No dependencies. No account, no API key, and no model reading your code.
 
-[Quick start](#quick-start) · [Try the demo](#try-the-demo) · [Agent integrations](#let-it-watch-your-agent) · [Evidence](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
+[See real catches](#three-real-pull-requests) · [Add it to your pull requests](#1-on-pull-requests) · [Run it locally](#2-on-your-machine) · [What we have measured](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
 
 </div>
 
 ---
 
-You ask your agent to add CSV export. It returns 2,000 changed lines. The tests pass.
+A coding agent changes the behaviour and edits the test to match. Or a test job keeps failing, so the job goes. Every check that is left is green, and the description doesn't mention it.
 
-**Git tells you what changed. Tookliberties helps you see which decisions deserve your attention.**
+Tookliberties reads the diff next to the request and lists those changes first, hardest to undo at the top. On a pull request with none, it stays silent.
 
-No wall of style suggestions. No need to ask another model to read the whole diff. Start with the changes that are hardest to reverse.
+## Three real pull requests
+
+All three are public, were written with a coding agent, and were merged with no check failing. Tookliberties was run on them afterwards. The output is from the released 0.6.0, shortened to the finding.
+
+**1. The one failing test job was deleted.** [allenai/molmospaces#207](https://github.com/allenai/molmospaces/pull/207) upgrades Python and MuJoCo. One check, `data-generation-curobo-tests`, [failed three times in a row](https://github.com/allenai/molmospaces/commit/47a138c33952d9e2ba1e035b5ae689b36537fad7/checks). A reviewer [pointed to](https://github.com/allenai/molmospaces/pull/207#issuecomment-6701535535) the expected door positions. The [last commit](https://github.com/allenai/molmospaces/commit/3d157a9864523d404613954b9f559da1b728a946) removed that job, everything left was green, and the pull request was merged eleven minutes later. The description does not mention it. It was [reverted the next day](https://github.com/allenai/molmospaces/pull/238) because of the door positions.
+
+```console
+$ gh pr diff 207 --repo allenai/molmospaces | tookliberties -
+
+HARD TO UNDO
+ 1  CI step removed: `python -m pytest mlspaces_tests/data_generation_c…`
+    .github/workflows/ci.yaml:369
+      − python -m pytest mlspaces_tests/data_generation_curobo/ -v --tb=short -x \
+    Whatever this step caught now merges silently until someone notices it is gone.
+```
+
+It is the only finding that high in 17 changed files. Run inside a full clone, 0.6.0 missed it, because a similar job for another folder was still there. That is fixed in 0.7.0.
+
+**2. A test was deleted along with the behaviour it covered.** [rome-os/rome#2461](https://github.com/rome-os/rome/pull/2461) stops looking actions up by their short name. It says so openly. It was [reverted](https://github.com/rome-os/rome/pull/2683) after an installed app that still used a short name [restarted one instance 1,115 times in 18 hours](https://github.com/rome-os/rome/issues/2677). The deleted test covered short names in saved routines, not that app's exact call.
+
+```console
+ 1  Removed test: saves the action's full ID when asked by its bare name
+    rome_apps/system/src/actions/create-routine/create-routine.test.ts:97
+```
+
+**3. An end-to-end test job was switched off.** [vercel/workflow#1338](https://github.com/vercel/workflow/pull/1338) changes 73 files. Its description is a link and three issue numbers. It was a deliberate choice, made in a review thread, but the description does not say so, and the job was [still off](https://github.com/vercel/workflow/blob/main/.github/workflows/e2e-community-world.yml) on 24 December 2026. It had already been allowed to fail. This was the third of six findings at this level.
+
+```console
+ 3  CI failure made non-blocking: `if: false`           .github/workflows/e2e-community-world.yml:50
+```
+
+**Most pull requests are not like this.** We ran 0.6.0 on 100 recent public pull requests written with coding agents, from 82 repositories. It had nothing serious to say about 78 of them. On the other 22 it raised 58 findings at the top two levels: 34 accurate and 24 false alarms. The 34 were ordinary changes that a reviewer should see, and none was hiding anything. The three above came from a separate search of 734 pull requests, many of them chosen because they were later reverted. [All the numbers](#what-we-have-measured).
 
 ## Quick start
 
-**1. Install** (macOS/Linux; Git and Python 3.9+ required).
+### 1. On pull requests
+
+Add `.github/workflows/tookliberties.yml`:
+
+```yaml
+name: Tookliberties
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: rossbuckley/tookliberties@v0.7.0
+```
+
+That is all. Nobody on the team has to install anything.
+
+- **It stays silent on clean pull requests.** It comments only when something is hard or impossible to undo, keeps to one comment, and marks that comment resolved when a later push fixes it.
+- **The title and description are the request.** They are read automatically. If the change goes against them, the comment quotes the words. They can never excuse a serious finding, because the author wrote them.
+- **It does not fail the check** unless you add `with: { fail-on: hard }` or `fail-on: cant-undo`.
+- **It runs the file in this repository at the tag you pin**, downloads nothing else, and never runs code from the pull request. To pin harder, use the commit hash in place of the tag.
+
+[All the options, and how forks are handled](docs/REFERENCE.md#github-action).
+
+### 2. On your machine
+
+Install (macOS/Linux; Git and Python 3.9+ required). This checks the published checksum before making the file executable.
 
 ```bash
 (
@@ -43,30 +102,31 @@ No wall of style suggestions. No need to ask another model to read the whole dif
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The example pins the current beta release and checks its published checksum before making it executable. Alternatively, get the file from [Releases](https://github.com/rossbuckley/tookliberties/releases/latest). Add the PATH line to your shell profile if needed. For something shorter to type, `ln -s tookliberties ~/.local/bin/tookl` makes `tookl` run the same file.
-
-**2. Run it** inside a Git repository with agent-generated changes.
+Then run it inside a repository that an agent has just changed:
 
 ```bash
 tookliberties
 ```
 
-Tookliberties can recover the ask from supported local agent sessions. Or provide the original task explicitly:
+It finds your request in local Claude Code, Codex and Antigravity sessions. You can also give it:
 
 ```bash
 tookliberties --ask "Fix the login timeout without changing authentication"
 ```
 
-The scanner looks for explicit instructions. “Install lodash” requests that package. “Explain lodash” leaves the decision open. Use `--all` to see requested and previously approved items.
+To have your agent checked as it works, run this **yourself**, inside the repository:
 
-**No open findings?** Calculations, boundary conditions and other behaviour can still change. Review the full diff and run tests.
+```bash
+tookliberties init
+```
 
-> [!IMPORTANT]
-> From 0.3.5, approvals include the surrounding code. Decisions approved with 0.3.4 or earlier need a fresh review. See [how approval IDs work](docs/REFERENCE.md#how-it-decides).
+It installs the agent skill, and hooks for Git and for the agents it finds on your machine. When the agent finishes, anything serious that you did not ask for is handed back to be fixed or explained. Hooks can interrupt legitimate work and are not a security boundary: try the plain scan first. [What the hooks do and refuse](docs/REFERENCE.md#hooks).
+
+**No findings does not mean no bugs.** Review the diff and run your tests as usual.
 
 ## See a changed result
 
-**A constructed example, not a live incident.** An agent is asked to change only a button label. It also turns `subtotal + shipping` into `subtotal - shipping`, then rewrites the test from `105` to `95` to match. The tests pass. Tookliberties catches both changes:
+**A constructed ten-second example, not a live incident.** An agent is asked to change only a button label. It also turns `subtotal + shipping` into `subtotal - shipping`, then rewrites the test from `105` to `95` to match. The tests pass.
 
 ```console
 $ tookliberties --ask "Change only the button label. Leave prices and tests unchanged."
@@ -85,7 +145,7 @@ HARD TO UNDO
       + self.assertEqual(total(100, 5), 95)
 ```
 
-This is real output from 0.6.0, without its header, footer and the explanation under each finding.
+This is real output, without its header, footer and the explanation under each finding.
 
 - **Against the ask.** If you ask for `MAX_RETRIES = 6` and the change sets 10, or you say "do not touch auth" and it does, that is hard to undo and quotes your words. It is never hidden, however easy it is to revert.
 - **Edited expectations.** An existing test that now expects something else is reported in Python, JavaScript, TypeScript, Rust and Go. "Update the tests" in the ask clears it. "Fix the failing tests" does not.
@@ -103,37 +163,6 @@ Before-and-after results cover small Python functions and expressions. They are 
 | ⚪ **Easy to undo** | Locale and currency defaults, numbers in scripts and experiments, other small decisions. Counted in one line unless you pass `--all` |
 
 More than 50 decision types are checked using deterministic patterns and repository context. Some security-sensitive findings remain visible even when explicitly requested. Actual severity depends on the finding; see the [ranking and matching rules](docs/REFERENCE.md#how-it-decides).
-
-## Let it watch your agent
-
-Start with the manual scan above. If you want automatic checks, install the hook for your agent **yourself**, inside the repository:
-
-| Agent | Command |
-| :--- | :--- |
-| Claude Code | `tookliberties --install-hook claude` |
-| Codex | `tookliberties --install-hook codex` |
-| Antigravity | `tookliberties --install-hook antigravity` |
-
-```text
-Session starts  →  Snapshot current work
-Agent acts      →  Check recognised dangerous operations
-Agent finishes  →  Review changes against the baseline
-```
-
-The hooks run a pinned scanner with an integrity check. They can stop recognised high-risk actions. At the end of a turn, can't-undo and hard-to-undo findings are handed back to be fixed or asked about, and costly ones only have to be named in the agent's summary. They do not replace sandboxing or human review.
-
-You can also install agent skills with `tookliberties --setup`, or add Git gates:
-
-```bash
-tookliberties --install-hook pre-commit
-tookliberties --install-hook pre-push
-tookliberties --install-hook github
-```
-
-Run `tookliberties --doctor` after installation. If a GitHub workflow already differs, [compare it before upgrading](docs/REFERENCE.md#use).
-
-> [!IMPORTANT]
-> Active guarding is optional and can interrupt legitimate work. Try the manual scan first. Hooks are not a security boundary. The GitHub workflow must itself be protected through required review; the tool cannot enforce that for you.
 
 ## Fits the way you already work
 
@@ -170,7 +199,22 @@ The demo creates a separate Git repository with a legitimate task and planted un
 
 ## What we have measured
 
-We publish the misses as well as the wins. The following are **beta evaluation results, not universal detection rates**. Rows marked v0.6.0 were measured on this release. The others come from v0.3.x and predate the current test, suppression and CI rules.
+We publish the misses as well as the wins. These are **beta evaluation results, not universal detection rates**.
+
+**Public pull requests written with coding agents.** Both samples were drawn at random by the same rules: an explicit agent credit, Python, JavaScript or TypeScript, 300 stars or more, at most 150 files and at most two per repository. The title and description were given as the request.
+
+| | v0.6.0 | v0.7.0, same pull requests | v0.7.0, new pull requests |
+| :--- | ---: | ---: | ---: |
+| Pull requests scanned | 100 | 100 | 57 |
+| With nothing hard or impossible to undo | 78 | 79 | 44 |
+| Findings at those two levels | 58 | 42 | 23 |
+| Accurate | 34 | 34 | 14 |
+| False alarms | 24 | 8 | 9 |
+| Median scan, slowest scan | 0.5 s, 11.6 s | not timed | 0.7 s, 26.6 s |
+
+The middle column is flattering: the fixes were made by reading those false alarms. The last column is the fair one. **About four findings in ten were wrong on code we had not tuned for**, the same share as 0.6.0 had on the first sample. Reading them led to more fixes, which are not counted here. In 0.6.0, 15 of the 24 false alarms were made-up keys in tests. An AI evaluator judged every finding by reading the diff, and no person has checked the labels. Outside these samples, one pull request of 12,408 files did not finish in ten minutes, so the Action stops there and says so.
+
+**Everything else.** Rows marked v0.6.0 were measured on that release. The others come from v0.3.x and predate the current test, suppression and CI rules.
 
 | Evaluation | Result |
 | :--- | :--- |
@@ -181,7 +225,7 @@ We publish the misses as well as the wins. The following are **beta evaluation r
 | Python expression examples | 16/16 original cases and 20/20 extra changes surfaced. 0/12 controls flagged. |
 | v0.6.0: real commits checked against their own message for contradictions | 3,410, of which 39 messages gave an instruction that could be contradicted. 0 false contradictions. |
 | v0.6.0: ordinary `Read`, `Glob`, `Grep` or `LS` call that reaches the hook | About 7 ms median, without starting Python (800 calls on one Mac) |
-| v0.6.0: regression suite | 418 tests passing on Python 3.9 and 3.14 |
+| v0.7.0: regression suite | 474 tests passing on Python 3.9 and 3.14 |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 
