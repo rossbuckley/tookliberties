@@ -10279,7 +10279,8 @@ def _python_readonly(args: list, redirs: list) -> bool:
             break
         if a not in _PY_SAFE_FLAGS:
             return False
-    return any(op == "<" and t == "/dev/null" for op, t, _ in redirs)
+    stdin = [t for op, t, _ in redirs if op == "<"]
+    return bool(stdin) and set(stdin) == {"/dev/null"}   # of two, the last one wins
 
 
 def _python_runs_a_file(args: list) -> bool:
@@ -10312,6 +10313,8 @@ def _readonly_command(env: dict, prog: str, args: list, dynamic: bool, redirs: l
         return True
     if b in _PRINTS_ITS_ARGS:
         return not any(_writes(*r) for r in redirs)   # what it writes is its own words
+    if _PY_PROG.search(b) and "-" in args and "-c" not in args[:args.index("-")]:
+        return _python_readonly(args, redirs)   # what follows `-` is the script's own argv, so `python3 - "$f"` is no riddle
     if dynamic:
         return False   # an option known only when it runs could be one that writes
     if b == "file":
@@ -10383,7 +10386,7 @@ def _protected_segment_block(words: list, redirs: list, dynamic: bool, seen: str
         if d and _writes(op, t, d):
             return (f"tookliberties PreToolUse: a command that names `{clip(seen, 60)}` writes to `{clip(t, 60)}`, "
                     "which is only known when it runs; write to a plain path instead."), []
-    while words and words[0] in ("do", "then", "else", "elif", "if", "while", "until", "!", "{"):
+    while words and words[0] in _SHELL_OPENERS:
         words = words[1:]
     if words and all(re.match(r"[A-Za-z_]\w*=", w) for w in words):
         return "", [w.split("=", 1)[0] for w in words]   # setting a variable writes nothing; its uses are checked
@@ -10484,6 +10487,10 @@ _PY_SAFE_FLAGS = {"-I", "-u", "-B", "-E", "-S", "-s", "-q", "-O", "-OO"}
 _HEREDOC_OPEN = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_]\w*)\2")
 
 
+_SHELL_OPENERS = ("do", "then", "else", "elif", "if", "while", "until", "!", "{")
+_BLOCK_OUTPUT_USED = re.compile(r"(?:\b(?:done|fi|esac)\b|[})])[ \t]*\d*(?:\|(?!\|)|&?>|<)")
+
+
 def _same_length_unquoted(s: str) -> str:
     return re.sub(r'"(?:\\.|[^"\\])*"|\'[^\']*\'', lambda m: '"' + "_" * (len(m.group(0)) - 2) + '"', s)
 
@@ -10538,6 +10545,10 @@ def _drop_inert_heredocs(cmd: str) -> tuple:
             toks = shlex.split(owner)
         except ValueError:
             toks = []
+        # In a loop or a condition, what the script prints is the whole block's output, and `done | sh` would run it.
+        if toks and toks[0] in _SHELL_OPENERS and end is not None and not _BLOCK_OUTPUT_USED.search("\n".join(lines[end + 1:])):
+            while toks and toks[0] in _SHELL_OPENERS:
+                toks.pop(0)
         while toks and re.match(r"^[A-Za-z_]\w*=", toks[0]):
             toks.pop(0)
         body = "\n".join(lines[k + 1:end]) if end is not None else ""
