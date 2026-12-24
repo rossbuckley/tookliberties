@@ -199,6 +199,8 @@ We publish the misses as well as the wins. These are **beta evaluation results, 
 | False alarms | 24 | 3 |
 | Median scan, slowest scan | 0.5 s, 11.6 s | 0.2 s, 0.4 s |
 
+Counted by pull request, 46 of the 50 new ones had nothing at those two levels, three had only accurate findings, and one had all three false alarms.
+
 **Do not read this as 0.7.0 being quieter or more accurate.** The second sample has smaller changes (half touch one or two files) and only pull requests that credit Claude, where the first also had other agents. And 0.6.0 gives the same six findings on it. Six findings are too few for a rate. The three false alarms are one mistake made three times in one pull request: a startup check copied in three scripts moved into a helper they now share. The accurate ones were a licence change, a raised limit in a test and an edit to agent instructions.
 
 What 0.7.0 fixes shows on the first sample, where 24 false alarms became 8 with all 34 accurate findings kept. That is flattering, because the fixes were made by reading those false alarms. An earlier build of 0.7.0, run on 57 other new pull requests, was wrong in 9 of 23 findings. Expect roughly four in ten to be wrong.
