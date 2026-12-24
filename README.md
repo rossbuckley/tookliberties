@@ -80,8 +80,8 @@ Install (macOS/Linux; Git and Python 3.9+ required). This checks the published c
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.6.0/tookliberties
-  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.6.0/SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.7.0/tookliberties
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.7.0/SHA256SUMS
   shasum -a 256 --ignore-missing -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
   install -m 755 tookliberties "$HOME/.local/bin/tookliberties"
