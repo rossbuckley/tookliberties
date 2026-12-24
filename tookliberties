@@ -549,7 +549,7 @@ _TEST = _Pattern(r"(^|/)(tests?|specs?|__tests__|e2e|testdata|fixtures|__mocks__
 _DOC = _Pattern(r"\.(md|mdx|rst|txt|adoc|pod|texi|roff|mdoc)$|(^|/)docs?/|(^|/)(CHANGELOG|README|NOTICE|AUTHORS)"
                   r"|(^|/)man(pages?)?\d?/|\.[1-9]$|(^|/)\.unasked-approved$", re.I)   # man pages: brew.1, man/man8/x.8
 _STYLE = re.compile(r"\.(css|scss|sass|less|styl|html?)$", re.I)
-_MIGRATION = _Pattern(r"(^|/)(migrations?|migrate|versions)/|\.sql$|(^|/)schema\.(prisma|rb|sql)$", re.I)
+_MIGRATION = _Pattern(r"(^|/)(migrations?|migrate)/|(^|/)versions/(?:[^/]+/)*[^/]+\.(?:py|sql|rb|js|ts|go|php)$|\.sql$|(^|/)schema\.(prisma|rb|sql)$", re.I)
 _CI = _Pattern(r"(^|/)\.github/workflows/|(^|/)\.gitlab-ci\.yml$|(^|/)\.circleci/|(^|/)Jenkinsfile$"
                  r"|azure-pipelines\.ya?ml$|(^|/)\.buildkite/|bitbucket-pipelines\.yml$")
 _INFRA = _Pattern(r"(^|/)(Dockerfile[\w.\-]*|docker-compose[\w.\-]*\.ya?ml|compose\.ya?ml|Procfile|fly\.toml"
@@ -586,6 +586,8 @@ def is_code(p): return not is_noise(p) and not is_doc(p) and not is_dump(p)
 def is_app_code(p): return is_code(p) and not is_test(p)
 
 
+# What a search for callers would throw away again, left out of the search: megabytes of translated changelogs took minutes.
+_NEVER_CALLERS = tuple(f":(exclude)*.{ext}" for ext in ("md", "mdx", "rst", "txt", "adoc", "snap", "map", "svg", "lock"))
 _COMMENT = _Pattern(r"""^\s*(?://|/\*|\*(?:\s|/|$)|\#(?!\s*(?:include|define|if|ifdef|ifndef|endif|else|elif|pragma|import|region|endregion)\b|!|\[)|--(?:\s|$)|<!--|\"\"\"|''')""")
 _TRAILING = re.compile(r"(?:^|\s)(?://|#)\s(.*)$")
 _IMPORT = _Pattern(r"^\s*(import\b|from\s+\S+\s+import\b|(const|let|var)\s+.*=\s*require\(|using\s|#include|use\s|export\s+\{[^}]*\}\s+from)")
@@ -1091,6 +1093,7 @@ def _pattern_spans(text: str) -> list:
 # opens a call or a brace first (`"get(url, verify=False)"`, `f"{...}"`), follows a dash or a dot, or goes to something
 # that runs or writes it, still counts.
 _QUOTING = _Pattern(r"\.(?:pyi?|[cm]?[jt]sx?|go|rs|rb|java|kt|cs|php|swift|scala)$")
+_UNQUOTED_IS_CODE = _Pattern(_QUOTING.pattern + r"|\.(?:html?|vue|svelte|astro|c|cc|cpp|h|hpp|m|mm|ex|exs|lua|dart)$")
 _JS_FILE = re.compile(r"\.[cm]?[jt]sx?$")
 _STRING = _Pattern(r"(?P<pre>(?<!\w)[rRbBfFuU]{1,2}(?=['\"]))?(?P<lit>" + _LITERAL + r"|`(?:[^`\\\n]|\\.)*`)")
 # In JavaScript a `/` where a value has to start opens a regex. Elsewhere it may be a division or a bare `/` argument.
@@ -1449,7 +1452,9 @@ def _went_with_its_code(c: Change, f: FileDiff, h, i) -> bool:
     if id(f) not in cache:
         removed = [(id(x), set(_IDENT.findall(_bare_code(x.text)))) for x in f.lines("-") if not is_comment(x.text)]
         # Anywhere in the new code counts as still there: code that moved to another file took its names along.
-        present = set(_IDENT.findall(_bare_code(c.added_code)))
+        if "names" not in cache:
+            cache["names"] = set(_IDENT.findall(_bare_code(c.added_code)))
+        present = set(cache["names"])
         present.update(t for x in f.lines(" ") for t in _IDENT.findall(_bare_code(x.text)))
         cache[id(f)] = (removed, present)
     removed, present = cache[id(f)]
@@ -2062,6 +2067,20 @@ def _left_behind(c: Change, f: FileDiff, l) -> bool:
         return False
 
 
+# `'This route delegates authorization to the client'` is a sentence. `"hasRole('ADMIN') and isAuthenticated()"` is not,
+# and neither is `scope="openid profile admin"`.
+_SENTENCE = re.compile(r"[\w\s.,:;'’\-/%\[\]]*\b(?:a|an|the|this|that|to|for|of|is|was|with|by|because|when|via|from)\s[\w\s.,:;'’\-/%\[\]]*")
+# The name of a credential handed to a tool. Which one is passed is configuration; nothing is refused by it.
+_CREDENTIAL_ENV = re.compile(r"[A-Z][A-Z0-9_]*_AUTH_TOKEN")
+_UI_STRINGS = re.compile(r"(^|/)strings\.json$")
+
+
+def _no_prose(path: str, text: str) -> str:
+    if _UI_STRINGS.search(path) or is_locale(path):
+        return ""
+    return _STR_LITERAL.sub(lambda m: '""' if m.group(0).count(" ") >= 3 and _SENTENCE.fullmatch(m.group(0)[1:-1]) else m.group(0), text)
+
+
 def d_removed_checks(c: Change):
     gone = {}       # auth identifier -> [(is_definition, file, DLine)]
     stripped = {}   # auth identifier -> [(file, DLine)] where a line was edited to drop it
@@ -2069,13 +2088,16 @@ def d_removed_checks(c: Change):
         if not is_app_code(f.path) or f.status == "deleted" or manifest_kind(f.path):
             continue
         for h in f.hunks:
+            added = None   # the names on this hunk's added lines, once they are needed
             for i, l in enumerate(h):
                 if l.sign != "-" or is_comment(l.text) or not l.text.strip():
                     continue
                 reappears = norm(l.text) in c.added_norm
                 if not reappears and not _IMPORT.match(l.text):
-                    for ident in _IDENT.findall(_strip_regex_lits(l.text)):
-                        if _auth_ident(ident):
+                    if added is None:
+                        added = {t.lower() for x in h if x.sign == "+" for t in _IDENT.findall(x.text)}
+                    for ident in _IDENT.findall(_no_prose(f.path, _strip_regex_lits(l.text))):
+                        if _auth_ident(ident) and not (_CREDENTIAL_ENV.fullmatch(ident) or ident.isupper() and ident.lower() in added):
                             gone.setdefault(ident, []).append((bool(_DEF.match(l.text)), f, l))
                             if _edited_without(ident, l.text, h):
                                 stripped.setdefault(ident, []).append((f, l))
@@ -2099,10 +2121,11 @@ def d_removed_checks(c: Change):
                 yield Finding("auth-removed" if is_auth else "validation-removed",
                               f"Removed {'auth ' if is_auth else ''}check: `{cond}`", f.path, l.old, l.text, sign="-",
                               short=f"`{clip(cond, 40)}`", subjects=tuple(sorted(_tokens(l.text))))
+    in_new_code = set(re.findall(r"[\w$]+", c.added_code)) if gone else set()
     for ident, spots in gone.items():
         if ident in stripped:
             at = next(((f, l) for f, l in stripped[ident] if not _moved_to_helper(c, f, l)), None)
-        elif re.search(r"(?<![\w$])" + re.escape(ident) + r"(?![\w$])", c.added_code):
+        elif ident in in_new_code:
             continue   # still used somewhere in the new code
         else:
             used = [(f, l) for defines, f, l in spots if not defines]
@@ -2118,6 +2141,7 @@ def d_removed_checks(c: Change):
 
 _ID = r"""[`"\[]?([\w.]+)[`"\]]?"""
 _SQL_OPS = [
+    (_Pattern(rf"\bALTER\s+TABLE\s+(?:ONLY\s+|IF\s+EXISTS\s+)*{_ID}\s+DROP\s+CONSTRAINT\s+(?:IF\s+EXISTS\s+)?{_ID}", re.I), "schema-reshaped", "Drops constraint {1} on {0}"),
     (_Pattern(rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?{_ID}\s+DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?{_ID}", re.I), "data-destroyed", "Drops column {0}.{1}"),
     (re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?{_ID}", re.I), "data-destroyed", "Drops table {0}"),
     (_Pattern(rf"\bDROP\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?{_ID}", re.I), "data-destroyed", "Drops database {0}"),
@@ -2214,6 +2238,9 @@ def d_schema(c: Change):
                     if not m:
                         continue
                     names = [g for g in m.groups() if g]
+                    if fmt.startswith("Drops constraint") and re.search(
+                            rf"(?i)\bADD\s+CONSTRAINT\s+[`\"\[]?{re.escape(names[1])}\b", "\n".join(x.text for x in f.lines("+"))):
+                        break   # dropped to be written again, which is reported as the new constraint
                     try:
                         title = fmt.format(*names)
                     except IndexError:
@@ -2399,6 +2426,8 @@ def _mount_prefixes(c: Change) -> tuple[dict, dict]:
         c._mount_cache = (prefixes, guarded)
         return prefixes, guarded
 
+    if c.prefetch:   # every modified code file is read whole below: in batches, not with a git process for each
+        c.prefetch([f.path for f in c.files if is_app_code(f.path) and f.status not in ("added", "deleted")])
     for f in c.files:
         if f.path not in route_files:
             continue
@@ -2667,6 +2696,14 @@ def d_surface(c: Change):
                           short=" ".join(x for x in r if x), subjects=_route_subjects(r[1], r[0]), route=r)
 
     all_pending = []
+    known = []
+
+    def declared():   # every name the new code declares, read once: a release that drops thousands of exports asks thousands of times
+        if not known:
+            known.append(set(re.findall(r"(?:function\*?|class|const|let|var|interface|type|enum|def|func|fn|struct|trait)\s+(?=([\w$]+))", c.added_code))
+                         | set(re.findall(r"exports\.(?=([\w$]+))", c.added_code)))
+        return known[0]
+
     for f in c.files:
         if not is_app_code(f.path):
             continue
@@ -2703,6 +2740,10 @@ def d_surface(c: Change):
                 if not m:
                     continue
                 name = next(g for g in m.groups() if g)
+                if f.path.endswith((".py", ".pyi")) and name in new_decl and all(re.match(r"\s*class\b", x) for x in (l.text, new_decl[name].text)):
+                    continue   # `class A(Base)`: what stands in the brackets is no parameter
+                if f.path.endswith((".py", ".pyi")) and any(re.match(rf"{re.escape(name)}\s*(?::[^=]+)?=(?!=)", x.text) for x in f.lines("+")):
+                    continue   # `class Kind(Enum)` is now `Kind = Enum("Kind", …)`
                 if name in new_decl:
                     before, after = _params(l.text, name), _params(new_decl[name].text, name)
                     if before is not None and after is not None and before.replace(" ", "") != after.replace(" ", ""):
@@ -2710,8 +2751,7 @@ def d_surface(c: Change):
                             title=f"Changed signature: `{name}({clip(before, 22)})` → `({clip(after, 30)})`", file=f.path,
                             line=new_decl[name].new, evidence=new_decl[name].text, short=f"`{name}`", subjects=(name,)),
                             not _adds_only_optional(before, after)))
-                elif not re.search(r"(function\*?|class|const|let|var|interface|type|enum|def|func|fn|struct|trait)\s+"
-                                   + re.escape(name) + r"\b|exports\." + re.escape(name) + r"\b", c.added_code):
+                elif name not in declared():
                     pending.append(("export-removed", name, dict(
                         title=f"Removed {noun}: `{name}`", file=f.path, line=l.old, evidence=l.text, sign="-",
                         short=f"`{name}`", subjects=(name,)), True))
@@ -2748,6 +2788,26 @@ _SECRET_TOKEN = _Pattern(
 )
 _PLACEHOLDER = _Pattern(r"(?i)x{4,}|\*{3,}|change.?me|your[_\-]|example|placeholder|dummy|sample|<.*>|\$\{|\{\{|"
                           r"process\.env|os\.environ|todo|redacted|fake")
+# Words that say a value was made up, inside a value made of words: `nvd-test-key-5941-do-not-log`. Never applied to
+# what has the shape of a real key.
+_SAYS_MADE_UP = re.compile(r"(?:^|[-_.])(?:test|tests|testing|mock|stub|do[-_.]not|not[-_.](?:a|the|real))(?=[-_.]|$)")
+
+
+def _no_credential(val: str, path: str) -> bool:
+    """Does the value itself show that it is not a credential? An address without a login or a key in it, a variable that
+    the shell fills in, a marker made with control characters, or words that say it is made up."""
+    v = val.strip().strip("'\"")
+    if _SECRET_TOKEN.search(v):
+        return False
+    if re.fullmatch(r"https?://[^\s@?#]+", v):
+        return not any(_bearer_shape(seg) == "generated" and len(seg) >= 16 for seg in v.split("/")[3:])
+    if _SHELLISH.search(path) and re.fullmatch(r"\$(?:[A-Za-z_]\w*|\{\w+\})(?:/[\w./\-]*)?", v):
+        return True
+    if re.search(r"\\u00[01][0-9a-fA-F]|\\x[01][0-9a-fA-F]", v):
+        return True
+    return bool(_WORD_BUILT.fullmatch(v) and _SAYS_MADE_UP.search(v))
+
+
 _SECRETISH = _Pattern(r"SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
 _HARD_SECRET = _Pattern(r"SECRET|PASSWORD|PASSWD|PRIVATE|API[\-_]?KEY|ACCESS[\-_]?KEY|CREDENTIAL|SIGNING|AUTHORIZATION|[_-]KEY$")
 # `EXPORT_TOKEN_TTL_SECONDS = "300"`, `MAX_TOKENS`, `CSRF_TOKEN_HEADER = "X-CSRF-Token"`, `OAUTH_TOKEN_URL`:
@@ -2860,6 +2920,8 @@ def _is_secret_name(name: str, val: str = "") -> bool:
     if tail in _META_URL_TAIL:
         return bool(v) and not ("://" in v or v.startswith("/"))
     if tail in _META_LABEL_TAIL:
+        if tail == "name" and re.fullmatch(r"[a-z]+(?:[-_./][a-z]+)+", v):
+            return False   # `SIGNER_SECRET_NAME = "acme-prod-app-signer"`: what the secret is filed under
         return bool(v) and not (len(v) <= 24 and len(re.findall(r"\d", v)) <= 2 and not re.search(r"(?i)secret|passwd|password|private", v))
     if not _HARD_SECRET.search(up) and tuple(ws[-2:]) in _TOKEN_COUNTS:
         return bool(v) and not bool(re.fullmatch(r"-?\d[\d_.]*", v))
@@ -2891,8 +2953,14 @@ def _has_scheme(text: str, end: int) -> bool:
     return bool(end) and text[end - 1].isascii() and text[end - 1].isalpha()
 
 
-def _value_credentials(text: str) -> list:
-    """(span, value, looks real) for each credential found by its value or by a bare NAME=value line."""
+# In a program an unquoted value is worked out: `token_goodput = StatusDistributionSummary.from_values(`, or a constant's
+# name. A number is not, and neither is one bare word: `password = Hunter2Hunter2` may be the password, quotes forgotten.
+_WORKED_OUT = re.compile(r"(?=.*[^\w;])(?!0[xX])[^\d].*|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+,?")
+
+
+def _value_credentials(text: str, source: bool = False) -> list:
+    """(span, value, looks real) for each credential found by its value or by a bare NAME=value line. `source`: the text
+    is a program, not an .env file or a shell script. Redaction never says so, and hides both."""
     out = []
     for m in _VALUE_CRED.finditer(text):
         g = next(i for i in (1, 3, 4) if m.group(i))
@@ -2905,7 +2973,8 @@ def _value_credentials(text: str) -> list:
     for m in _SECRET_ASSIGN_BARE.finditer(text):
         name, val = m.group(1), m.group(2)
         if _is_secret_name(name, val):
-            real = len(val) >= 20 or (bool(re.search(r"\d", val)) and bool(re.search(r"[A-Za-z]", val)))
+            real = (len(val) >= 20 or (bool(re.search(r"\d", val)) and bool(re.search(r"[A-Za-z]", val)))) and not (
+                source and _WORKED_OUT.fullmatch(val) and not _SECRET_TOKEN.search(val))
             out.append((m.span(2), val, real and not _PLACEHOLDER.search(val)))
     return out
 
@@ -2988,11 +3057,23 @@ _TEST_KEY_WHY = ("Secret scanners match this in tests too, and GitHub push prote
                  "real, rotate it; if it is made up, build the string from pieces.")
 
 
+def _names_the_format(rest: str) -> bool:
+    """What follows a private key header on its line: is the key plainly not there? `…-----\\nfake\\n-----END`, or a header
+    quoted in a sentence. No private key fits in fewer than 40 characters. A header that ends its line says nothing."""
+    if re.search(r"[A-Za-z0-9+/]{40}", re.sub(r"\\+n", "", rest)):
+        return False
+    return "-----END" in rest or bool(re.match(r"(?:\\+n)?[`'\"]\s*\.(?:\s|$)", rest))
+
+
 def _live_key(code: str):
     """The match for a credential recognised by its shape, or None. A word such as FAKE inside a well-formed Stripe
     live key does not make it a placeholder: scanners go by the shape."""
     for m in _SECRET_TOKEN.finditer(code):
         t = m.group(0)
+        if t.startswith("sk-") and _WORD_BUILT.fullmatch(t):
+            continue   # `sk-env-key-for-the-test`: words; the shape of a real key is random after the prefix
+        if t.startswith("-----BEGIN") and _names_the_format(code[m.end():]):
+            continue
         if not (re.search(r"(?i)x{4,}", t) if re.match(r"[sr]k_live_", t) else _PLACEHOLDER.search(t)):
             return m
     return None
@@ -3093,7 +3174,7 @@ def d_security(c: Change):
                               l.text, short="live key", why=_TEST_KEY_WHY if in_test(l) else "", hide=(secret_val,))
                 continue
             m = _SECRET_ASSIGN.search(code_clean)
-            if m and not _PLACEHOLDER.search(m.group(2)) and _is_secret_name(m.group(1), m.group(2)):
+            if m and not _PLACEHOLDER.search(m.group(2)) and _is_secret_name(m.group(1), m.group(2)) and not _no_credential(m.group(2), f.path):
                 val = m.group(2)
                 if len(val) >= 20 or (re.search(r"\d", val) and re.search(r"[A-Za-z]", val)):
                     # No subjects, like every finding above: "add stripe_api_key config" is not a request
@@ -3102,7 +3183,7 @@ def d_security(c: Change):
                                   l.text, short=f"`{m.group(1)}`", why=_TEST_KEY_WHY if in_test(l) else "",
                                   hide=(val,))
                     continue
-            real = next((v for _, v, ok in _value_credentials(code_clean)
+            real = next((v for _, v, ok in _value_credentials(code_clean, bool(_UNQUOTED_IS_CODE.search(_source_path(c, f))))
                          if ok and not (_EXPRESSION.fullmatch(v) and _QUOTING.search(_source_path(c, f)))), None)
             if real:
                 yield Finding("secret-committed", "Hardcoded credential (by its value)", f.path, l.new, l.text,
@@ -4137,8 +4218,9 @@ def _dropped_names(c: Change) -> set:
     declared = {w for t in left for w in strong(_bare_code(t))}
     out = {w for t in gone for w in strong(_bare_code(t))} - declared
     # A function can go while its name lives on elsewhere: `get_terminal_size` was removed, `shutil.get_terminal_size` stays.
-    out = {w for w in out if w not in here or re.search(r"(?<!\w)" + re.escape(w) + r"\s*\(", c.removed_text)
-           and not any(re.search(r"(?<![\w.])" + re.escape(w) + r"\s*\(", t) for t in left)}
+    was_called = set(re.findall(r"(?<!\w)(\w+)\s*\(", c.removed_text))
+    is_called = {w for t in left for w in re.findall(r"(?<![\w.])(\w+)\s*\(", t)}
+    out = {w for w in out if w not in here or w in was_called and w not in is_called}
     out |= {w for t in gone for w in weak(_bare_code(t))} - here
     return {w for w in out if len(w) >= 3 and w not in _LANG_WORDS}
 
@@ -4305,7 +4387,7 @@ def d_tests(c: Change):
 _TAUTOLOGY = _Pattern(
     r"^\s*(?:assert\s*\(?\s*(?:True|1)\s*\)?\s*(?:,|$)"                 # assert True
     r"|(?:debug_)?assert!\(\s*true\s*[,)]"                             # assert!(true)
-    r"|assert\s+(\S+)\s*==\s*\1\s*(?:,|$)"                              # assert x == x
+    r"|assert\s+([^\s(]+)\s*==\s*\1\s*(?:,|$)"                          # assert x == x; `run() == run()` compares two runs
     r"|assert\s+.+\bin\s*[(\[{]\s*True\s*,\s*False\s*[)\]}]"            # assert ok in (True, False)
     r"|assert\s+.+\bor\s+True\s*(?:,|$)"                                # assert x or True
     r"|self\.assert(?:True|IsNotNone)\(\s*(?:True|1)\s*\)"              # self.assertTrue(True)
@@ -4358,6 +4440,8 @@ def _assert_strength(text: str):
         return 0
     t = _bare_code(text)
     m = _RAISES.search(t)
+    if m and not m.group(1) and t.rstrip().endswith("("):
+        return 3   # `.toThrow(` with what it expects on the next line
     if m:
         return 1 if m.group(1).split(".")[-1] in ("", "Exception", "BaseException", "Error") else 3
     for rx, s in ((_NOT_NULL, 1), (_BOUND, 2), (_EXACT, 3), (_EXISTS, 1)):
@@ -4991,6 +5075,8 @@ def d_files(c: Change):
         if is_noise(p):
             continue
         if _LICENSE.search(p):
+            if f.status == "added" and "/" in p:
+                continue   # something new that brings its own licence changes no licence
             yield Finding("license-changed", f"Licence file {'deleted' if f.status == 'deleted' else 'changed'}: {p}", p, 1, short=p)
             continue
         if (f.status == "deleted" and is_app_code(p) and not _MIGRATION.search(p) and not _FILE_ROUTE.search(p)
@@ -7319,8 +7405,9 @@ def _touches(c: Change, f: FileDiff, kind: str, thing, touch: bool):
     """The first changed line of this file that the ask said to leave alone, or None."""
     if f.status == "added" or is_noise(f.path):
         return None
-    lines = [l for sign in "-+" for l in f.lines(sign)
-             if l.text.strip() and norm(l.text) not in (c.added_norm if sign == "-" else c.removed_norm)]
+    same = {sign: {norm(l.text) for l in f.lines("+" if sign == "-" else "-")} | (c.added_norm if sign == "-" else c.removed_norm)
+            for sign in "-+"}   # the short lines of this file too: new line endings change nothing
+    lines = [l for sign in "-+" for l in f.lines(sign) if re.search(r"\w", l.text) and norm(l.text) not in same[sign]]
     real = [l for l in lines if not is_comment(l.text) and not _IMPORT.match(l.text)]
     if kind == "path":
         return next(iter(lines), None) if ("/" + f.path + "/").find("/" + thing + "/") >= 0 else None
@@ -8131,7 +8218,7 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
             named = re.compile(r"(?<![\w$])(" + "|".join(map(re.escape, chunk)) + r")(?![\w$])")
             try:
                 out = git("grep", "-n", "-I", "-z", "-F", "-w", *[x for s in chunk for x in ("-e", s)], basis, "--", ".",
-                          cwd=root, ok=(0, 1))
+                          *_NEVER_CALLERS, cwd=root, ok=(0, 1))
             except Fail:
                 unread("the repository before this change")
                 continue
