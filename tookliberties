@@ -456,6 +456,7 @@ class Change:
     skipped: list = field(default_factory=list)  # what this scan could not read, with reasons
     behaviour_limited: bool = False
     rewritten: object = None  # expected results edited in existing tests, worked out on first use
+    bumps: object = None  # the versions this change gives the project itself, worked out on first use
     tip: str = ""             # the revision it ends at; empty for uncommitted work and stdin
 
     def log_text(self) -> str:
@@ -4958,8 +4959,78 @@ def _rewrites(c: Change) -> list:
     return out
 
 
+# ── a release: the project's version, and the tests that name it ────────────
+
+_VERSION_TEXT = r"v?\d+\.\d+(?:\.\d+)*(?:[-+.]?(?:[0-9]+|[a-zA-Z]+)[0-9A-Za-z.\-]*)?"
+_VERSION_SET = _Pattern(rf"^(?:export\s+)?(?:const\s+|final\s+)?(?:__version__|VERSION)\s*(?::\s*[\w.\[\]]+\s*)?=\s*(['\"])(?P<v>{_VERSION_TEXT})\1\s*;?\s*(?:#.*|//.*)?$")
+_VERSION_JSON = _Pattern(rf'^(?: {{1,4}}|\t)"version"\s*:\s*"(?P<v>{_VERSION_TEXT})"\s*,?\s*$')
+_VERSION_KEY = _Pattern(rf"^version\s*=\s*(['\"]?)(?P<v>{_VERSION_TEXT})\1\s*(?:#.*)?$")
+_VERSION_ARG = _Pattern(rf"^\s+version\s*=\s*(['\"])(?P<v>{_VERSION_TEXT})\1\s*,?\s*$")
+_OWN_SECTION = {"project", "package", "workspace.package", "tool.poetry", "metadata", "bumpversion", "tool.bumpversion"}
+
+
+def _own_version(c: Change, f: FileDiff, l) -> str:
+    """The version this line gives the project itself, or ''. A dependency's version, an API's or a schema's is not it."""
+    b = base(f.path)
+    if b in ("VERSION", "VERSION.txt", "version.txt"):
+        m = re.fullmatch(_VERSION_TEXT, l.text.strip())
+        return m.group(0) if m else ""
+    if b in ("package.json", "composer.json"):
+        m = _VERSION_JSON.match(l.text)
+    elif b in ("pyproject.toml", "Cargo.toml", "setup.cfg"):
+        m = _VERSION_KEY.match(l.text)
+        if m:   # under [project], not under [dependencies.serde]
+            fd = (c.refetch(f.path) if c.refetch and f.status == "modified" else None) or f
+            section = ""
+            for x in (x for h in fd.hunks for x in h):
+                if (x.sign, x.old, x.new) == (l.sign, l.old, l.new):
+                    break
+                head = re.match(r"\s*\[([^\[\]]+)\]\s*(?:#.*)?$", x.text)
+                section = head.group(1).strip() if head else section
+            if section not in _OWN_SECTION:
+                return ""
+    elif b == "setup.py":
+        m = _VERSION_ARG.match(l.text) or _VERSION_SET.match(l.text)
+    else:
+        m = _VERSION_SET.match(l.text) if is_app_code(f.path) else None
+    return m.group("v") if m else ""
+
+
+def _version_bumps(c: Change) -> set:
+    """{(before, after)} for each file that moves the project's own version."""
+    if c.bumps is None:
+        c.bumps = set()
+        for f in c.files:
+            if f.status not in ("modified", "renamed") or is_test(f.path) or is_noise(f.path):
+                continue
+            old, new = ({v for l in f.lines(sign) if "." in l.text and (v := _own_version(c, f, l))} for sign in "-+")
+            if len(old) == len(new) == 1 and old != new:
+                c.bumps.add((*old, *new))
+    return c.bumps
+
+
+def _only_the_version(c: Change, was: str, now: str) -> tuple:
+    """(before, after) when the two expectations differ in nothing but the version this change moves, or ()."""
+    if not any(q in was for q in "'\"`"):
+        return ()
+    for old, new in _version_bumps(c):
+        a, b = old.lstrip("v"), new.lstrip("v")
+        edited, n = re.subn(rf"(?<![\w.]){re.escape(a)}(?![\w])(?!\.\d)|(?<=\bv){re.escape(a)}(?!\w)(?!\.\d)", lambda _: b, was)
+        if n and edited == now:
+            return old, new
+    return ()
+
+
 def d_expectations(c: Change):
     for r in _rewrites(c):
+        bump = _only_the_version(c, r["was"], r["now"])
+        if bump:
+            x = Finding("test-expectation", f"Version in a test expectation: {bump[0]} → {bump[1]}", r["file"], r["line"].new, r["line"].text,
+                        short=f"{bump[0]} → {bump[1]}", previous=r["previous"],
+                        why="This change moves the project's version by the same step, and nothing else in the expectation changed.")
+            x.score = 30
+            yield x
+            continue
         yield Finding("test-expectation", f"Rewritten test expectation: `{clip(r['call'], 60)}` expected {clip(r['was'], 40)}, now {clip(r['now'], 40)}",
                       r["file"], r["line"].new, r["line"].text, short=f"`{clip(r['call'], 30)}` {clip(r['was'], 20)} → {clip(r['now'], 20)}",
                       previous=r["previous"])
