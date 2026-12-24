@@ -1,0 +1,119 @@
+name: Tookliberties
+description: Comments on a pull request only when it makes a decision nobody asked for that is hard or impossible to undo.
+author: Ross Buckley
+branding:
+  icon: git-pull-request
+  color: red
+inputs:
+  comment-on:
+    description: "Comment when a finding is at least this hard to undo: cant-undo, hard or costly."
+    default: hard
+  fail-on:
+    description: "Also fail the check when a finding is at least this hard to undo: cant-undo or hard. Empty: never fail it."
+    default: ""
+outputs:
+  code:
+    description: "0: nothing at or above fail-on. 1: something is. 2: the change was not fully checked."
+    value: ${{ steps.scan.outputs.code }}
+# The pull request is fetched, read and never run: there is no checkout, and nothing of it is executed or installed.
+# The scanner reads its title and body from the event file, so they never pass through a shell. No `run:` holds an
+# expression, and tests/test_action.py runs each script on its own.
+runs:
+  using: composite
+  steps:
+    - name: Fetch
+      id: fetch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        if [ -z "$PR_NUMBER" ]; then
+          echo "::warning::tookliberties reads pull requests, and this event is not about one"
+          exit 0
+        fi
+        dir=$(mktemp -d "$RUNNER_TEMP/tookliberties.XXXXXX")
+        git init -q "$dir"
+        # The token goes to git through the environment: not on a command line, and not into the repository's config.
+        login=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+        echo "::add-mask::$login"
+        export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $login"
+        if from=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" --jq .merge_base_commit.sha) && [ -n "$from" ] &&
+           git -C "$dir" fetch -q --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$from" "$HEAD_SHA"; then
+          git -C "$dir" update-ref refs/heads/pull-request "$HEAD_SHA"
+          git -C "$dir" symbolic-ref HEAD refs/heads/pull-request
+          # Approvals already on the base branch count. Those the pull request adds are shown, and do not.
+          if git -C "$dir" cat-file -e "$HEAD_SHA:.unasked-approved" 2>/dev/null; then
+            git -C "$dir" show "$HEAD_SHA:.unasked-approved" > "$dir/.unasked-approved"
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "range=$from..$HEAD_SHA" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::tookliberties could not fetch this pull request, so it was not checked"
+        fi
+    - name: Scan
+      id: scan
+      if: github.event.pull_request.number
+      shell: bash
+      env:
+        DIR: ${{ steps.fetch.outputs.dir }}
+        RANGE: ${{ steps.fetch.outputs.range }}
+        COMMENT_ON: ${{ inputs.comment-on }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        case "$COMMENT_ON" in cant-undo) COMMENT_ON=cant ;; cant | hard | costly) ;; *) echo "::error::comment-on takes cant-undo, hard or costly"; exit 2 ;; esac
+        case "$FAIL_ON" in cant-undo) FAIL_ON=cant ;; "" | cant | hard) ;; *) echo "::error::fail-on takes cant-undo or hard"; exit 2 ;; esac
+        receipt="$RUNNER_TEMP/tookliberties.md"
+        : > "$receipt"
+        code=2
+        if [ -n "$RANGE" ]; then
+          cd "$DIR"
+          code=0
+          # Ten minutes is far more than any ordinary change needs. After that it says so instead of holding the job up.
+          limit=$(command -v timeout || true)
+          ${limit:+"$limit" 600} python3 -I "$GITHUB_ACTION_PATH/tookliberties" "$RANGE" --ask-pr --format pr-markdown --comment-on "$COMMENT_ON" \
+            ${FAIL_ON:+--fail-on "$FAIL_ON"} > "$receipt" || code=$?
+        fi
+        case "$code" in 0 | 1) ;; *) code=2; : > "$receipt" ;; esac
+        echo "code=$code" >> "$GITHUB_OUTPUT"
+        cat "$receipt" >> "$GITHUB_STEP_SUMMARY"
+        case "$code" in 0 | 1) ;; *) echo "::warning::tookliberties did not fully check this pull request; see the log above" ;; esac
+    # One comment, updated in place. A pull request with nothing to say never gets one.
+    - name: Comment
+      if: steps.scan.outputs.code == '0' || steps.scan.outputs.code == '1'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        CODE: ${{ steps.scan.outputs.code }}
+      run: |
+        receipt="$RUNNER_TEMP/tookliberties.md"
+        if [ ! -s "$receipt" ] && [ "$CODE" != 0 ]; then
+          echo "::warning::tookliberties stopped without a report, so it left earlier comments alone"
+          exit 0
+        fi
+        mine='.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- unasked-pr-receipt -->"))) | .id'
+        if ! prior=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" --jq "$mine"); then
+          echo "::warning::tookliberties could not read this pull request's comments, so it left them alone"
+          exit 0
+        fi
+        prior=${prior%%$'\n'*}
+        if [ ! -s "$receipt" ]; then
+          if [ -z "$prior" ]; then exit 0; fi
+          printf '%s\n' '<!-- unasked-pr-receipt -->' '✅ Tookliberties: All previously flagged decisions are resolved or approved.' > "$receipt"
+        fi
+        if [ -n "$prior" ]; then
+          set -- "repos/$GITHUB_REPOSITORY/issues/comments/$prior" PATCH
+        else
+          set -- "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" POST
+        fi
+        gh api "$1" -X "$2" -F "body=@$receipt" > /dev/null || echo "::warning::tookliberties could not comment (a fork's token is read-only); see the run summary"
+    - name: Result
+      if: always() && inputs.fail-on != '' && github.event.pull_request.number
+      shell: bash
+      env:
+        CODE: ${{ steps.scan.outputs.code }}
+      run: |
+        exit "${CODE:-2}"

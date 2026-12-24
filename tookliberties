@@ -8133,7 +8133,7 @@ def _github_pr_ask():
         return None
     num = pr.get("number")
     label = f"pull request #{num}" if num else "the pull request description"
-    return Ask(combined[-12000:], label, by_author=True)
+    return Ask(combined[:12000], label, by_author=True)   # the title and the summary come first; checklists come last
 
 
 def session_ask(root: str, until=None):
@@ -12070,16 +12070,17 @@ def _md_diff(items: list) -> str:
     return f"{fence}diff\n{body}\n{fence}\n" if body else ""
 
 
-def pr_markdown(r: dict, root, rev: str) -> str:
-    """A pull request comment, or nothing at all when no finding is costly to undo or worse."""
+def pr_markdown(r: dict, root, rev: str, comment_on: str = "costly") -> str:
+    """A pull request comment, or nothing at all when no finding is as hard to undo as `comment_on` or worse."""
     own = {id(x) for x in r["self_approved"]}
     rows = rows_of(r["unasked"] + r["self_approved"])
-    loud = [i for i in rows if tier(i[0].score)[0] != "easy"]
+    floor = next(f for f, key, _ in TIERS if key == comment_on)
+    loud = [i for i in rows if i[0].score >= floor]
     missing = r["change"].missing()
     if not loud and not missing:
         return ""
     count = {key: sum(len(i) for i in rows if tier(i[0].score)[0] == key) for _, key, _ in TIERS}
-    said = ", ".join(f"{count[k]} {_TIER_WORDS[k].lower()}" for k in ("cant", "hard", "costly") if count[k])
+    said = ", ".join(f"{count[k]} {_TIER_WORDS[k].lower()}" for f, k, _ in TIERS if f >= floor and count[k])
     if missing:
         said = "incomplete scan" + (", " + said if said else "")
     out = [PR_MARKER, f"### {'🔴' if count['cant'] or count['hard'] else '🟡'} Tookliberties: {said}",
@@ -12125,11 +12126,12 @@ def pr_markdown(r: dict, root, rev: str) -> str:
     left = sum(len(i) for i in loud[shown:])
     if left:
         out.append(f"… and {left} more. Run `tookliberties --all` on this branch to see every one.\n")
-    easy = [i for i in rows if tier(i[0].score)[0] == "easy"]
-    if easy:
-        out += [f"<details><summary>{count['easy']} easy to undo</summary>\n",
-                *(f"- {_md_title(row_title(i))} · {_md_code(f'{i[0].file}:{i[0].line}', 200)}" for i in easy[:30]),
-                *([f"- … and {len(easy) - 30} more"] if len(easy) > 30 else []), "\n</details>\n"]
+    quiet = [i for i in rows if i[0].score < floor]
+    if quiet:
+        said = ", ".join(f"{count[k]} {_TIER_WORDS[k].lower()}" for f, k, _ in TIERS if f < floor and count[k])
+        out += [f"<details><summary>{said}</summary>\n",
+                *(f"- {_md_title(row_title(i))} · {_md_code(f'{i[0].file}:{i[0].line}', 200)}" for i in quiet[:30]),
+                *([f"- … and {len(quiet) - 30} more"] if len(quiet) > 30 else []), "\n</details>\n"]
     head = "not in a repository"
     if root:
         try:
@@ -12343,6 +12345,8 @@ def main(argv=None) -> int:
     ap.add_argument("--ask-file", metavar="PATH", help="read the ask from a file")
     ap.add_argument("--ask-by-author", action="store_true",
                     help="the ask is the pull request's own text: show it, but let it clear nothing")
+    ap.add_argument("--ask-pr", action="store_true",
+                    help="in GitHub Actions: the ask is the pull request's title and body, read from the event file; it clears nothing")
     ap.add_argument("--no-session", action="store_true",
                     help="do not look up the ask in local agent sessions or GitHub PR metadata")
     ap.add_argument("--deep", action="store_true", help="also have a model read the diff (via `claude` CLI or API key)")
@@ -12358,6 +12362,8 @@ def main(argv=None) -> int:
     ap.add_argument("--format", choices=["text", "json", "agent-json", "pr-markdown"], default="",
                     help="agent-json: block / disclose / silent for a coding agent; pr-markdown: a pull request comment, empty "
                          "when nothing is costly to undo or worse")
+    ap.add_argument("--comment-on", choices=["cant", "hard", "costly"], metavar="TIER",
+                    help="with --format pr-markdown: print nothing unless a finding is at least this hard to undo (default costly)")
     ap.add_argument("--retro", nargs="?", type=int, const=-1, metavar="N",
                     help="look back over the last N commits (default 20) for high-signal decisions nobody asked for")
     ap.add_argument("--since", default="", metavar="REF|DATE", help="with --retro: every commit after this one or this date")
@@ -12404,6 +12410,10 @@ def main(argv=None) -> int:
         ap.error("--retro reads committed history on its own; it takes --since, --limit, --all and --json")
     if args.retro == 0 or (args.retro or 0) < -1 or args.limit is not None and args.limit < 1:
         ap.error("--retro and --limit take a number above zero")
+    if args.comment_on and args.format != "pr-markdown":
+        ap.error("--comment-on goes with --format pr-markdown")
+    if args.ask_pr and (args.ask or args.ask_file):
+        ap.error("--ask-pr is the ask; it does not go with --ask or --ask-file")
     if args.replace_workflow and args.install_hook != "github":
         ap.error("--replace-workflow requires --install-hook github")
     if args.pinned_sha256 and scanner()["sha256"] != args.pinned_sha256.strip().lower():
@@ -12457,6 +12467,8 @@ def main(argv=None) -> int:
         if text:
             ask = Ask(text, "PR title + body" if args.ask_by_author else "--ask" if args.ask else args.ask_file,
                       by_author=args.ask_by_author)
+        elif args.ask_pr:
+            ask = _github_pr_ask()
         elif root and not args.no_session:
             ask = session_ask(root, change.until)
 
@@ -12554,7 +12566,7 @@ def main(argv=None) -> int:
     elif args.format == "agent-json":
         sys.stdout.write(directive_text(agent_directive(result["unasked"] + result["self_approved"], change.label, change.missing())))
     elif args.format == "pr-markdown":
-        sys.stdout.write(pr_markdown(result, root, args.rev or ""))
+        sys.stdout.write(pr_markdown(result, root, args.rev or "", args.comment_on or "costly"))
     else:
         color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
         sys.stdout.write(render(result, max(1, args.top), args.all, color, easy=args.fail_on == "easy"))
