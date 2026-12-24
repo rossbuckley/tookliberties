@@ -9085,7 +9085,19 @@ def _skill_markdown(tool_cmd: str) -> str:
     )
 
 
+def _is_package() -> bool:
+    """Installed by uvx, pipx or pip: this file is then a module, in an environment that may be gone tomorrow."""
+    return Path(__file__).suffix == ".py" and "site-packages" in Path(__file__).resolve().parts
+
+
+def _lasting_python() -> str:
+    """The interpreter to write into a hook. A virtual environment's own may be deleted; the one it was made from stays."""
+    return sys.executable if sys.prefix == sys.base_prefix else getattr(sys, "_base_executable", None) or sys.executable
+
+
 def _tool_command() -> str:
+    if _is_package():   # setup_skills puts a copy beside the skill
+        return f"python3 {shlex.quote(str(Path.home().resolve() / '.agents' / 'skills' / _SKILL / _SKILL))}"
     p = str(Path(__file__).resolve())
     return next((n for n in SELF_NAMES if shutil.which(n) and str(Path(shutil.which(n)).resolve()) == p), p)
 
@@ -9120,6 +9132,8 @@ def setup_skills(home: Path | None = None) -> str:
         raise Fail(f"refusing to overwrite foreign skill at {skill_path}")
     text = _skill_markdown(_tool_command())
     skill_path.write_text(text, encoding="utf-8")
+    if _is_package():
+        shutil.copyfile(Path(__file__).resolve(), canon_dir / _SKILL)
     try:
         os.chmod(skill_path, 0o600)
     except OSError:
@@ -9163,7 +9177,7 @@ def setup_skills(home: Path | None = None) -> str:
         out.append("  (no agent tools found in your home folder yet; the skill is ready for when there are)")
     manifest = {"version": VERSION, "canonical": str(canon_dir), "placed": placed}
     (canon_dir / ".install-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    out.append("tip: inside a repo, run `tookliberties --install-hook all` to actively stop unasked agent actions")
+    out.append("tip: inside a repo, run `tookliberties init` to actively stop unasked agent actions")
     return "\n".join(out) + "\n"
 
 
@@ -9370,6 +9384,29 @@ def _pin_self(root: str):
     return dest, digest
 
 
+def run_init(ledger: str = "") -> str:
+    """Everything a person sets up by hand, in one step: the agent skill, and in a repository the hooks of the agents found
+    on this machine and git's own. What is already there and is not this tool's is left as it is, and said."""
+    out = [l for l in setup_skills().rstrip("\n").split("\n") if not l.startswith("tip: ")]
+    try:
+        root = Path(git("rev-parse", "--show-toplevel").strip())
+    except Fail:
+        out.append("not inside a git repository, so no hooks were installed: run `tookliberties init` again inside each one")
+        return "\n".join(out) + "\n"
+    home = Path.home()
+    agents = [kind for kind, signs, local in (
+        ("claude", (".claude",), ".claude"), ("codex", (".codex",), ".codex"),
+        ("antigravity", (".gemini/antigravity", ".gemini/config"), ".agents"))
+        if (root / local).is_dir() or any((home / sign).exists() for sign in signs)]
+    for kind in (*agents, "pre-commit", "pre-push"):
+        try:
+            out.append(install_hook(kind, ledger=ledger).strip())
+        except Fail as err:
+            out.append(f"  ! {kind}: {err}")
+    out.append("undo: `tookliberties --uninstall-setup` removes the skill; the hooks are in the files named above")
+    return "\n".join(out) + "\n"
+
+
 # Pull request text reaches the scripts only as environment variables, and no `run:` holds an expression. Each script can
 # be run on its own, which is how the tests check it.
 _WORKFLOW = """\
@@ -9456,7 +9493,7 @@ def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") ->
 
     if kind in ("claude", "codex", "antigravity", "pre-commit", "pre-push"):
         pinned, digest = _pin_self(root)
-        run = f'"{sys.executable}" "{pinned}" --pinned-sha256 {digest}'
+        run = f'"{_lasting_python()}" "{pinned}" --pinned-sha256 {digest}'
         if ledger:   # written into the hook: a desktop app starts agents without the variables your shell sets
             run += f" --receipts-path {shlex.quote(ledger)}"
         runs = f" (runs tookliberties {VERSION} pinned at {pinned}, sha256 {digest[:12]})\n"
@@ -10851,6 +10888,16 @@ def _program_given(prog: str, args: list) -> bool:
     return False
 
 
+# Programs whose arguments are text, paths or their own subcommands, so `tookliberties init` among them starts nothing.
+_ONLY_NAMES_IT = {"grep", "egrep", "fgrep", "rg", "echo", "printf", "ls", "cat", "head", "tail", "wc", "git", "gh", "cd", "mkdir", "diff", "stat", "file"}
+
+
+def _runs_init(tokens: list, is_self) -> bool:
+    """Is `init` the argument this tool is started with? Not when it is the words of an option, as in --ask init."""
+    at = next((n for n, a in enumerate(tokens) if is_self(a)), len(tokens))
+    return any(a == "init" and tokens[n - 1] not in ("--ask", "--reason") for n, a in enumerate(tokens) if n > at)
+
+
 def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
     """Inspect a PreToolUse call before execution and return a non-empty block reason when unsafe/unauthorised."""
     if isinstance(payload.get("toolCall"), dict):
@@ -10905,7 +10952,8 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             if tamper_vars:
                 return f"tookliberties PreToolUse: overriding protected environment variable (`{sorted(tamper_vars)[0]}`) is blocked."
 
-            runs_self = any(os.path.basename(a).removesuffix(".py") in SELF_NAMES for a in [plow, *args])
+            is_self = lambda a: os.path.basename(a).split("@")[0].removesuffix(".py").removesuffix(".git") in SELF_NAMES
+            runs_self = any(is_self(a) for a in [plow, *args])
             if runs_self and any(
                 a == "--approve" or a.startswith("--approve=") for a in args
             ):
@@ -10915,6 +10963,10 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             ):   # it pins the copy it is run from as the scanner every hook trusts, so an edited copy would become the rules
                 return ("tookliberties PreToolUse: agents may not run `tookliberties --install-hook`; it chooses the scanner every hook runs. "
                         "Ask the user to run it.")
+
+            if runs_self and plow not in _ONLY_NAMES_IT and _runs_init(all_toks, is_self):
+                return ("tookliberties PreToolUse: agents may not run `tookliberties init`; it installs hooks and chooses the scanner "
+                        "they run. Ask the user to run it.")
 
             if any(a.split("=", 1)[0] in _AGENT_BYPASS_FLAGS for a in all_toks):
                 return "tookliberties PreToolUse: agent permission and sandbox bypass flags are blocked."
@@ -12339,8 +12391,8 @@ def main(argv=None) -> int:
                "  git diff main | tookliberties -     a diff on stdin\n"
                "  tookliberties --ask \"add CSV export to the reports page\" --deep\n"
                "  tookliberties --approve 1 --reason \"backfilled in #412\"\n"
-               "  tookliberties --setup               install the skill for Claude Code, Codex, Cursor, Gemini, …")
-    ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin")
+               "  tookliberties init                  set up the skill and, inside a repository, its agent and git hooks")
+    ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin; 'init' sets up the skill and hooks")
     ap.add_argument("--ask", action="append", default=[], metavar="TEXT", help="what was asked for (repeatable)")
     ap.add_argument("--ask-file", metavar="PATH", help="read the ask from a file")
     ap.add_argument("--ask-by-author", action="store_true",
@@ -12436,6 +12488,11 @@ def main(argv=None) -> int:
             return 0
         if args.receipts_summary:
             sys.stdout.write(receipts_summary(receipts_path(path=args.receipts_path, reading=True)))
+            return 0
+        if args.rev == "init":   # a branch of that name is refs/heads/init
+            if args.ask or args.ask_file or args.json or args.format or args.staged:
+                ap.error("init sets up this machine and repository; to scan a branch named init, say refs/heads/init")
+            sys.stdout.write(run_init(ledger))
             return 0
         if args.setup:
             sys.stdout.write(setup_skills())
@@ -12597,12 +12654,17 @@ def crashed(e: BaseException, argv) -> int:
     return 1 if any(a.startswith(("--claude-hook", "--agent-hook")) for a in argv) else 2
 
 
-if __name__ == "__main__":
+def cli() -> int:
+    """The command: this file run directly, or the entry point that uvx and pipx install."""
     try:
-        sys.exit(main())
+        return main()
     except KeyboardInterrupt:
-        sys.exit(130)
+        return 130
     except BrokenPipeError:
-        sys.exit(0)
+        return 0
     except Exception as e:
-        sys.exit(crashed(e, sys.argv[1:]))
+        return crashed(e, sys.argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

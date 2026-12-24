@@ -1,0 +1,33 @@
+# Only packaging: it lets `uvx` and `pipx run` run the one file, `tookliberties`, exactly as it is. There is nothing to
+# compile and nothing it depends on. A wheel holds a copy of that file under a name Python can import.
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tookliberties"
+description = "The decisions in a change that nobody asked for, hardest to undo first."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://tookliberties.com"
+Source = "https://github.com/rossbuckley/tookliberties"
+
+[project.scripts]
+tookliberties = "tookliberties:cli"
+
+[tool.hatch.version]
+path = "tookliberties"
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.force-include]
+"tookliberties" = "tookliberties.py"
+
+[tool.hatch.build.targets.sdist]
+only-include = ["tookliberties", "README.md", "LICENSE"]
