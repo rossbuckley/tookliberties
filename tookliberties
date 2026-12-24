@@ -1269,6 +1269,8 @@ def _auth_ident(ident: str) -> bool:
         return True
     if "rate" in ws and "limit" in ws:
         return True
+    if ws and ws[-1] in ("expression", "declaration", "syntax"):
+        return False   # isPropertyAccessExpression, isMemberExpression: a parser asking what it is looking at
     return bool(_AUTH_VERB & set(ws)) and bool((_AUTH_NOUN - {"limit"}) & set(ws))
 
 
@@ -2082,6 +2084,63 @@ def _no_prose(path: str, text: str) -> str:
     return _STR_LITERAL.sub(lambda m: '""' if m.group(0).count(" ") >= 3 and _SENTENCE.fullmatch(m.group(0)[1:-1]) else m.group(0), text)
 
 
+# A word about access is not a check. It is one when it asks or refuses (`requireAdmin`, `is_authorized`), when it is
+# called for its own sake, or when it stands where a check is put: a condition, a refusal, a decorator, a route, a
+# dependency. `RateLimitModel`, `loadActorAcl`, `authString = …`, "auth" in a list of words and a line of help are names.
+_ASKS_OR_REFUSES = _Pattern(
+    r"^(?:requires?|required|ensures?|verif(?:y|ies|ied)|checks?|checked|checker|is|has|can|may|must|asserts?|validates?|validator|"
+    r"guards?|guarded|restrict\w*|protect\w*|only|enforce\w*|authenticated?|authori[sz]ed?|authed|unauth\w*|allow\w*|den(?:y|ies|ied)|"
+    r"permit\w*|forbid\w*|block\w*|reject\w*|middlewares?|filter|interceptor|limiter|ratelimit\w*|throttl\w+|captcha|csrf|xsrf)$")
+_WHERE_CHECKS_GO = _Pattern(
+    r"^\s*(?:@|\#\[|\[[A-Z])|^\s*(?:\}\s*)?(?:else\s+)?(?:if|elif|elsif|unless|guard|while|when|assert|raise|throw|abort)\b|&&|\|\||\s(?:and|or|\?)\s|"
+    r"\.(?:use|get|post|put|patch|delete|all|route|group|resources?|handle\w*|before\w*|can|pipe|add_api_route)\(|"
+    r"(?:^\s*|[(>}]\s*|return\s+)<[A-Z]|(?i:middleware|depend(?:s|encies)|security|permission_classes|prehandler|onrequest|before_action|before_request|"
+    r"interceptor|guards?\b|\bpolic(?:y|ies)\b\s*[:=(]|\b(?:roles?|scopes?)(?:[=(]|\s*:))")
+_CONFIG_FILE = re.compile(r"\.(?:ya?ml|json5?|jsonc|toml|ini|cfg|conf|tf|hcl|xml|properties|env|rego|cedar|rules|gradle|sql)$|(?:^|/)[^./]+$", re.I)
+_CODE_IN_STRING = re.compile(r"[=!<>]=|&&|\|\||\w\(|\b(?:and|or|not)\b.*\w\(")
+# Four words in a row, one of which only joins words in a sentence, written as no language writes code.
+_PROSE_RUN = _Pattern(r"(?<![\w$.@(\[{=])[A-Za-z][\w'’/-]*(?:,? [A-Za-z][\w'’/-]*){3,}")
+_MARKUP_TEXT = re.compile(r"[>}]\s*[A-Z][a-z'’]+(?: [\w'’-]+){3,}")
+_JOINS_WORDS = re.compile(r"\b(?:a|an|the|to|for|of|by|with|that|this|be|are|was|were|cannot|which|when|from|on)\b")
+_LABEL_LINE = re.compile(r"""^\s*(?:-\s+)?["']?(?:name|description|title|summary|comment|help|label|message|reason)["']?\s*:\s""")
+
+
+def _access_names(path: str, text: str) -> list:
+    """The names on a line that would be a check there if they are about access, and not only a mention of it."""
+    config = bool(_CONFIG_FILE.search(path))
+    if config and _LABEL_LINE.match(text):
+        return []
+    key = lambda m: re.match(r"\s*(?::|=>)", text[m.end():])
+    placed = bool(_WHERE_CHECKS_GO.search(_STR_LITERAL.sub(lambda m: m.group(0) if key(m) else '""', text)))
+
+    def spoken(m):   # a string keeps its words where a check is put, and when it is a key, an expression or a class to load
+        if (placed or key(m) or _CODE_IN_STRING.search(m.group(0)) or re.fullmatch(r"\w+(?:\.\w+)+", m.group(0)[1:-1])
+                or re.search(r"[\w$)\]]\[\s*$", text[:m.start()])):
+            return m.group(0)
+        return '""'
+
+    code = _STR_LITERAL.sub(spoken, text)
+    if not path.endswith(".sql"):
+        code = _PROSE_RUN.sub(lambda m: " " if _JOINS_WORDS.search(m.group(0)) else m.group(0), code)
+    if re.search(r"\.(?:[jt]sx|vue|svelte|astro|html?)$", path):
+        code = _MARKUP_TEXT.sub("} ", code)
+    out = []
+    for m in _IDENT.finditer(code):
+        name = m.group(0)
+        if name == "rejectUnauthorized" and re.match(r"\s*:\s*false\b", code[m.end():]):
+            continue
+        ws = [w for w in words(name) if w not in _AUTHOR]
+        if (config or placed or ws[:1] == ["with"] or all(_AUTH_STRONG.match(w) for w in ws) or any(_ASKS_OR_REFUSES.match(w) for w in ws)
+                or "rate" in ws and ws[-1] in ("limit", "limits", "limited", "limiting")
+                or re.match(r"\s*\(", code[m.end():]) and re.fullmatch(r"\s*(?:await\s+|try\s+)?(?:[\w$]+(?:\.|::|->))*", code[:m.start()])):
+            out.append(name)
+    return out
+
+
+# `[400, 401, 403, 404]` lists answers; it gives none. `rejectUnauthorized` is about certificates.
+_NO_REFUSAL = re.compile(r"\b[1-5]\d\d(?:\s*,\s*[1-5]\d\d){2,}\b|\brejectUnauthorized\b")
+
+
 def d_removed_checks(c: Change):
     gone = {}       # auth identifier -> [(is_definition, file, DLine)]
     stripped = {}   # auth identifier -> [(file, DLine)] where a line was edited to drop it
@@ -2097,7 +2156,7 @@ def d_removed_checks(c: Change):
                 if not reappears and not _IMPORT.match(l.text):
                     if added is None:
                         added = {t.lower() for x in h if x.sign == "+" for t in _IDENT.findall(x.text)}
-                    for ident in _IDENT.findall(_no_prose(f.path, _strip_regex_lits(l.text))):
+                    for ident in _access_names(f.path, _no_prose(f.path, _strip_regex_lits(l.text))):
                         if _auth_ident(ident) and not (_CREDENTIAL_ENV.fullmatch(ident) or ident.isupper() and ident.lower() in added):
                             gone.setdefault(ident, []).append((bool(_DEF.match(l.text)), f, l))
                             if _edited_without(ident, l.text, h):
@@ -2106,8 +2165,8 @@ def d_removed_checks(c: Change):
                 # `raise X unless ok`, `validate(x)`. An `if` that merely has an error somewhere below it is not.
                 g = _GUARD.match(l.text)
                 nxt = h[i + 1].text if i + 1 < len(h) and h[i + 1].sign == "-" else ""
-                body = l.text + " " + nxt
-                if not ((g and (g.group(1) == "assert" or _ONE_LINE_GUARD.match(l.text)
+                body = _NO_REFUSAL.sub(" ", l.text + " " + nxt)
+                if not ((g and (g.group(1) == "assert" or _ONE_LINE_GUARD.match(_NO_REFUSAL.sub(" ", l.text))
                                 or (_EXIT_LINE.match(nxt) and _FAIL.search(nxt))))
                         or _POSTFIX_GUARD.match(l.text) or _BARE_CHECK.match(l.text)):
                     continue
