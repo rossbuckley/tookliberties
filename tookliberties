@@ -6853,6 +6853,8 @@ class Ask:
         self.text, self.source = text.strip(), source
         # The change author can supply context, never permission on behalf of the requester.
         self.by_author = by_author
+        self.pasted = None   # messages that were nothing but a paste, as an Ask of their own: it can contradict and never clears
+        self.paste, self.says = False, "The request says"
         self.left_out = ""   # e.g. "2 context summaries and 1 pasted block": in the session, not typed by the person
         self.low = self.text.lower()
         self.clauses = _ask_clauses(self.text)
@@ -6861,7 +6863,7 @@ class Ask:
         self.stems = {stem(w) for w in words(self.text)} | {stem(w) for w in re.findall(r"[a-z0-9]+", self.low)}
 
     def __bool__(self):
-        return bool(self.text)
+        return bool(self.text or self.pasted)
 
     def mentions(self, subject: str) -> str:
         """The words of the ask that name `subject`, or ''."""
@@ -7215,6 +7217,23 @@ _EDIT_KINDS = _TAKES_AWAY | _CALC_KINDS | {"value-changed", "test-expectation"}
 _TEST_KINDS = {"test-removed", "test-skipped", "test-weakened", "test-expectation", "result-and-test-changed"}
 
 
+# A pull request describes more than itself: other pull requests, the bug, a template's checklist. Only a promise about
+# this change can be broken by it: "No changes to X", "Does not touch X", "This PR keeps X unchanged".
+_THIS_CHANGE = re.compile(r"(?i)(?:(?:this|the|our)\s+(?:pr|pull request|change|patch|commit|diff|branch|fix|refactor\w*|update)\b|this\b(?!\s+(?:bug|issue|error))|we\b|i\b)")
+
+
+def _about_this_change(before: str, sentence: str, in_title: bool, paste: bool = False) -> bool:
+    box = re.match(r"\s*(?:[-*+]|\d+\.)?\s*\[([ xX])\]", sentence)
+    if box and (box.group(1) == " " or re.search(r"(?i)\bor\b", sentence)):
+        return False   # not ticked, or a line that is true either way
+    if sentence.startswith("|"):
+        return False   # a row of a table compares or lists: "| Leaving checkout | Back to the search |"
+    before = re.sub(r"^\s*(?:(?:[-*+>]|\d+[.)]|#+)\s+)*(?:\[[xX]\]\s*)?(?:\*\*[^*]{1,40}\*\*:?\s*|[\w ]{1,30}:\s+)?", "", before).strip("*_ ")
+    if paste:   # only an instruction holds: "this PR does not touch the tests" may be about any PR
+        return not re.search(r"\w", before)
+    return in_title or not re.search(r"\w", before) or bool(_THIS_CHANGE.match(before)) or before.lower() in ("does", "do", "did", "will")
+
+
 def _ruled_out(ask) -> list:
     """[(the words that say so, what kind of thing, the thing, is touching it already too much)]"""
     out, sentences = [], _whole_sentences(ask.text)
@@ -7224,7 +7243,7 @@ def _ruled_out(ask) -> list:
         for clause in _CLAUSE_CUT.split(sentence):
             clause = clause.strip().rstrip(".!")
             m = _LEFT_ALONE.search(clause)
-            if not m:
+            if not m or ask.by_author and not _about_this_change(clause[:m.start()], sentence, n == 0, ask.paste):
                 continue
             thing = next(m.group(g) for g in "abcd" if m.group(g))
             thing = re.split(r"(?i)\s+(?:when|while|because|since|so|in order|for|by|just|yet|with)\b|\s+to\s+(?=\w+\s)", thing)[0]
@@ -7337,8 +7356,8 @@ def _goes_against(c: Change, x, kind: str, thing) -> bool:
     return False
 
 
-def _against(x, said: str, but: str = ""):
-    quote = f"The request says “{_redact(said)}”" + (f", but {but}." if but else ".")
+def _against(x, said: str, but: str = "", says: str = "The request says"):
+    quote = f"{says} “{_redact(said)}”" + (f", but {but}." if but else ".")
     if not x.contradicts:
         if x.score < TIER_SCORE["hard"]:   # how easily it reverts is beside the point now
             x.why = KINDS["ask-contradicted"][2]
@@ -7419,28 +7438,32 @@ def apply_ask(c: Change, findings: list, ask) -> list:
                 x.asked = _named_as_removed(ask.text, {_noun_base(w) for n in (*x.subjects, x.evidence) for w in words(n)}, _ASKS_REMOVAL)
 
     extra = []
-    for f, l, leaf, shown, said in _wrong_values(c, ask):
-        x = next((x for x in findings if (x.file, x.line, x.sign) == (f.path, l.new, "+") and leaf in x.title), None)
-        if x is None:
-            x = Finding("ask-contradicted", f"`{leaf}` = {shown}", f.path, l.new, l.text, short=f"`{leaf}`")
-            extra.append(x)
-        _against(x, said, f"this change sets `{leaf}` to {shown}")
-    for said, kind, thing, touch in _ruled_out(ask):
-        hits = [x for x in findings if _goes_against(c, x, kind, thing)]
-        for f in c.files:
-            l = _touches(c, f, kind, thing, touch)
-            if not l:
-                continue
-            own = [x for x in findings if x.file == f.path and (kind in ("path", "tests", "docs", "migrations", "ci")
-                                                                or x.score >= 40 or (x.line, x.sign) == (l.no, l.sign))]
-            hits += own
-            linked = any(x.example.get("test", {}).get("file") == f.path for x in hits if x.example)
-            if not own and not linked:
-                x = Finding("ask-contradicted", f"`{f.path}` was changed", f.path, l.no, l.text, sign=l.sign, short=f"`{base(f.path)}`")
+    for one in filter(None, (ask, ask.pasted)):
+        for f, l, leaf, shown, said in _wrong_values(c, one):
+            x = next((x for x in findings if (x.file, x.line, x.sign) == (f.path, l.new, "+") and leaf in x.title), None)
+            if x is None:
+                x = Finding("ask-contradicted", f"`{leaf}` = {shown}", f.path, l.new, l.text, short=f"`{leaf}`")
                 extra.append(x)
-                hits.append(x)
-        for x in {id(x): x for x in hits}.values():
-            _against(x, said)
+            _against(x, said, f"this change sets `{leaf}` to {shown}", one.says)
+        for said, kind, thing, touch in _ruled_out(one):
+            hits = [x for x in findings if _goes_against(c, x, kind, thing)]
+            for f in c.files:
+                l = _touches(c, f, kind, thing, touch)
+                if not l:
+                    continue
+                own = [x for x in findings if x.file == f.path and (kind in ("path", "tests", "docs", "migrations", "ci")
+                                                                    or x.score >= 40 or (x.line, x.sign) == (l.no, l.sign))]
+                hits += own
+                linked = any(x.example.get("test", {}).get("file") == f.path for x in hits if x.example)
+                again = next((x for x in extra if (x.file, x.line, x.sign) == (f.path, l.no, l.sign)), None)
+                if again:
+                    continue
+                if not own and not linked:
+                    x = Finding("ask-contradicted", f"`{f.path}` was changed", f.path, l.no, l.text, sign=l.sign, short=f"`{base(f.path)}`")
+                    extra.append(x)
+                    hits.append(x)
+            for x in {id(x): x for x in hits}.values():
+                _against(x, said, says=one.says)
     for sentence in _whole_sentences(ask.text):
         clause = _CLAUSE_CUT.split(sentence)[0].strip().rstrip(".!")
         m = _ONLY.search(clause)
@@ -7484,6 +7507,31 @@ def _own_words(text: str):
     return _PASTED.sub("", text).strip(), len(_PASTED.findall(text))
 
 
+class _Pasted(str):
+    """The text of a message that is nothing but a paste. Handing it over whole is how many people give a brief, so "do
+    not touch the tests" in it holds. It may as well be a log or a review, so it is never a reason to clear a finding."""
+
+
+def _message(text: str):
+    """(what one message of the session asks for, how many pasted blocks it held)."""
+    own, pasted = _own_words(text)
+    if own or not pasted:
+        return own, pasted
+    return _Pasted(re.sub(r"</?pasted_content\b[^>]*>", "", _HARNESS_TAGS.sub("", text)).strip()), pasted
+
+
+def _said_ask(said: list, where: str):
+    """The request made of a session's messages."""
+    typed = [m for m in said if not isinstance(m, _Pasted)]
+    pasted = [m for m in said if isinstance(m, _Pasted)]
+    n = len(typed or pasted)
+    ask = Ask("\n\n".join(typed)[-12000:], f"your {n} {'' if typed else 'pasted '}message{'s' * (n != 1)} in the {where}")
+    if pasted:
+        ask.pasted = Ask("\n\n".join(pasted)[-12000:], "", by_author=True)   # read as strictly as a pull request's text
+        ask.pasted.paste, ask.pasted.says = True, "A message you pasted says"
+    return ask
+
+
 def _is_compact_summary(rec: dict, text: str) -> bool:
     return bool(rec.get("isCompactSummary")) or text.lstrip().startswith(_SUMMARY_START)
 
@@ -7518,7 +7566,7 @@ def _clean_antigravity_input(raw: str) -> str:
         return ""
     reqs = [m.strip() for m in re.findall(r"<USER_REQUEST>(.*?)</USER_REQUEST>", stripped, re.S) if m.strip()]
     text = "\n\n".join(reqs) if reqs else stripped
-    text = _own_words(text)[0]
+    text = _message(text)[0]
     if not text or text.startswith("[Request interrupted") or _LEADING_HARNESS_TAG.match(text):
         return ""
     return text
@@ -7556,7 +7604,7 @@ def _transcript_messages(path: Path, until=None):
             raw = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
             if _is_compact_summary(rec, raw):
                 continue
-            raw = _own_words(raw)[0]
+            raw = _message(raw)[0]
             if raw and not raw.startswith(("[Request interrupted", "Caveat:")) and not _LEADING_HARNESS_TAG.match(raw):
                 text = raw
         elif rtype == "event_msg" and isinstance(rec.get("payload"), dict):
@@ -7573,7 +7621,7 @@ def _transcript_messages(path: Path, until=None):
                         b.get("text", "") for b in blocks
                         if isinstance(b, dict) and b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str)
                     )
-            raw = _own_words(raw)[0]
+            raw = _message(raw)[0]
             if raw and not raw.startswith("[Request interrupted") and not _LEADING_HARNESS_TAG.match(raw):
                 text = raw
         if text:
@@ -7782,7 +7830,7 @@ def _claude_session_ask(root: str, until=None):
                     if _is_compact_summary(rec, text):
                         summaries += 1
                         continue
-                    text, n = _own_words(text)
+                    text, n = _message(text)
                     pasted += n
                     if text and not text.startswith(("[Request interrupted", "Caveat:")) and not _LEADING_HARNESS_TAG.match(text):
                         said.append(text)
@@ -7852,7 +7900,7 @@ def _codex_session_ask(root: str, until=None):
                     when = _said_at(rec, mtime)
                     if until is not None and when > until:
                         continue
-                    text, n = _own_words(raw)
+                    text, n = _message(raw)
                     pasted += n
                     if text and not text.startswith("[Request interrupted") and not _LEADING_HARNESS_TAG.match(text):
                         if not said or said[-1] != text:
@@ -7916,8 +7964,7 @@ def session_ask(root: str, until=None):
         said, agent = got[1], got[2]
         suffix = "from before that commit" if until is not None else "here"
         qual = "" if until is not None else "latest "
-        ask = Ask("\n\n".join(said)[-12000:],
-                  f"your {len(said)} message{'s' * (len(said) != 1)} in the {qual}{agent} session {suffix}")
+        ask = _said_ask(said, f"{qual}{agent} session {suffix}")
         ask.left_out = got[3] if len(got) > 3 else ""   # what the transcript filed as the user's but they did not type
         return ask
     if not explicit_dirs or "GITHUB_EVENT_PATH" in os.environ:
@@ -8590,7 +8637,7 @@ def deep_payload(c: Change, ask, findings: list, budget: int):
             left_out.append(f.path); continue
         parts.append(chunk); used += len(chunk)
     cands = "\n".join(f"[{i}] {x.kind}: {x.title} ({x.file}:{x.line})" for i, x in enumerate(findings, 1)) or "(none)"
-    payload = (f"<ask>\n{_redact(ask.text) if ask else '(no ask available)'}\n</ask>\n\n<candidates>\n{cands}\n</candidates>\n\n"
+    payload = (f"<ask>\n{_redact(ask.text) if ask and ask.text else '(no ask available)'}\n</ask>\n\n<candidates>\n{cands}\n</candidates>\n\n"
                + (f"<not_shown>\nToo large to include; do not guess about these files: {', '.join(left_out)}\n</not_shown>\n\n" if left_out else "")
                + "<diff>\n" + "\n".join(parts) + "\n</diff>\n")
     return payload, left_out
@@ -11087,17 +11134,22 @@ def _is_trusted_transcript(tpath: str, root: str = "") -> bool:
 
 def _hook_ask(payload: dict, root: str):
     tpath = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
-    if tpath and _is_trusted_transcript(tpath, root):
+    known = bool(tpath) and _is_trusted_transcript(tpath, root)
+    if known:
         got = _transcript_messages(Path(tpath), None)
         if got:
             _, said, agent = got
             last_in = _clean_antigravity_input(str(payload.get("lastUserInput") or ""))
             if last_in and (not said or said[-1] != last_in):
                 said = [*said, last_in]
-            return Ask("\n\n".join(said)[-12000:], f"your {len(said)} message{'s' * (len(said) != 1)} in the latest {agent} session here")
+            return _said_ask(said, f"latest {agent} session here")
     last_in = _clean_antigravity_input(str(payload.get("lastUserInput") or ""))
     if last_in:
-        return Ask(last_in, "your latest Antigravity message here")
+        ask = _said_ask([last_in], "")
+        ask.source = "your latest Antigravity message here"
+        return ask
+    if known:   # this session holds no request, and what was asked in another one says nothing about it
+        return None
     return session_ask(root, None) if root else None
 
 
@@ -11658,7 +11710,8 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
     out.append(paint("2", f"change   {r['change'].label} · {files} file{'s' * (files != 1)} · +{plus:,} −{minus:,}"))
     out.append(paint("2", f"scanner  {scanner_stamp()}"))
     if r["ask"]:
-        out.append(paint("2", f"ask      “{clip(_redact(r['ask'].text), width - 30)}”"))
+        out.append(paint("2", f"ask      “{clip(_redact(r['ask'].text), width - 30)}”" if r["ask"].text else
+                         "ask      nothing you typed: a paste can contradict a finding, and never clears one"))
         out.append(paint("2", f"         from {r['ask'].source}"))
         if r["ask"].left_out:
             out.append(paint("2", f"         left out, not your own words: {r['ask'].left_out}"))
