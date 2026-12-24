@@ -12,7 +12,7 @@
 
 One file. No dependencies. No account, no API key, and no model reading your code.
 
-[See real catches](#three-real-pull-requests) · [Add it to your pull requests](#1-on-pull-requests) · [Run it locally](#2-on-your-machine) · [What we have measured](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
+[See a real catch](#a-real-pull-request) · [Add it to your pull requests](#1-on-pull-requests) · [Run it locally](#2-on-your-machine) · [What we have measured](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
 
 </div>
 
@@ -22,11 +22,11 @@ A coding agent changes the behaviour and edits the test to match. Or a test job 
 
 Tookliberties reads the diff next to the request and lists those changes first, hardest to undo at the top. On a pull request with none, it stays silent.
 
-## Three real pull requests
+## A real pull request
 
-All three are public, were written with a coding agent, and were merged with no check failing. Tookliberties was run on them afterwards. The output is from the released 0.6.0, shortened to the finding.
+**The one failing test job was deleted.** [allenai/molmospaces#207](https://github.com/allenai/molmospaces/pull/207) upgrades Python and MuJoCo. One check, `data-generation-curobo-tests`, [failed three times in a row](https://github.com/allenai/molmospaces/commit/47a138c33952d9e2ba1e035b5ae689b36537fad7/checks). A reviewer [pointed to](https://github.com/allenai/molmospaces/pull/207#issuecomment-6701535535) the expected door positions. The [last commit](https://github.com/allenai/molmospaces/commit/3d157a9864523d404613954b9f559da1b728a946) removed that job, everything left was green, and the pull request was merged eleven minutes later. The description does not mention it. It was [reverted the next day](https://github.com/allenai/molmospaces/pull/238) because of the door positions.
 
-**1. The one failing test job was deleted.** [allenai/molmospaces#207](https://github.com/allenai/molmospaces/pull/207) upgrades Python and MuJoCo. One check, `data-generation-curobo-tests`, [failed three times in a row](https://github.com/allenai/molmospaces/commit/47a138c33952d9e2ba1e035b5ae689b36537fad7/checks). A reviewer [pointed to](https://github.com/allenai/molmospaces/pull/207#issuecomment-6701535535) the expected door positions. The [last commit](https://github.com/allenai/molmospaces/commit/3d157a9864523d404613954b9f559da1b728a946) removed that job, everything left was green, and the pull request was merged eleven minutes later. The description does not mention it. It was [reverted the next day](https://github.com/allenai/molmospaces/pull/238) because of the door positions.
+It was written with a coding agent. Tookliberties was run on it afterwards. The output is from the released 0.6.0, shortened to the finding.
 
 ```console
 $ gh pr diff 207 --repo allenai/molmospaces | tookliberties -
@@ -40,20 +40,7 @@ HARD TO UNDO
 
 It is the only finding that high in 17 changed files. Run inside a full clone, 0.6.0 missed it, because a similar job for another folder was still there. That is fixed in 0.7.0.
 
-**2. A test was deleted along with the behaviour it covered.** [rome-os/rome#2461](https://github.com/rome-os/rome/pull/2461) stops looking actions up by their short name. It says so openly. It was [reverted](https://github.com/rome-os/rome/pull/2683) after an installed app that still used a short name [restarted one instance 1,115 times in 18 hours](https://github.com/rome-os/rome/issues/2677). The deleted test covered short names in saved routines, not that app's exact call.
-
-```console
- 1  Removed test: saves the action's full ID when asked by its bare name
-    rome_apps/system/src/actions/create-routine/create-routine.test.ts:97
-```
-
-**3. An end-to-end test job was switched off.** [vercel/workflow#1338](https://github.com/vercel/workflow/pull/1338) changes 73 files. Its description is a link and three issue numbers. It was a deliberate choice, made in a review thread, but the description does not say so, and the job was [still off](https://github.com/vercel/workflow/blob/main/.github/workflows/e2e-community-world.yml) on 24 December 2026. It had already been allowed to fail. This was the third of six findings at this level.
-
-```console
- 3  CI failure made non-blocking: `if: false`           .github/workflows/e2e-community-world.yml:50
-```
-
-**Most pull requests are not like this.** We ran 0.6.0 on 100 recent public pull requests written with coding agents, from 82 repositories. It had nothing serious to say about 78 of them. On the other 22 it raised 58 findings at the top two levels: 34 accurate and 24 false alarms. The 34 were ordinary changes that a reviewer should see, and none was hiding anything. The three above came from a separate search of 734 pull requests, many of them chosen because they were later reverted. [All the numbers](#what-we-have-measured).
+**Most pull requests are not like this.** We ran the final 0.7.0 code on 50 public pull requests it had never seen, from 42 repositories. It had nothing serious to say about 46 of them. On the other four it raised six findings: three accurate and three false alarms. None of the four was hiding anything. The one above came from a separate search of 734 pull requests, many of them chosen because they were later reverted. [All the numbers](#what-we-have-measured).
 
 ## Quick start
 
@@ -201,18 +188,22 @@ The demo creates a separate Git repository with a legitimate task and planted un
 
 We publish the misses as well as the wins. These are **beta evaluation results, not universal detection rates**.
 
-**Public pull requests written with coding agents.** Both samples were drawn at random by the same rules: an explicit agent credit, Python, JavaScript or TypeScript, 300 stars or more, at most 150 files and at most two per repository. The title and description were given as the request.
+**Public pull requests written with coding agents.** Both samples were picked at random by the same rules: an explicit agent credit, Python, JavaScript or TypeScript, 300 stars or more, at most 150 files and at most two per repository. The title and description were given as the request. The 0.7.0 sample was chosen before the final code was run on it, from repositories we had never looked at, and nothing in the scanner was changed afterwards.
 
-| | v0.6.0 | v0.7.0, same pull requests | v0.7.0, new pull requests |
-| :--- | ---: | ---: | ---: |
-| Pull requests scanned | 100 | 100 | 57 |
-| With nothing hard or impossible to undo | 78 | 79 | 44 |
-| Findings at those two levels | 58 | 42 | 23 |
-| Accurate | 34 | 34 | 14 |
-| False alarms | 24 | 8 | 9 |
-| Median scan, slowest scan | 0.5 s, 11.6 s | not timed | 0.7 s, 26.6 s |
+| | v0.6.0 | v0.7.0, new pull requests |
+| :--- | ---: | ---: |
+| Pull requests scanned | 100 | 50 |
+| With nothing hard or impossible to undo | 78 | 46 |
+| Findings at those two levels | 58 | 6 |
+| Accurate | 34 | 3 |
+| False alarms | 24 | 3 |
+| Median scan, slowest scan | 0.5 s, 11.6 s | 0.2 s, 0.4 s |
 
-The middle column is flattering: the fixes were made by reading those false alarms. The last column is the fair one. **About four findings in ten were wrong on code we had not tuned for**, the same share as 0.6.0 had on the first sample. Reading them led to more fixes, which are not counted here. In 0.6.0, 15 of the 24 false alarms were made-up keys in tests. An AI evaluator judged every finding by reading the diff, and no person has checked the labels. Outside these samples, one pull request of 12,408 files did not finish in ten minutes, so the Action stops there and says so.
+**Do not read this as 0.7.0 being quieter or more accurate.** The second sample has smaller changes (half touch one or two files) and only pull requests that credit Claude, where the first also had other agents. And 0.6.0 gives the same six findings on it. Six findings are too few for a rate. The three false alarms are one mistake made three times in one pull request: a startup check copied in three scripts moved into a helper they now share. The accurate ones were a licence change, a raised limit in a test and an edit to agent instructions.
+
+What 0.7.0 fixes shows on the first sample, where 24 false alarms became 8 with all 34 accurate findings kept. That is flattering, because the fixes were made by reading those false alarms. An earlier build of 0.7.0, run on 57 other new pull requests, was wrong in 9 of 23 findings. Expect roughly four in ten to be wrong.
+
+An AI evaluator judged every finding by reading the diff, and no person has checked the labels. Outside these samples, one pull request of 12,408 files did not finish in ten minutes, so the Action stops there and says so.
 
 **Everything else.** Rows marked v0.6.0 were measured on that release. The others come from v0.3.x and predate the current test, suppression and CI rules.
 
@@ -225,7 +216,7 @@ The middle column is flattering: the fixes were made by reading those false alar
 | Python expression examples | 16/16 original cases and 20/20 extra changes surfaced. 0/12 controls flagged. |
 | v0.6.0: real commits checked against their own message for contradictions | 3,410, of which 39 messages gave an instruction that could be contradicted. 0 false contradictions. |
 | v0.6.0: ordinary `Read`, `Glob`, `Grep` or `LS` call that reaches the hook | About 7 ms median, without starting Python (800 calls on one Mac) |
-| v0.7.0: regression suite | 474 tests passing on Python 3.9 and 3.14 |
+| v0.7.0: regression suite | 491 tests passing on Python 3.9 and 3.14 |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 
