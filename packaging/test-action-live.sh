@@ -64,6 +64,7 @@ fi
 
 gh api "repos/$action/commits/$commit" --silent 2>/dev/null || { echo "$commit is not on GitHub yet: push its branch first"; exit 1; }
 repo="$(gh api user --jq .login)/tookliberties-action-test-$(date +%m%d%H%M)"
+in_repo switch -q main   # the branch pushed first becomes the default one
 gh repo create "$repo" --private --source "$work/r" --push > /dev/null
 echo "made https://github.com/$repo (private)"
 in_repo push -q origin clean dirty
