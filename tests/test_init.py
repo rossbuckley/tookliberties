@@ -123,8 +123,8 @@ class Packaging(unittest.TestCase):
         version = re.search(r'url "https://github\.com/rossbuckley/tookliberties/releases/download/v([\d.]+)/tookliberties"', rb).group(1)
         digest = re.search(r'^  sha256 "([0-9a-f]{64})"$', rb, re.M).group(1)
         self.assertIn("--version", rb[rb.index("test do"):])
-        if version == "0.6.0":
-            self.assertEqual(digest, "1b9bd673c0df61a6c11ce2616f4704937e3826f9da8ef764397ebad9d9167316")
+        if version == "0.7.0":
+            self.assertEqual(digest, "6af7962dad66f104a8bba492d01cd809cbe6684c2ccc60b0e665470c30418d21")
 
 
 if __name__ == "__main__":

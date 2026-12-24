@@ -89,6 +89,8 @@ Install (macOS/Linux; Git and Python 3.9+ required). This checks the published c
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+Or with Homebrew: `brew install rossbuckley/tap/tookliberties`
+
 Then run it inside a repository that an agent has just changed:
 
 ```bash
