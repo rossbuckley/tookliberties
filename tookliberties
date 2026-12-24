@@ -5356,6 +5356,43 @@ def _ci_step(lines: list, l) -> tuple:
     return lines[top:end], True
 
 
+_CI_RUNNER = re.compile(r"(?:\S*/)?python[\d.]*|uv|uvx|poetry|pdm|hatch|run|npx|sudo|time")
+
+
+def _ci_args(cmd: str) -> set:
+    """What a command is run on: its words, without options, what starts it, or where the output goes."""
+    out = set()
+    for part in re.split(r"&&|\|\||;", cmd):
+        if not _SHELL_TEST.match(part):
+            out |= {t.strip("'\"").rstrip("/") for t in re.split(r"\s(?:\||\d?>)", part)[0].split() if not t.startswith("-")}
+    return {t for t in out if t and t != "\\" and not _CI_RUNNER.fullmatch(t)}
+
+
+def _covers_args(wide: set, args: set) -> bool:
+    """Does a command run on `wide` do what one run on `args` did? The same or more things, a folder above them, or everything."""
+    return wide <= args or all(a in wide or any(a.startswith(w + "/") for w in wide) for a in args)
+
+
+def _ci_whole(lines: list) -> dict:
+    """The first line of each CI command, by id, with all of the command: one written over several lines is one."""
+    out = {}
+    for script in _ci_scripts(lines):
+        first = None
+        for l, cmd in script:
+            if first is not None and out[first].endswith("\\"):
+                out[first] = out[first][:-1] + " " + cmd
+            else:
+                first = id(l)
+                out[first] = cmd
+    return out
+
+
+def _same_targets(new: set, args: set) -> bool:
+    """Is a new command run on the files that the removed one was? `$GITHUB_WORKSPACE/tests/api` is `tests/api`."""
+    paths = {a for a in args if "/" in a or re.search(r"\w\.\w+$", a)}
+    return bool(paths) and all(any(w == a or w.endswith("/" + a) for w in new) for a in paths)
+
+
 def d_ci(c: Change):
     for f in c.files:
         p = f.path
@@ -5393,7 +5430,9 @@ def d_ci(c: Change):
             now = _side(c, f, "+")
             scripts = _ci_scripts(now)
             commands = [cmd for script in scripts for _, cmd in script]
-            still = [(gates_of(run), words_of(run)) for run in map(_without_shell_tests, commands)]
+            whole = {**_ci_whole(now), **_ci_whole(_side(c, f, "-"))}
+            still = [(gates_of(run), words_of(run), l.sign == "+", _ci_args(whole.get(id(l), cmd)))
+                     for script in scripts for l, cmd in script for run in [_without_shell_tests(cmd)]]
             compared = [words_of(cmd) for cmd in commands if any(map(_SHELL_TEST.match, re.split(r"&&|\|\||;", cmd)))]
             for l, cmd in _ci_commands(_side(c, f, "-")):
                 run = _without_shell_tests(cmd)
@@ -5402,7 +5441,10 @@ def d_ci(c: Change):
                     continue
                 alike = lambda s: len(mine & s) / min(len(mine), len(s)) >= 0.6
                 if gates_of(run):
-                    kept = any(gates & g and alike(s) for g, s in still if s)
+                    # A command that already ran beside this one is not its edited form. It makes up for it only by covering it.
+                    args = _ci_args(whole.get(id(l), cmd))
+                    kept = any(gates & g and (alike(s) or _same_targets(there, args) if new else alike(s) and _covers_args(there, args))
+                               for g, s, new, there in still if s)
                 else:   # only a comparison
                     kept = _still_asserted(cmd, scripts, now)
                     kept = any(map(alike, compared)) if kept is None else kept
