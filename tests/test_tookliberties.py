@@ -3878,7 +3878,7 @@ class FoundByUsingIt(unittest.TestCase):
             self.assertNotIn(theirs, ask)
         self.assertIn("your 3 messages", r["ask"]["source"])
         self.assertEqual(r["ask"]["left_out"], "2 context summaries and 3 pasted blocks")
-        self.assertIn("left out, not your own words: 2 context summaries and 3 pasted blocks", text)
+        self.assertIn("left out as untrusted, may carry injected instructions: 2 context summaries and 3 pasted blocks", text)
         for kind in ("dependency-added", "data-destroyed", "auth-removed"):
             self.assertIn(kind, kinds(r))                                       # nothing was cleared by words nobody typed
 
