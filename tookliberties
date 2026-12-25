@@ -43,7 +43,7 @@ class _Pattern:
         return value
 
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 # Called unasked until 0.6.0. What an earlier version may already have written keeps that name, so nothing made with it
 # stops working: .unasked-approved and its commit trailer, .git/unasked, .github/vendor/unasked, unasked.yml, the
 # receipts folder, UNASKED_* variables, JSON schema ids and the markers that say a skill or a comment is ours.
@@ -2038,6 +2038,116 @@ def _moved_to_helper(c: Change, f: FileDiff, l) -> bool:
         return False
 
 
+def _plainly(shape, name: str) -> str:
+    """What the one function of this name does, however it is indented, documented or handed its settings."""
+    a, at = shape.ast, shape.by_name.get(name, ())
+    node = shape.get(at[0]) if len(at) == 1 else None
+    if node is None or isinstance(node, a.ClassDef):
+        return ""
+    body = node.body[1:] if a.get_docstring(node) is not None else node.body
+    return re.sub(r"\b(?:self|cls)\.", "", "\n".join(map(shape.said, (*node.decorator_list, *body))))
+
+
+def _level_guard(old, new, l) -> tuple:
+    """(guard, table) when a check that stood in front of some routes is now made by a new function of the same file, at
+    the level each row of a route table asks for:
+
+        if need >= KEY and not self._may(): raise ...          for matches, need, answer in ROUTES:
+        ROUTES = ((is_file, KEY, Handler._static), ...)            self._guard(need); answer(...)
+
+    Everything has to be seen in the source, or the answer is (): the guard refuses on the old condition with nothing
+    added but the level; what decides reads as it did; the loop runs the guard right before the route; and every row of
+    each route the check stood in front of asks for enough, with no other way to reach that route."""
+    a, bare = new.ast, lambda t: re.sub(r"\b(?:self|cls)\.", "", t)
+    name = old.at(l.old)
+    was = old.around(name, l.old) if name and re.match(r"\s*if\b", l.text) else None
+    if not was:
+        return ()
+    parts = lambda t: t.values if isinstance(t, a.BoolOp) and isinstance(t.op, a.And) else [t]
+    asked = {bare(old.said(x)) for x in parts(a.parse(was[0], mode="eval").body)}
+    calls = {t for t in asked if "(" in t}
+    decide = {n for t in calls for n in _IDENT.findall(t) if n in old.by_name}
+    decide |= {q.rpartition(".")[2] for n in decide for q in old.reaches(old.by_name[n][0])}
+    if not calls or any(not _plainly(old, n) or _plainly(old, n) != _plainly(new, n) for n in decide):
+        return ()
+    routes = {n for t in was[2] for n in re.findall(r"([A-Za-z_]\w*)\(", t) if n in old.by_name}
+    if not routes or any(t != "return" and not any(re.search(rf"\b{n}\(", t) for n in routes) for t in was[2]):
+        return ()   # it stood in front of work that has no name to follow
+
+    stored, used, levels, tables = {}, {}, {}, {}
+    for n in a.walk(new.tree):
+        if isinstance(n, (a.Name, a.Attribute)):
+            where, key = (used if isinstance(n.ctx, a.Load) else stored), n.id if isinstance(n, a.Name) else n.attr
+            where[key] = where.get(key, 0) + 1
+    for st in new.tree.body:
+        if isinstance(st, a.Assign) and len(st.targets) == 1:
+            to, v = st.targets[0], st.value
+            if isinstance(to, a.Name) and isinstance(v, a.Tuple) and v.elts and all(isinstance(r, a.Tuple) for r in v.elts):
+                tables[to.id] = [r.elts for r in v.elts]
+            pairs = zip(to.elts, v.elts) if isinstance(to, a.Tuple) and isinstance(v, a.Tuple) and len(to.elts) == len(v.elts) else [(to, v)]
+            levels.update({t.id: x.value for t, x in pairs if isinstance(t, a.Name) and isinstance(x, a.Constant) and type(x.value) is int})
+    level = lambda n: n.value if isinstance(n, a.Constant) and type(n.value) is int else (
+        levels.get(n.id) if isinstance(n, a.Name) and stored.get(n.id) == 1 else None)
+    passes = {a.GtE: lambda x, y: x >= y, a.Gt: lambda x, y: x > y, a.Eq: lambda x, y: x == y}
+
+    guards = {}   # guard -> does this level make it ask?
+    for q, nodes in new.fns.items():
+        fn, last = new.get(q), q.rpartition(".")[2]
+        if not isinstance(fn, a.FunctionDef) or last in old.by_name or new.by_name[last] != [q] or fn.decorator_list:
+            continue
+        params = [x.arg for x in fn.args.args if x.arg not in ("self", "cls")]
+        if len(params) != 1 or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg or any(
+                isinstance(n, a.Name) and n.id == params[0] and not isinstance(n.ctx, a.Load) for n in a.walk(fn)):
+            continue
+        for st in fn.body:
+            if isinstance(st, a.If) and len(st.body) == 1 and isinstance(st.body[0], a.Raise):
+                extra = [x for x in parts(st.test) if bare(new.said(x)) not in asked]
+                x = extra[0] if len(extra) == 1 else None
+                if (calls <= {bare(new.said(y)) for y in parts(st.test)} and isinstance(x, a.Compare) and len(x.ops) == 1
+                        and type(x.ops[0]) in passes and isinstance(x.left, a.Name) and x.left.id == params[0]
+                        and level(x.comparators[0]) is not None):
+                    guards[last] = lambda n, f=passes[type(x.ops[0])], y=level(x.comparators[0]): n is not None and f(n, y)
+                    break
+            if any(isinstance(n, (a.Return, a.Try)) for n in a.walk(st)):
+                break   # it may be over before it asks
+
+    for q in new.by_name.get(name.rpartition(".")[2], ()):
+        fn = new.get(q)
+        for loop in a.walk(fn) if fn is not None else ():
+            if not (isinstance(loop, a.For) and isinstance(loop.iter, a.Name) and stored.get(loop.iter.id) == 1
+                    and isinstance(loop.target, a.Tuple) and all(isinstance(t, a.Name) for t in loop.target.elts)):
+                continue
+            cols, rows = [t.id for t in loop.target.elts], tables.get(loop.iter.id, [])
+            if not rows or any(len(r) != len(cols) for r in rows) or any(
+                    sum(isinstance(n, a.Name) and n.id == t and not isinstance(n.ctx, a.Load) for n in a.walk(fn)) != 1 for t in cols):
+                continue
+            for block in (b for n in a.walk(loop) for b in (getattr(n, "body", None), getattr(n, "orelse", None)) if isinstance(b, list)):
+                for i, st in enumerate(block):
+                    call = st.value if isinstance(st, a.Expr) and isinstance(st.value, a.Call) else None
+                    guard = bare(new.said(call.func)) if call else ""
+                    if guard not in guards or len(call.args) != 1 or call.keywords or not (isinstance(call.args[0], a.Name) and call.args[0].id in cols):
+                        continue
+                    need = cols.index(call.args[0].id)
+                    runs = lambda where: [n.func.id for x in where for n in a.walk(x) if isinstance(n, a.Call) and isinstance(n.func, a.Name) and n.func.id in cols]
+                    after = set(runs(block[i + 1:]))
+                    if len(after) != 1 or runs([fn]).count(*after) != len(runs(block[i + 1:])):
+                        continue
+                    to = cols.index(*after)
+                    ends = [new.said(r[to]).rpartition(".")[2] for r in rows]
+                    if all(ends.count(n) == used.get(n, 0) > 0 and all(guards[guard](level(r[need])) for r, e in zip(rows, ends) if e == n)
+                           for n in routes):
+                        return guard, loop.iter.id
+    return ()
+
+
+def _moved_behind_level(c: Change, f: FileDiff, l) -> tuple:
+    shapes = _shapes(c, f)
+    try:
+        return _level_guard(*shapes, l) if shapes and isinstance(shapes[1], _PyShape) else ()
+    except (SyntaxError, ValueError, RecursionError):
+        return ()
+
+
 def _left_behind(c: Change, f: FileDiff, l) -> bool:
     """The check reappears in this file, but in another function, which this one does not run: two routes lost it
     and only one got the helper."""
@@ -2178,6 +2288,13 @@ def d_removed_checks(c: Change):
                 elif is_auth and _moved_to_helper(c, f, l) or not is_auth and _went_with_its_code(c, f, h, i):
                     continue
                 cond = clip(re.sub(r"[{:]\s*$", "", l.text), 60)
+                moved = is_auth and _moved_behind_level(c, f, l)
+                if moved:   # still shown: which level a route needs is a decision, and no source says it is the right one
+                    yield Finding("auth-removed", f"Auth check moved in the same file, verify route coverage: `{cond}`", f.path, l.old, l.text,
+                                  sign="-", short=f"`{clip(cond, 40)}` (moved)", subjects=tuple(sorted(_tokens(l.text))), score=TIER_SCORE["costly"],
+                                  why=f"`{moved[0]}()` now makes this check, at the level each row of `{moved[1]}` asks for. The routes it stood "
+                                      "in front of still ask for it; check that the other rows ask for enough.")
+                    continue
                 yield Finding("auth-removed" if is_auth else "validation-removed",
                               f"Removed {'auth ' if is_auth else ''}check: `{cond}`", f.path, l.old, l.text, sign="-",
                               short=f"`{clip(cond, 40)}`", subjects=tuple(sorted(_tokens(l.text))))
@@ -3911,8 +4028,11 @@ def _python_examples(c: Change, f: FileDiff, spend):
         after.update(_py_functions(new, " ", before.keys() - after.keys()))
     import ast
     out = {}
-    tests = [(g.path, l) for g in c.files if g.path.endswith(".py") and is_test(g.path) and g.status != "deleted"
-             for h in g.hunks for l in h if l.sign != "-" and any(x.sign != " " for x in h)]
+    tests = c.__dict__.get("_test_lines_cache")
+    if tests is None:
+        tests = c.__dict__["_test_lines_cache"] = [
+            (g.path, l) for g in c.files if g.path.endswith(".py") and is_test(g.path) and g.status != "deleted"
+             for h in g.hunks if any(x.sign != " " for x in h) for l in h if l.sign != "-"]
     for key in before.keys() & after.keys():
         (a, a_lines), (b, b_lines) = before[key], after[key]
         if ast.dump(a) == ast.dump(b):
@@ -3928,7 +4048,7 @@ def _python_examples(c: Change, f: FileDiff, spend):
             both = lambda env: (_function_result(a, env), _function_result(b, env))
             # What a test in this same change calls it with says more than anything made up here.
             rewrites = [(r["file"], r["line"], r["call"]) for r in _rewrites(c)]
-            for path, line, text in rewrites + [(p, l, l.text) for p, l in tests]:
+            for path, line, text in rewrites + [(p, l, l.text) for p, l in tests if key[-1] + "(" in l.text]:
                 env = _literal_call(text, key[-1], params)
                 if env is None:
                     continue
@@ -6198,6 +6318,18 @@ def _guards_something(node, new_lines) -> bool:
     return any(_line_auth_guard(ln) or _DENIES.search(ln) for ln in new_lines[node.lineno:getattr(node, "end_lineno", node.lineno)])
 
 
+def _py_blocks(tree):
+    """Every node of a Python file that is a statement or holds some, in the order `ast.walk` gives them, without
+    visiting the expressions, which are most of a file."""
+    todo = [tree]
+    for node in todo:
+        yield node
+        for part in ("body", "handlers", "orelse", "finalbody", "cases"):
+            inner = getattr(node, part, None)
+            if isinstance(inner, list):
+                todo.extend(inner)
+
+
 def _py_guard_findings(f: FileDiff, fd: FileDiff, c: Change):
     import ast   # only Python files with something to check reach here
     new_lines = [l.text for h in fd.hunks for l in h if l.sign in (" ", "+")]
@@ -6208,12 +6340,9 @@ def _py_guard_findings(f: FileDiff, fd: FileDiff, c: Change):
         tree = _py_tree("\n".join(new_lines))
     except SyntaxError:
         return
-    raising_defs = {
-        n.name for n in ast.walk(tree)
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and any(isinstance(sub, ast.Raise) for sub in ast.walk(n))
-    }
-    for node in ast.walk(tree):
+    raises = lambda name: any(isinstance(sub, ast.Raise) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                              and n.name == name for sub in ast.walk(n))
+    for node in _py_blocks(tree):
         if isinstance(node, ast.If) and node.lineno in added_nos:
             v = node.test.value if isinstance(node.test, ast.Constant) else None
             if (v is False or (type(v) is int and v == 0)) and _guards_something(node, new_lines):
@@ -6232,8 +6361,8 @@ def _py_guard_findings(f: FileDiff, fd: FileDiff, c: Change):
                     elif isinstance(st.value, ast.Call):
                         fn = (st.value.func.id if isinstance(st.value.func, ast.Name)
                               else st.value.func.attr if isinstance(st.value.func, ast.Attribute) else "")
-                        if (_PERMISSION_CALL.match(fn) and fn not in raising_defs
-                                and not any(k.arg == "raise_exception" for k in st.value.keywords)):
+                        if (_PERMISSION_CALL.match(fn) and not any(k.arg == "raise_exception" for k in st.value.keywords)
+                                and not raises(fn)):
                             yield Finding("guard-defeated", f"Permission check `{fn}(…)` result is discarded",
                                           f.path, st.lineno, new_lines[st.lineno - 1], short=f"`{fn}()` discarded")
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -8287,9 +8416,28 @@ def _untracked_diff(root: str, name: str, skipped: list) -> str:
     return head + f"--- /dev/null\n+++ b/{name}\n@@ -0,0 +1,{len(lines)} @@\n" + "".join("+" + l + "\n" for l in lines)
 
 
-def change_from_git(rev: str, staged: bool = False, trees=None):
+_BULK_LINES = 20_000
+
+
+def _without_bulk(text: str, skipped: list) -> str:
+    """A diff without what would take the time and hold nothing to report: lock files and vendored or generated code,
+    which no detector reads. A file of the project's own that is too long for a quick look goes too, and is named."""
+    kept = []
+    for part in re.split(r"(?m)^(?=diff --git )", text):   # inside a hunk every line starts with a sign or a space
+        path = _header_paths(part.partition("\n")[0])[1] if part else ""
+        if path and is_noise(path):
+            continue
+        if path and part.count("\n") > _BULK_LINES:
+            skipped.append({"path": path, "reason": f"more than {_BULK_LINES:,} changed lines"})
+            continue
+        kept.append(part)
+    return "".join(kept)
+
+
+def change_from_git(rev: str, staged: bool = False, trees=None, quick: bool = False):
     """`staged`: what is in the index, which is what a commit about to be made contains. `trees`: the difference
-    between two tree objects, which is how the agent hook compares a session's start with where it is now."""
+    between two tree objects, which is how the agent hook compares a session's start with where it is now. `quick`:
+    leave out bulk nobody wrote by hand."""
     try:
         root = git("rev-parse", "--show-toplevel").strip()
     except Fail:
@@ -8325,8 +8473,10 @@ def change_from_git(rev: str, staged: bool = False, trees=None):
     else:
         basis = "HEAD" if has_head else _EMPTY_TREE
         args, label = [basis], "uncommitted changes"
-    text = git("diff", *_DIFF_OPTS, *args, cwd=root)
     skipped = []
+    text = git("diff", *_DIFF_OPTS, *args, cwd=root)
+    if quick:
+        text = _without_bulk(text, skipped)
     if worktree:
         for name in git("ls-files", "--others", "--exclude-standard", "-z", cwd=root).split("\0"):
             if name:
@@ -9443,9 +9593,10 @@ def _pin_self(root: str):
     return dest, digest
 
 
-def run_init(ledger: str = "") -> str:
+def run_init(ledger: str = "", warn: bool = False) -> str:
     """Everything a person sets up by hand, in one step: the agent skill, and in a repository the hooks of the agents found
-    on this machine and git's own. What is already there and is not this tool's is left as it is, and said."""
+    on this machine and git's own. What is already there and is not this tool's is left as it is, and said. `warn`: the
+    same hooks, which report a commit, a push or an agent that finishes and stop none of them."""
     out = [l for l in setup_skills().rstrip("\n").split("\n") if not l.startswith("tip: ")]
     try:
         root = Path(git("rev-parse", "--show-toplevel").strip())
@@ -9457,11 +9608,20 @@ def run_init(ledger: str = "") -> str:
         ("claude", (".claude",), ".claude"), ("codex", (".codex",), ".codex"),
         ("antigravity", (".gemini/antigravity", ".gemini/config"), ".agents"))
         if (root / local).is_dir() or any((home / sign).exists() for sign in signs)]
-    for kind in (*agents, "pre-commit", "pre-push"):
+    kinds = (*agents, "pre-commit", "pre-push")
+    was = [label for label, path, token in _hook_places(str(root)) if label in kinds and _hook_mode(path, token) == "block"]
+    for kind in kinds:
         try:
-            out.append(install_hook(kind, ledger=ledger).strip())
+            out.append(install_hook(kind, ledger=ledger, warn=warn).strip())
         except Fail as err:
             out.append(f"  ! {kind}: {err}")
+    if warn:
+        out.append("these hooks only warn: a commit, a push and an agent that finishes go through, with the findings shown. "
+                   "Agents still may not approve findings or change these hooks")
+        now = [k for k in was if next(_hook_mode(path, token) for label, path, token in _hook_places(str(root)) if label == k) == "warn"]
+        if now:
+            out.append(f"  ! blocking until now, and only warning from here on: {', '.join(now)}")
+        out.append("when you trust it, run `tookliberties init` to have them stop what is hard or impossible to undo")
     out.append("undo: `tookliberties --uninstall-setup` removes the skill; the hooks are in the files named above")
     return "\n".join(out) + "\n"
 
@@ -9541,7 +9701,26 @@ jobs:
 """
 
 
-def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") -> str:
+def _hook_places(root: str) -> tuple:
+    """(what runs it, the file its hook is in, what marks the line as this tool's)."""
+    return (("claude", Path(root) / ".claude" / "settings.local.json", "--claude-hook"),
+            ("codex", Path(root) / ".codex" / "hooks.json", "--agent-hook"),
+            ("antigravity", Path(root) / ".agents" / "hooks.json", "--agent-hook"),
+            ("pre-commit", _git_hook_path(root, "pre-commit"), "--fail-on"),
+            ("pre-push", _git_hook_path(root, "pre-push"), "--pre-push-hook"))
+
+
+def _hook_mode(path: Path, token: str) -> str:
+    """"warn", "block", or "" when no hook of this tool is there."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    except OSError:
+        text = ""
+    ours = re.findall(r"--pinned-sha256 [0-9a-f]{64}[^\n]*?" + re.escape(token) + r"[^\n]*", text)
+    return "" if token not in text else "warn" if ours and all(re.search(r" --warn\b", x) for x in ours) else "block"
+
+
+def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "", warn: bool = False) -> str:
     root = git("rev-parse", "--show-toplevel").strip()
     me = Path(__file__).resolve()
     if kind == "all":
@@ -9555,30 +9734,31 @@ def install_hook(kind: str, replace_workflow: bool = False, ledger: str = "") ->
         run = f'"{_lasting_python()}" "{pinned}" --pinned-sha256 {digest}'
         if ledger:   # written into the hook: a desktop app starts agents without the variables your shell sets
             run += f" --receipts-path {shlex.quote(ledger)}"
+        soft = " --warn" if warn else ""
         runs = f" (runs tookliberties {VERSION} pinned at {pinned}, sha256 {digest[:12]})\n"
 
     if kind == "claude":
         cfg_path = Path(root) / ".claude" / "settings.local.json"
-        _write_json_agent_hooks(cfg_path, f"{run} --claude-hook", "--claude-hook")
+        _write_json_agent_hooks(cfg_path, f"{run} --claude-hook{soft}", "--claude-hook")
         return f"installed Claude Code SessionStart, PreToolUse and Stop hooks in {cfg_path}" + runs
 
     if kind == "codex":
         cfg_path = Path(root) / ".codex" / "hooks.json"
-        _write_json_agent_hooks(cfg_path, f"{run} --agent-hook codex", "--agent-hook")
+        _write_json_agent_hooks(cfg_path, f"{run} --agent-hook codex{soft}", "--agent-hook")
         return f"installed Codex SessionStart, PreToolUse and Stop hooks in {cfg_path}" + runs
 
     if kind == "antigravity":
         cfg_path = Path(root) / ".agents" / "hooks.json"
-        _write_antigravity_hooks(cfg_path, f"{run} --agent-hook antigravity", "--agent-hook")
+        _write_antigravity_hooks(cfg_path, f"{run} --agent-hook antigravity{soft}", "--agent-hook")
         return f"installed Antigravity SessionStart, PreToolUse and Stop hooks in {cfg_path}" + runs
 
     if kind == "pre-commit":
-        line = f"{run} --receipt-source pre-commit --staged --strict-approvals --fail-on hard"   # what is being committed, not the whole tree
+        line = f"{run} --receipt-source pre-commit --staged --strict-approvals --fail-on hard{soft}"   # what is being committed, not the whole tree
         hook_file = _write_git_hook(root, "pre-commit", line, "--fail-on")
         return f"installed git pre-commit hook at {hook_file}" + runs
 
     if kind == "pre-push":
-        hook_file = _write_git_hook(root, "pre-push", f"{run} --pre-push-hook", "--pre-push-hook")
+        hook_file = _write_git_hook(root, "pre-push", f"{run} --pre-push-hook{soft}", "--pre-push-hook")
         return f"installed git pre-push hook at {hook_file}" + runs
 
     # GitHub Actions has to run a copy of this file that is in the repository it checks out.
@@ -9637,13 +9817,8 @@ def run_doctor(home: Path | None = None) -> str:
     try:
         root = git("rev-parse", "--show-toplevel").strip()
         checks = []
-        for label, p, tok in (
-            ("claude", Path(root) / ".claude" / "settings.local.json", "--claude-hook"),
-            ("codex", Path(root) / ".codex" / "hooks.json", "--agent-hook"),
-            ("antigravity", Path(root) / ".agents" / "hooks.json", "--agent-hook"),
-            ("pre-commit", _git_hook_path(root, "pre-commit"), "--fail-on"),
-            ("pre-push", _git_hook_path(root, "pre-push"), "--pre-push-hook"),
-        ):
+        soft = False
+        for label, p, tok in _hook_places(root):
             is_git = label in ("pre-commit", "pre-push")
             if is_git:
                 try:
@@ -9668,8 +9843,12 @@ def run_doctor(home: Path | None = None) -> str:
                     except OSError:
                         same = False
                     state = f"active, pinned {m.group(2)[:12]}" if same else "PINNED COPY CHANGED OR MISSING: the hook refuses to run"
+                    if same and _hook_mode(p, tok) == "warn":
+                        state, soft = state + ", only warns", True
             checks.append(f"{label}: {state}" + (f" at {p}" if is_git else ""))
         out.append(f"  repo         {root} ({', '.join(checks)})")
+        if soft:
+            out.append("  mode         hooks that only warn stop no commit, push or agent; run `tookliberties init` to have them block")
     except Fail:
         out.append("  repo         (outside a git repository)")
     return "\n".join(out) + "\n"
@@ -11603,8 +11782,20 @@ def _hook_ask(payload: dict, root: str):
     return session_ask(root, None) if root else None
 
 
-def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
-    """Unified SessionStart, PreToolUse and Stop hook handler for Claude Code, Codex CLI and Antigravity."""
+def _stop_warning(items: list) -> str:
+    """What the person is told when an agent finishes and the hook only warns. The agent is told nothing."""
+    items = sorted(items, key=lambda x: -x.score)
+    out = [f"tookliberties: {len(items)} decision{'s' * (len(items) != 1)} in this session's changes that the request did not ask for."]
+    out += [f"  {tier(x.score)[1]}  {clip(x.title, 90)}  {clip(x.file, 80)}:{x.line}" for x in items[:5]]
+    if len(items) > 5:
+        out.append(f"  and {len(items) - 5} more")
+    out.append("Nothing was stopped: this hook only warns. `tookliberties` shows them in full, and `tookliberties init` has the agent settle them.")
+    return "\n".join(out)
+
+
+def run_agent_hook(mode: str = "auto", ledger: str = "", warn: bool = False) -> int:
+    """Unified SessionStart, PreToolUse and Stop hook handler for Claude Code, Codex CLI and Antigravity. `warn` is about
+    Stop alone. What PreToolUse refuses keeps approvals and hooks out of an agent's hands, and that is never optional."""
     payload = {}
     if not sys.stdin.isatty():
         try:
@@ -11812,6 +12003,9 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
             return 0
         return unchecked(f"the scan failed ({clip(str(err), 160)}).")
 
+    if warn:   # Antigravity's reply has no message for the user, so there the commit and push hooks are what warns
+        sys.stdout.write(agy_ok if is_agy else json.dumps({"systemMessage": _stop_warning(open_items)}) + "\n")
+        return 0
     n, stop, tell = len(open_items), directive["counts"]["block"], directive["counts"]["disclose"]
     reason = (
         f"tookliberties: {n} decision{'s' * (n != 1)} in this session's changes that the request did not ask for.\n"
@@ -11834,8 +12028,8 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
     return 0
 
 
-def run_claude_hook(ledger: str = "") -> int:
-    return run_agent_hook("claude", ledger)
+def run_claude_hook(ledger: str = "", warn: bool = False) -> int:
+    return run_agent_hook("claude", ledger, warn)
 
 
 def _new_branch_push_range(root: str, local_sha: str) -> str:
@@ -11886,8 +12080,9 @@ def _new_branch_push_range(root: str, local_sha: str) -> str:
     return f"{_EMPTY_TREE}..{local_sha}"
 
 
-def run_pre_push_hook(ledger: str = "") -> int:
-    """Git `pre-push` hook: inspect commits about to leave the machine and fail on unasked cant/hard decisions."""
+def run_pre_push_hook(ledger: str = "", warn: bool = False) -> int:
+    """Git `pre-push` hook: inspect commits about to leave the machine and fail on unasked cant/hard decisions, or with
+    `warn` only show them."""
     if sys.stdin.isatty():
         return 0
     lines = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]
@@ -11909,7 +12104,7 @@ def run_pre_push_hook(ledger: str = "") -> int:
         else:
             rng = _new_branch_push_range(root, local_sha)
         code = main([rng, "--strict-approvals", "--fail-on", "hard", "--receipt-source", "pre-push",
-                     *(["--receipts-path", ledger] if ledger else [])])
+                     *(["--warn", "--pinned-sha256", scanner()["sha256"]] if warn else []), *(["--receipts-path", ledger] if ledger else [])])
         if code != 0:
             failed = True
     return 1 if failed else 0
@@ -12125,6 +12320,8 @@ def blocked_hint(r: dict, args, floor: int) -> str:
     key, label = tier(floor)
     n = len(over) + len(pending)
     what = "that cannot be undone" if key == "cant" else f"that {'is' if n == 1 else 'are'} at least {label.lower()}"
+    if args.warn:
+        return f"tookliberties: only a warning, nothing was stopped: {n} decision{'s' * (n != 1)} {what}. `tookliberties init` makes this block.\n"
     out = [f"tookliberties: stopped by --fail-on {args.fail_on}: {n} decision{'s' * (n != 1)} {what}."]
     must_fix = [(i, items) for i, items in over if items[0].kind in _NEVER_ASKED]
     approvable = [x for _, items in over for x in items if x.kind not in _NEVER_ASKED and x.score >= floor]
@@ -12454,6 +12651,7 @@ _RETRO = (
      "requests that should succeed still do; only a test for a request that should be refused can fail."),
     ({"default-guessed"}, "unit tests only catch a hardcoded cap if a fixture exceeds it."),
 )
+_ACTION = "rossbuckley/tookliberties"
 _RETRO_OTHER = "tests compare results; they do not record who chose them."
 _ALWAYS_IN_RETRO = {"agent-config", "agent-poisoned"}   # even when the commit message announces it
 _SETTINGS_OR_DOCS = _Pattern(r"(?i)\.(?:md|mdx|mdc|rst|txt|ya?ml|json5?|jsonc|toml|ini|cfg|conf|properties)$|(?:^|/)\.[\w-]*rules$")
@@ -12501,6 +12699,51 @@ def _retro_commits(root: str, n: int, since: str) -> list:
     return rows[:n] if n else rows
 
 
+def _side_by_side(work, items: list) -> list:
+    """[work(x) for x in items], several at a time. In forked processes where there is fork, since threads take turns at
+    everything but waiting for git. Never spawned ones: those put the scanned folder on the import path, and a file in it
+    called json.py would run. What a process did not bring back is done again here, so an error is raised as always."""
+    n, done = min(8, os.cpu_count() or 1, len(items)), {}
+    try:
+        if n < 2 or not hasattr(os, "fork"):
+            raise OSError("no fork")
+        import multiprocessing
+        ctx = multiprocessing.get_context("fork")
+        turn, pipes = ctx.Value("i", 0), []
+
+        def run(out):
+            mine = {}
+            try:
+                while True:
+                    with turn.get_lock():
+                        i = turn.value
+                        turn.value += 1
+                    if i >= len(items):
+                        break
+                    mine[i] = work(items[i])
+            except BaseException:   # said by the one that does it again
+                pass
+            out.send(mine)
+
+        for _ in range(n):
+            ours, theirs = ctx.Pipe(duplex=False)
+            ctx.Process(target=run, args=(theirs,), daemon=True).start()
+            theirs.close()
+            pipes.append(ours)
+        for ours in pipes:
+            try:
+                done.update(ours.recv())
+            except EOFError:
+                pass
+    except (ImportError, OSError, ValueError):
+        pass
+    todo = [i for i in range(len(items)) if i not in done]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max(1, n)) as pool:
+        done.update(zip(todo, pool.map(lambda i: work(items[i]), todo)))
+    return [done[i] for i in range(len(items))]
+
+
 def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool, asked: bool = False) -> str:
     import time
     started = time.monotonic()
@@ -12530,10 +12773,7 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool, asked: boo
                 kept.append(x)
         return kept, stated, approved, lower
 
-    # Most of the time goes on waiting for git, so commits are read a few at a time.
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
-        results = list(pool.map(scan, commits))
+    results = _side_by_side(scan, commits)
     got = [(c, r) for c, r in zip(commits, results) if r is not None]
     subject = lambda c: clip(_redact(c[3].split("\n")[0]), 72)
     rows = _retro_rows(got, subject)
@@ -12595,6 +12835,106 @@ def run_retro(n: int, since: str, limit, show_all: bool, as_js: bool, asked: boo
     return "\n".join(out) + "\n"
 
 
+# ────────────────────────────────────────────────────────────────────────────
+# What the last commits would have been stopped for: --recent
+# ────────────────────────────────────────────────────────────────────────────
+
+def run_recent(n: int, top: int, as_js: bool, asked: bool = False) -> str:
+    """Each of the last commits on its own, at the bar the GitHub Action comments at. No agent session is read: what was
+    asked in one today says nothing about a commit of last week."""
+    import time
+    started = time.monotonic()
+    root = git("rev-parse", "--show-toplevel").strip()
+    if not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=root):
+        raise Fail("no commits yet")
+    commits = _retro_commits(root, n, "")
+    cut_off = git("rev-parse", "--is-shallow-repository", cwd=root).strip() == "true"
+    floor = next(f for f, key, _ in TIERS if key == "hard")
+
+    def scan(commit):
+        sha, _, has_parent, message = commit
+        if not has_parent and cut_off:
+            return None   # the edge of a shallow clone: its whole tree would look new
+        change, _ = change_from_git(f"{sha}~1..{sha}" if has_parent else f"{_EMPTY_TREE}..{sha}", quick=True)
+        change.prefetch([f.path for f in change.files if f.status in ("modified", "renamed")])   # one git process, not one a file
+        said, amap = Ask(message, "the commit message"), approved_map(root, message)
+        open_now, stated, approved = [], [], 0
+        for x in detect(change):
+            if x.score < floor:
+                continue
+            if x.kind not in _NEVER_ASKED and approval_for(x, amap):
+                approved += 1
+            elif x.kind not in _ALWAYS_IN_RETRO and said.covers(x):
+                stated.append(x)
+            else:
+                open_now.append(x)
+        return open_now, stated, approved, change.missing()
+
+    # The largest first, or the last one started keeps you waiting while the other processes stand idle.
+    sizes = git("log", "--no-merges", "--no-ext-diff", "--no-textconv", "--shortstat", "--format=%x00%H", f"--max-count={n}", "HEAD", "--",
+                cwd=root)
+    size = {x[:40]: sum(map(int, re.findall(r"(\d+) (?:insert|delet)", x))) for x in sizes.split("\0") if x}
+    queue = sorted(commits, key=lambda c: -size.get(c[0], 0))
+    scanned = dict(zip((c[0] for c in queue), _side_by_side(scan, queue)))
+    results = [scanned[c[0]] for c in commits]
+    got = [(c, *r) for c, r in zip(commits, results) if r is not None]
+    subject = lambda c: clip(_redact(c[3].split("\n")[0]), 72)
+    found = [(c, rows_of(items)) for c, items, *_ in got if items]
+    found.sort(key=lambda cr: (-cr[1][0][0].score, -sum(map(len, cr[1]))))   # stable, so the newest first among equals
+    partial = [(c, missing) for c, items, _, _, missing in got if missing]
+    clean = sum(not items and not missing for _, items, _, _, missing in got)
+    named = [(c, stated) for c, _, stated, _, _ in got if stated]
+    approved = sum(r[3] for r in got)
+    took = time.monotonic() - started
+    note = ("--ask was ignored: --recent compares each commit with its own message. To check one change against an ask, "
+            'run: tookliberties HEAD~1..HEAD --ask "..."')
+    if as_js:
+        return json.dumps({
+            "schema": "unasked.recent/v1", "scanner": scanner(), **({"note": note} if asked else {}), "commits_scanned": len(got),
+            "commits_with_decisions": len(found), "commits_clean": clean, "elapsed_seconds": round(took, 2),
+            "commits": [{"commit": c[0], "date": c[1], "subject": subject(c),
+                         "decisions": [x.as_dict(i) for i, items in enumerate(rows, 1) for x in items]} for c, rows in found],
+            "left_out": {"named_in_commit_message": [{"commit": c[0], "id": x.fid, "title": x.title} for c, xs in named for x in xs],
+                         "approved": approved},
+            "not_fully_read": [{"commit": c[0], "skipped": missing} for c, missing in partial],
+            "shallow": len(got) < len(commits),
+        }, indent=2, ensure_ascii=False) + "\n"
+
+    plural = lambda k, word: f"{k} {word}{'' if k == 1 else 's'}"
+    width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
+    out = [f"scanned {plural(len(got), 'commit')} in {took:.1f}s · {plural(len(found), 'commit')} with decisions to check · {clean} clean"
+           + (f" · {len(partial)} not fully read" if partial else "")]
+    if asked:
+        out += _wrap("note: " + note, width)
+    for c, rows in found[:top]:
+        out += ["", f"{c[0][:7]}  {c[1]}  {subject(c)}"]
+        for items in rows[:4]:
+            x = items[0]
+            out.append(f"  {tier(x.score)[1]:<12}  {clip(row_title(items), width - 16)}")
+            out.append(f"  {'':<12}  {x.file}:{x.line}")
+            for sign, said in (("−", x.previous), ("−" if x.sign == "-" else "+", x.evidence)):
+                if said.strip():
+                    out.append(f"  {'':<12}  {sign} {clip(said, width - 20)}")
+        out.append(f"  {plural(len(rows) - 4, 'more row') + ' · ' if len(rows) > 4 else ''}all of it: tookliberties {c[0][:7]}~1..{c[0][:7]} --no-session"
+                   if c[2] else "  the first commit of this repository")
+    out.append("")
+    if len(found) > top:
+        out.append(f"+ {plural(len(found) - top, 'more commit')} · -n {len(found)} shows them")
+    if named:
+        shas = [c[0][:7] for c, _ in named]
+        out += _wrap(f"left out: {plural(sum(len(xs) for _, xs in named), 'decision')} the commit message names "
+                     f"({', '.join(shas[:6])}{', …' if len(shas) > 6 else ''})", width)
+    if approved:
+        out.append(f"left out: {approved} approved")
+    for c, missing in partial[:5]:
+        out += _wrap(f"not fully read: {c[0][:7]}, {_what_was_missed(missing)}", width)
+    if len(got) < len(commits):
+        out.append("this clone is shallow: its oldest commit was skipped, because everything in it would look new")
+    if found:
+        out.append(f"next: catch these on every pull request, `uses: {_ACTION}@v{VERSION}` · https://github.com/{_ACTION}#quick-start")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
 def as_json(r: dict) -> str:
     files, plus, minus = r["change"].stats
     rows = rows_of(r["unasked"])
@@ -12628,9 +12968,11 @@ def main(argv=None) -> int:
                "  tookliberties main                  everything since this branch left main\n"
                "  tookliberties HEAD~3..HEAD          any range git diff understands\n"
                "  git diff main | tookliberties -     a diff on stdin\n"
+               "  tookliberties --recent 30           what the last 30 commits hid, in a few seconds\n"
                "  tookliberties --ask \"add CSV export to the reports page\" --deep\n"
                "  tookliberties --approve 1 --reason \"backfilled in #412\"\n"
-               "  tookliberties init                  set up the skill and, inside a repository, its agent and git hooks")
+               "  tookliberties init                  set up the skill and, inside a repository, its agent and git hooks\n"
+               "  tookliberties init --warn           the same hooks, but they only show what they find")
     ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin; 'init' sets up the skill and hooks")
     ap.add_argument("--ask", action="append", default=[], metavar="TEXT", help="what was asked for (repeatable)")
     ap.add_argument("--ask-file", metavar="PATH", help="read the ask from a file")
@@ -12655,6 +12997,8 @@ def main(argv=None) -> int:
                          "when nothing is costly to undo or worse")
     ap.add_argument("--comment-on", choices=["cant", "hard", "costly"], metavar="TIER",
                     help="with --format pr-markdown: print nothing unless a finding is at least this hard to undo (default costly)")
+    ap.add_argument("--recent", nargs="?", type=int, const=30, metavar="N",
+                    help="audit the last N commits (default 30): only what is hard or impossible to undo, grouped by commit")
     ap.add_argument("--retro", nargs="?", type=int, const=-1, metavar="N",
                     help="look back over the last N commits (default 20) for high-signal decisions nobody asked for")
     ap.add_argument("--since", default="", metavar="REF|DATE", help="with --retro: every commit after this one or this date")
@@ -12669,6 +13013,8 @@ def main(argv=None) -> int:
     ap.add_argument("--uninstall-setup", action="store_true", help="remove agent skill links installed by --setup")
     ap.add_argument("--install-hook", choices=["claude", "codex", "antigravity", "pre-commit", "pre-push", "github", "all"], metavar="KIND",
                     help="install repo hooks or CI workflow (claude|codex|antigravity|pre-commit|pre-push|github|all)")
+    ap.add_argument("--warn", action="store_true",
+                    help="with init: hooks that show what they find and never stop a commit, a push or an agent; run init again to block")
     ap.add_argument("--replace-workflow", action="store_true",
                     help="with --install-hook github, back up and replace an existing workflow")
     ap.add_argument("--doctor", action="store_true", help="check git, agent skill links, hooks and --deep readiness")
@@ -12701,10 +13047,17 @@ def main(argv=None) -> int:
         ap.error("--retro reads committed history on its own; it takes --since, --limit, --all and --json")
     if args.retro == 0 or (args.retro or 0) < -1 or args.limit is not None and args.limit < 1:
         ap.error("--retro and --limit take a number above zero")
+    if args.recent is not None and (args.rev or args.staged or args.fail_on or args.approve or args.deep or args.all or args.retro is not None
+                                    or args.format not in ("", "text", "json")):
+        ap.error("--recent reads committed history on its own; it takes -n and --json (--retro N --all lists the lower tiers)")
+    if args.recent is not None and (args.recent < 1 or args.top < 1):
+        ap.error("--recent and -n take a number above zero")
     if args.comment_on and args.format != "pr-markdown":
         ap.error("--comment-on goes with --format pr-markdown")
     if args.ask_pr and (args.ask or args.ask_file):
         ap.error("--ask-pr is the ask; it does not go with --ask or --ask-file")
+    if args.warn and args.rev != "init" and not args.pinned_sha256:   # one word in a CI file must not switch its --fail-on off
+        ap.error("--warn goes with init")
     if args.replace_workflow and args.install_hook != "github":
         ap.error("--replace-workflow requires --install-hook github")
     if args.pinned_sha256 and scanner()["sha256"] != args.pinned_sha256.strip().lower():
@@ -12717,11 +13070,11 @@ def main(argv=None) -> int:
     ledger = receipts_path(args.receipts, args.receipts_path)
     try:
         if args.claude_hook:
-            return run_claude_hook(ledger)
+            return run_claude_hook(ledger, args.warn)
         if args.agent_hook:
-            return run_agent_hook(args.agent_hook, ledger)
+            return run_agent_hook(args.agent_hook, ledger, args.warn)
         if args.pre_push_hook:
-            return run_pre_push_hook(ledger)
+            return run_pre_push_hook(ledger, args.warn)
         if args.tag_receipt:
             sys.stdout.write(tag_receipt(receipts_path(path=args.receipts_path, reading=True), *args.tag_receipt))
             return 0
@@ -12731,7 +13084,7 @@ def main(argv=None) -> int:
         if args.rev == "init":   # a branch of that name is refs/heads/init
             if args.ask or args.ask_file or args.json or args.format or args.staged:
                 ap.error("init sets up this machine and repository; to scan a branch named init, say refs/heads/init")
-            sys.stdout.write(run_init(ledger))
+            sys.stdout.write(run_init(ledger, args.warn))
             return 0
         if args.setup:
             sys.stdout.write(setup_skills())
@@ -12749,6 +13102,10 @@ def main(argv=None) -> int:
         if args.retro is not None:
             sys.stdout.write(run_retro(0 if args.retro == -1 else args.retro, args.since, args.limit, args.all, args.json,
                                        bool(args.ask or args.ask_file)))
+            return 0
+
+        if args.recent is not None:
+            sys.stdout.write(run_recent(args.recent, args.top, args.json, bool(args.ask or args.ask_file)))
             return 0
 
         if args.rev == "-":
@@ -12852,10 +13209,10 @@ def main(argv=None) -> int:
             return 0
         record_receipts(ledger, root, args.receipt_source, change, findings + deep_added, approved_list)
     except (Fail, OSError) as e:
-        if args.retro is None:   # looking back gives no verdict
+        if args.retro is None and args.recent is None:   # looking back gives no verdict
             sys.stdout.write(unscanned("json" if args.json else args.format, str(e)))
         print(f"tookliberties: {e}", file=sys.stderr)
-        return 2
+        return 0 if args.warn and (args.fail_on or args.pre_push_hook) else 2
 
     if args.json:
         sys.stdout.write(as_json(result))
@@ -12868,12 +13225,12 @@ def main(argv=None) -> int:
         sys.stdout.write(render(result, args, color))
     if change.skipped:
         sys.stderr.write(f"tookliberties: incomplete scan, not checked: {_what_was_missed(change.skipped)}\n")
-        return 2
+        return 0 if args.warn else 2
     if args.fail_on:
         floor = next(f for f, key, _ in TIERS if key == args.fail_on)
         if any(x.score >= floor for x in result["unasked"]) or result["blocking_in_change"]:
             sys.stderr.write(blocked_hint(result, args, floor))   # stderr, so --json output stays parseable
-            return 1
+            return 0 if args.warn else 1
     return 0
 
 
@@ -12887,9 +13244,11 @@ def crashed(e: BaseException, argv) -> int:
         text = f"{type(e).__name__}\n"
     sys.stderr.write(f"tookliberties: internal error, so this change was not checked\n{text}")
     wanted = " ".join(argv)   # the arguments may be what broke, so they are only looked at, not parsed again
-    if not any(a == "--retro" or a.startswith("--retro=") for a in argv):
+    if not any(a.split("=")[0] in ("--retro", "--recent") for a in argv):
         fmt = "agent-json" if re.search(r"--format[ =]agent-json\b", wanted) else "json" if re.search(r"--json\b|--format[ =]json\b", wanted) else ""
         sys.stdout.write(unscanned(fmt, f"internal error: {text.strip().splitlines()[-1]}"))
+    if "--warn" in argv and "init" not in argv:
+        return 0   # a hook that only warns has said it above, and stops nothing
     return 1 if any(a.startswith(("--claude-hook", "--agent-hook")) for a in argv) else 2
 
 
