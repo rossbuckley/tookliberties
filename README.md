@@ -58,7 +58,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: rossbuckley/tookliberties@v0.7.0
+      - uses: rossbuckley/tookliberties@v0.7.1
 ```
 
 That is all. Nobody on the team has to install anything.
@@ -80,8 +80,8 @@ Install (macOS/Linux; Git and Python 3.9+ required). This checks the published c
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.7.0/tookliberties
-  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.7.0/SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.7.1/tookliberties
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.7.1/SHA256SUMS
   shasum -a 256 --ignore-missing -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
   install -m 755 tookliberties "$HOME/.local/bin/tookliberties"
@@ -128,10 +128,12 @@ HARD TO UNDO
     subtotal = 100, shipping = 5
     Function result: 105 before → 95 now
     Test expectation rewritten: 105 before → 95 now (tests/test_billing.py:7)
+    a person can approve: tookliberties --approve id:87075af3bc --no-session
  2  Contradicts the request: Rewritten test expectation: `total(100, 5)` expected 105, now 95
     tests/test_billing.py:7
       − self.assertEqual(total(100, 5), 105)
       + self.assertEqual(total(100, 5), 95)
+    a person can approve: tookliberties --approve id:4cccfcea38 --no-session
 ```
 
 This is real output, without its header, footer and the explanation under each finding.
@@ -220,7 +222,7 @@ An AI evaluator judged every finding by reading the diff, and no person has chec
 | Python expression examples | 16/16 original cases and 20/20 extra changes surfaced. 0/12 controls flagged. |
 | v0.6.0: real commits checked against their own message for contradictions | 3,410, of which 39 messages gave an instruction that could be contradicted. 0 false contradictions. |
 | v0.6.0: ordinary `Read`, `Glob`, `Grep` or `LS` call that reaches the hook | About 7 ms median, without starting Python (800 calls on one Mac) |
-| v0.7.0: regression suite | 491 tests passing on Python 3.9 and 3.14 |
+| v0.7.1: regression suite | 501 tests passing on Python 3.9 and 3.14 |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 

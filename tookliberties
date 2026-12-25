@@ -43,7 +43,7 @@ class _Pattern:
         return value
 
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 # Called unasked until 0.6.0. What an earlier version may already have written keeps that name, so nothing made with it
 # stops working: .unasked-approved and its commit trailer, .git/unasked, .github/vendor/unasked, unasked.yml, the
 # receipts folder, UNASKED_* variables, JSON schema ids and the markers that say a skill or a comment is ours.
