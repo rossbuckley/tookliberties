@@ -2,11 +2,11 @@
 
 [← Back to the quick start](../README.md) · [tookliberties.com](https://tookliberties.com)
 
-Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.7.1 beta. The default scan is local; optional model-assisted analysis is described below.
+Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.8.0 beta. The default scan is local; optional model-assisted analysis is described below.
 
 ## Use
 
-One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.7.1 executable and its checksum.
+One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.8.0 executable and its checksum.
 
 **Upgrading local hooks.** Reinstall each hook you use, then run `tookliberties --doctor`. Git hooks use Git’s effective hooks path. An inactive result can mean the file is missing or lacks execute permission. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager. Hooks in a worktree may contain machine-specific paths. Keep these local.
 
@@ -30,7 +30,7 @@ Tookliberties was called Unasked until version 0.6.0. What it finds, and how it 
 | `tookliberties --staged` | what is staged for the next commit |
 | `git diff … \| tookliberties -` | a diff on stdin |
 
-Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see below), `--approve RANK|id:ID …` (record an approval), `--setup` / `--install-hook claude|codex|antigravity|pre-commit|pre-push|github|all` (agent skills and active guard hooks), `-n 10` (rows shown), `--all`, `--json`, `--format text|json|agent-json|pr-markdown`, `--retro [N]` with `--since` and `--limit` (see below), `--ask-by-author` (the ask is a pull request's own text: shown, clears nothing), `--fail-on cant|hard|costly|easy` (exit 1 for CI), `--no-session`.
+Options: `--ask "…"` or `--ask-file` (what was asked), `--deep` / `--api` (see below), `--approve RANK|id:ID …` (record an approval), `--recent [N]` (the last N commits, see [Looking back](#looking-back)), `--setup` / `--install-hook claude|codex|antigravity|pre-commit|pre-push|github|all` (agent skills and active guard hooks), `-n 10` (rows shown), `--all`, `--json`, `--format text|json|agent-json|pr-markdown`, `--retro [N]` with `--since` and `--limit` (see below), `--ask-by-author` (the ask is a pull request's own text: shown, clears nothing), `--fail-on cant|hard|costly|easy` (exit 1 for CI), `--no-session`.
 
 **Easy findings are folded.** The report ends with `+N easy-to-undo findings hidden · pass --all to view`. `--all` and `--fail-on easy` list them, and `--json` always holds them. The numbers `--approve` takes are the same either way.
 
@@ -48,6 +48,8 @@ Try it on a planted example: `./demo.sh`, then run the command it prints.
 
 Agents may not run it. The guard refuses it for the same reason as `--install-hook`: it decides which copy of the rules is enforced.
 
+`tookliberties init --warn` installs the same hooks in a mode that stops nothing. A commit and a push print the findings and go through, also when a scan is incomplete or fails. When an agent finishes, Claude Code and Codex show the findings to you, once, and the agent is not sent back; Antigravity has no such message, so there you see them at the commit. Three things do not change: what `PreToolUse` refuses, approvals counting only when a person gives them, and the pinned copy, which still refuses to run (and so stops the commit) if it was edited. `--doctor` shows `only warns` for each such hook. Run `tookliberties init` to make them block, and `init --warn` to go back; it names the hooks that were blocking. `--warn` works nowhere else, so it cannot soften `--fail-on` in a CI file.
+
 ### Running it with uvx or pipx
 
 The repository can also be installed as a Python package. It is the same single file with a `tookliberties` entry point and no dependencies. It is not on PyPI, so name the repository and a tag: `uvx --from git+https://github.com/rossbuckley/tookliberties@TAG tookliberties`. Hooks set up this way run a pinned copy from the repository's Git directory, with the machine's own Python instead of the temporary environment's.
@@ -64,7 +66,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: rossbuckley/tookliberties@v0.7.1
+      - uses: rossbuckley/tookliberties@v0.8.0
 ```
 
 | Input | Default | What it does |
@@ -205,6 +207,12 @@ What it cannot tell: a value edited from 256 to 512 counts as one catch resolved
 
 ## Looking back
 
+`tookliberties --recent [N]` reads the last N commits (30 if you give no number), each on its own, and lists only what is hard or impossible to undo, which is when the GitHub Action comments. Commits come hardest to undo first, then those with the most findings. `-n K` sets how many are shown (10), and `--json` prints all of them with schema `unasked.recent/v1`. It writes nothing, exits 0 whatever it finds, and exits 2 if it could not look. Merges are skipped.
+
+- **No agent session is read.** What you asked today says nothing about last week's commit. Each commit is compared with its own message; a decision the message names is left out, and the last lines say how many and in which commits.
+- **Lock files and vendored or generated code are not read**, as in every scan. A file of your own with more than 20,000 changed lines is not read either, and its commit is counted as `not fully read`, never as clean.
+- **It uses up to 8 processes**, so a large history takes seconds. Where a system has no `fork` (Windows) it uses threads and is slower.
+
 `tookliberties --retro [N]` reads the last N commits (20 if you give no number), or everything after `--since REF|DATE`, and writes nothing. An `--ask` is accepted but ignored, and the report says so: each commit is compared with its own message. Merges are skipped. It lists only what matters whatever the commit message says: credentials, agent instructions and workflows, weakened checks, destructive schema and data changes, removed or opened access, and invented limits. Each comes with why ordinary tests often miss that kind of change; it does not claim to know what this repository's tests did. `--all` lists every finding, `--limit K` sets the rows shown (10), and `--json` prints schema `unasked.retro/v1`.
 
 A decision that its commit message names is left out and counted in the last line. Credentials and changes to agent instructions are always listed. Commits that change one settings, workflow or doc file in the same way share a row, with their count and each commit's hash; credentials, poisoned instructions and changes to code never share one. An update to agent instructions under `docs/` or `skills/` whose commit subject mentions docs, a skill, a hook, a release or a version is listed after everything costly or worse. Folders such as `.claude/skills/` are not moved down, and neither is anything in the live scan or the hooks. A commit message is not a specification, so read the list as "worth a look", not as faults.
@@ -247,6 +255,7 @@ Local examples cover only a subset of Python expressions. Changes that span func
 - The note on a removed or changed export ("still named in 3 files this change does not touch") is a name match. It cannot tell a caller from a namesake.
 - For a removed auth check, a word about access counts only where it can be a check: a name that asks or refuses (`requireAdmin`, `is_authorized`), a call made for its own sake, or anything in a condition, a refusal, a decorator, a route or a dependency. `RateLimitModel`, `loadActorAcl`, "auth" in a list of words, a step name and a line of help are not reported. So a check with a neutral name, used in an ordinary assignment, can go unreported.
 - A check that moves is reported as removed from where it was. That is deliberate: "still called somewhere" is not "still applied here". The exception is an auth check that moves into a helper in the same Python, JavaScript or TypeScript file. A route that now runs that helper, by a call, a decorator, `Depends(…)` or a route middleware, is not reported. The helper has to refuse on a condition, about the same thing and for the same privilege as the old check, and the route has to run it before the work the old check guarded. A helper imported from another file is not followed, so those routes are still reported.
+- One shape of a moved check is shown a tier lower, as costly, with "Auth check moved in the same file, verify route coverage": a Python check now made by a new function that a loop runs before each row of a route table, at the level the row asks for. It is never left out. Being costly, it does not make the GitHub Action comment and does not trip `--fail-on hard`. It is lowered only if the source shows all of this: the function refuses on the old condition with nothing added but the level, what decides is unchanged, the loop runs it straight before the route, and every row of the routes the check stood in front of asks for enough, with no other way to reach them. Not shown by the source: whether the values handed to the class are the same, and whether the other rows ask for enough. That is what the title asks you to check.
 - A check whose refusal stays and whose condition is edited (`if not admin:` to `if strict and not admin:`, with the same `raise` below it) is not reported as removed.
 - Destructive SQL is looked for in migration files, `.sql` files and schema files. `cursor.execute("DROP TABLE users")` in ordinary application code is not reported, and neither is a table name filled in at run time (`f"DROP TABLE {name}"`).
 - Credentials are found by pattern, so some are missed. `python3 tests/bench_credentials.py` runs a pinned copy over synthetic cases written to get past the patterns, and lists what it missed and what it flagged by mistake. Database URLs with a password and Slack or Discord webhook URLs are found by their value whatever the variable is called, and unquoted `.env` and Dockerfile `ENV` lines when the name says secret (0.3.3: 37 of 46 synthetic credentials, no false alarms on 34 lookalikes). It misses: a key in a code comment; unquoted values whose name does not say secret; base64 values in Kubernetes Secrets; keys split across string literals or encoded; keys in test files, fixtures and Markdown; `Authorization: Basic` in logs; and an unquoted `Authorization: Bearer` outside logs. A credential it does not recognise is not redacted either.

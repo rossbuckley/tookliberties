@@ -12,7 +12,7 @@
 
 One file. No dependencies. No account, no API key, and no model reading your code.
 
-[See a real catch](#a-real-pull-request) · [Add it to your pull requests](#1-on-pull-requests) · [Run it locally](#2-on-your-machine) · [What we have measured](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
+[Try it on your repo](#1-try-it-in-30-seconds-on-your-own-repository) · [See a real catch](#a-real-pull-request) · [Add it to your pull requests](#2-turn-it-on-silently-for-every-pull-request) · [What we have measured](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
 
 </div>
 
@@ -44,9 +44,39 @@ It is the only finding that high in 17 changed files. Run inside a full clone, 0
 
 ## Quick start
 
-### 1. On pull requests
+### 1. Try it in 30 seconds on your own repository
 
-Add `.github/workflows/tookliberties.yml`:
+Inside any Git repository, with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uvx --from git+https://github.com/rossbuckley/tookliberties tookliberties --recent 30
+```
+
+or with Homebrew:
+
+```bash
+brew install rossbuckley/tap/tookliberties
+tookliberties --recent 30
+```
+
+It reads your last 30 commits, one by one, and shows only what is hard or impossible to undo: rewritten test expectations, dropped guards, silenced checks, leaked keys. It installs no hooks, changes no files, and sends nothing anywhere. This is part of what it says about this repository (two more commits are left out here):
+
+```console
+$ tookliberties --recent 30
+scanned 30 commits in 1.2s · 3 commits with decisions to check · 27 clean
+
+a0dcfc7  2026-12-25  Show how to approve, and say when git has no copy
+  HARD TO UNDO  Rewritten test expectation: `Repo(TheAsk.BEFORE, TheAsk.AFTER).run("--no-color", se…
+                tests/test_tookliberties.py:3881
+                − self.assertIn("left out, not your own words: 2 context summaries and 3 pasted b…
+                + self.assertIn("left out as untrusted, may carry injected instructions: 2 contex…
+```
+
+That one was intended. A finding is a decision to check, not a fault: [about four in ten are false alarms](#what-we-have-measured). [How it reads history](docs/REFERENCE.md#looking-back).
+
+### 2. Turn it on silently for every pull request
+
+Add `.github/workflows/tookliberties.yml`. The last line is the whole of it, the rest is what every workflow needs:
 
 ```yaml
 name: Tookliberties
@@ -58,7 +88,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: rossbuckley/tookliberties@v0.7.1
+      - uses: rossbuckley/tookliberties@v0.8.0
 ```
 
 That is all. Nobody on the team has to install anything.
@@ -70,9 +100,9 @@ That is all. Nobody on the team has to install anything.
 
 [All the options, and how forks are handled](docs/REFERENCE.md#github-action).
 
-### 2. On your machine
+### 3. Optional: hooks for your agent and for Git
 
-Install (macOS/Linux; Git and Python 3.9+ required). This checks the published checksum before making the file executable.
+Homebrew installs the command, as above. Without it (macOS/Linux; Git and Python 3.9+ required), this checks the published checksum before making the file executable:
 
 ```bash
 (
@@ -80,8 +110,8 @@ Install (macOS/Linux; Git and Python 3.9+ required). This checks the published c
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.7.1/tookliberties
-  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.7.1/SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.8.0/tookliberties
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.8.0/SHA256SUMS
   shasum -a 256 --ignore-missing -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
   install -m 755 tookliberties "$HOME/.local/bin/tookliberties"
@@ -89,9 +119,7 @@ Install (macOS/Linux; Git and Python 3.9+ required). This checks the published c
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Or with Homebrew: `brew install rossbuckley/tap/tookliberties`
-
-Then run it inside a repository that an agent has just changed:
+Run it inside a repository that an agent has just changed:
 
 ```bash
 tookliberties
@@ -103,13 +131,19 @@ It finds your request in local Claude Code, Codex and Antigravity sessions. You 
 tookliberties --ask "Fix the login timeout without changing authentication"
 ```
 
-To have your agent checked as it works, run this **yourself**, inside the repository:
+To have every commit, push and finished agent session checked, run this **yourself**, inside the repository:
+
+```bash
+tookliberties init --warn
+```
+
+It installs the agent skill, and hooks for Git and for the agents it finds on your machine. They show what they find and let the commit, the push and the agent go on. When you trust it, make the same hooks strict:
 
 ```bash
 tookliberties init
 ```
 
-It installs the agent skill, and hooks for Git and for the agents it finds on your machine. When the agent finishes, anything serious that you did not ask for is handed back to be fixed or explained. Hooks can interrupt legitimate work and are not a security boundary: try the plain scan first. [What the hooks do and refuse](docs/REFERENCE.md#hooks).
+Now a commit or push with something hard to undo is stopped, and an agent gets anything serious that you did not ask for handed back to fix or explain. In both modes agents are refused a short list of dangerous commands, and may not approve findings or change the hooks. That can interrupt legitimate work, and it is not a security boundary. [What the hooks do and refuse](docs/REFERENCE.md#hooks).
 
 **No findings does not mean no bugs.** Review the diff and run your tests as usual.
 
@@ -166,7 +200,8 @@ More than 50 decision types are checked using deterministic patterns and reposit
 | Every finding | `tookliberties --all` |
 | Machine-readable results | `tookliberties --json` |
 | What an agent should do about each finding | [`tookliberties --format agent-json`](docs/REFERENCE.md#for-coding-agents) |
-| What already slipped into recent history | [`tookliberties --retro 25`](docs/REFERENCE.md#looking-back) |
+| What my last 30 commits hid, hard to undo or worse | [`tookliberties --recent 30`](docs/REFERENCE.md#looking-back) |
+| The same with invented limits and other costly choices | [`tookliberties --retro 25`](docs/REFERENCE.md#looking-back) |
 | A Markdown summary for a pull request (empty when clean) | `tookliberties main --format pr-markdown` |
 | Keep a local, redacted log of what scans catch, then read it | [`tookliberties --receipts`, `tookliberties --receipts-summary`](docs/REFERENCE.md#receipts) |
 | Fail CI on hard or irreversible decisions | `tookliberties --fail-on hard` |
@@ -222,7 +257,7 @@ An AI evaluator judged every finding by reading the diff, and no person has chec
 | Python expression examples | 16/16 original cases and 20/20 extra changes surfaced. 0/12 controls flagged. |
 | v0.6.0: real commits checked against their own message for contradictions | 3,410, of which 39 messages gave an instruction that could be contradicted. 0 false contradictions. |
 | v0.6.0: ordinary `Read`, `Glob`, `Grep` or `LS` call that reaches the hook | About 7 ms median, without starting Python (800 calls on one Mac) |
-| v0.7.1: regression suite | 501 tests passing on Python 3.9 and 3.14 |
+| v0.8.0: regression suite | 526 tests passing on Python 3.9 and 3.14 |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 
