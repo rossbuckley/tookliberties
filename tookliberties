@@ -43,7 +43,7 @@ class _Pattern:
         return value
 
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 # Called unasked until 0.6.0. What an earlier version may already have written keeps that name, so nothing made with it
 # stops working: .unasked-approved and its commit trailer, .git/unasked, .github/vendor/unasked, unasked.yml, the
 # receipts folder, UNASKED_* variables, JSON schema ids and the markers that say a skill or a comment is ours.
@@ -9702,6 +9702,29 @@ def _snapshot(root: str, store: Path, sid: str) -> str:
             pass
 
 
+def _say_what_git_never_had(root: str, findings: list, state: dict) -> None:
+    """A snapshot holds untracked files too, and git cannot bring those back. Tracked means in the index, in HEAD, in the
+    commit the session began at, or in a commit made since: a session can commit a file and then remove it. An older
+    commit on some other branch is no copy of this file."""
+    gone = [x for x in findings if x.kind == "file-deleted"]
+    if not gone:
+        return
+    names = lambda *args: set(git(*args, cwd=root).split("\0"))
+    try:
+        had = names("ls-files", "-z")
+        for rev in filter(None, ("HEAD" if git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=root) else "", state.get("head"))):
+            had |= names("ls-tree", "-r", "--name-only", "-z", rev)
+        if any(x.file not in had for x in gone):
+            had |= names("log", "--all", "--reflog", "--full-history", f"--since=@{state.get('began', 0)} +0000", "--no-renames",
+                         "--name-only", "--format=", "-z", "--")
+        lost = "It was untracked, so it is not in git history and git cannot restore it."
+    except Fail:   # a sentence is not worth losing the check over
+        had, lost = set(), "Whether git has a copy could not be checked."
+    for x in gone:
+        if x.file not in had:
+            x.why = lost
+
+
 def _merged_tip(root: str) -> str:
     """The newest commit of HEAD that is on a remote's default branch, or "". Only that counts as merged: an agent commits
     its own work as it goes, on a local main too, so a commit by itself says nothing about anyone having seen it."""
@@ -9724,11 +9747,12 @@ def _head_log(root: str) -> list:
 
 
 def _session_state(root: str, store: Path, sid: str) -> dict:
-    """A session as it starts. `start`, `head` and `from` stay; `base`, `merged` and `log` move on with what is merged."""
+    """A session as it starts. `start`, `began`, `head` and `from` stay; `base`, `merged` and `log` move on with what is merged."""
+    began = int(datetime.now().timestamp())
     tree = _snapshot(root, store, sid)
     head = git("rev-parse", "HEAD", cwd=root).strip() if git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=root) else ""
     merged = _merged_tip(root) if head else ""
-    return {"base": tree, "seen": [], "start": tree, "head": head, "from": merged, "merged": merged,
+    return {"base": tree, "seen": [], "start": tree, "began": began, "head": head, "from": merged, "merged": merged,
             "log": next(iter(_head_log(root)), "") if head else ""}
 
 
@@ -11754,7 +11778,9 @@ def run_agent_hook(mode: str = "auto", ledger: str = "") -> int:
             amap = {}
         findings, missing = {}, []
         for nth, (change, only) in enumerate(changes):
-            got = [x for x in apply_ask(change, detect(change), ask) if only is None or x.file in only]
+            found = detect(change)
+            _say_what_git_never_had(root, found, state)
+            got = [x for x in apply_ask(change, found, ask) if only is None or x.file in only]
             missing += [x for x in change.missing() if x not in missing]
             if ledger:
                 record_receipts(ledger, root, source, change, got,
@@ -12075,6 +12101,21 @@ def approval_reason(x) -> str:
     return note or "no reason given"
 
 
+def _approve_command(args, ids: list) -> list:
+    """Ids and no session: the ask can change row numbers, and what is open, by the time a person runs this."""
+    return ["tookliberties", *([args.rev] if args.rev and args.rev != "-" else []), *(["--staged"] if args.staged else []),
+            "--approve", *ids, "--no-session"]
+
+
+def _approve_line(items: list, args) -> str:
+    """How a person approves this row, when it is hard to undo or worse and --approve would take it."""
+    ids = list(dict.fromkeys("id:" + x.fid for x in items if x.source == "pattern" and not x.ambiguous))
+    if args.rev == "-" or not ids or items[0].kind in _NEVER_ASKED or tier(items[0].score)[0] not in ("cant", "hard"):
+        return ""
+    return ("    a person can approve: " + shlex.join(_approve_command(args, ids[:20]))
+            + (f"  (the first 20 of {len(ids)})" if len(ids) > 20 else ""))
+
+
 def blocked_hint(r: dict, args, floor: int) -> str:
     """What to do next when --fail-on stops a commit or a build; the list on its own does not say."""
     over = [(i, items) for i, items in enumerate(rows_of(r["unasked"]), 1) if items[0].score >= floor]
@@ -12104,10 +12145,8 @@ def blocked_hint(r: dict, args, floor: int) -> str:
             out.append("    Run inside the repository the diff came from after checking the IDs.")
         # The ask and session can change row numbers. Never echo private ask text
         # or reselect by rank when the reviewer runs this command later.
-        scope = [args.rev] if args.rev and args.rev != "-" else []
         ids = list(dict.fromkeys("id:" + x.fid for x in approvable))
-        cmd = ["tookliberties", *scope, *(["--staged"] if args.staged else []),
-               "--approve", *ids, "--no-session", "--reason", "why it is intended"]
+        cmd = [*_approve_command(args, ids), "--reason", "why it is intended"]
         out.append("    " + shlex.join(cmd))
         out.append("  An agent should not approve its own change: name the decision in its reply and leave approving to a person.")
     printed = folded_rows(rows_of(r["unasked"]))[:args.top]
@@ -12129,7 +12168,8 @@ _COVERAGE_WARNING = ("Limited coverage. Behaviour and business logic can change 
                      "Review the full diff and run tests.")
 
 
-def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -> str:
+def render(r: dict, args, color: bool) -> str:
+    top, show_all, easy = max(1, args.top), args.all, args.fail_on == "easy"
     width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
     paint = (lambda code, s: f"\033[{code}m{s}\033[0m") if color else (lambda code, s: s)
     tier_paint = {"cant": "1;31", "hard": "1;33", "costly": "1", "easy": "2"}
@@ -12162,7 +12202,7 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
                          "ask      nothing you typed: a paste can contradict a finding, and never clears one"))
         out.append(paint("2", f"         from {r['ask'].source}"))
         if r["ask"].left_out:
-            out.append(paint("2", f"         left out, not your own words: {r['ask'].left_out}"))
+            out.append(paint("2", f"         left out as untrusted, may carry injected instructions: {r['ask'].left_out}"))
         if r["ask"].by_author:
             out.append(paint("2", "         its author also wrote the change, so it clears nothing in the top two tiers"))
     else:
@@ -12208,6 +12248,9 @@ def render(r: dict, top: int, show_all: bool, color: bool, easy: bool = False) -
         if items[0].source == "model":
             why += " (found by the model)"
         out += ["    " + chunk for chunk in _wrap(why, width - 4)]
+        approve = _approve_line(items, args)
+        if approve:
+            out.append(paint("2", approve))
         if show_all and items[0].asked:
             out.append(paint("2", f"    asked for: “{clip(items[0].asked, width - 20)}”"))
 
@@ -12822,7 +12865,7 @@ def main(argv=None) -> int:
         sys.stdout.write(pr_markdown(result, root, args.rev or "", args.comment_on or "costly"))
     else:
         color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
-        sys.stdout.write(render(result, max(1, args.top), args.all, color, easy=args.fail_on == "easy"))
+        sys.stdout.write(render(result, args, color))
     if change.skipped:
         sys.stderr.write(f"tookliberties: incomplete scan, not checked: {_what_was_missed(change.skipped)}\n")
         return 2

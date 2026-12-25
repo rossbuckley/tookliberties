@@ -2,11 +2,11 @@
 
 [← Back to the quick start](../README.md) · [tookliberties.com](https://tookliberties.com)
 
-Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.7.0 beta. The default scan is local; optional model-assisted analysis is described below.
+Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.7.1 beta. The default scan is local; optional model-assisted analysis is described below.
 
 ## Use
 
-One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.7.0 executable and its checksum.
+One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.7.1 executable and its checksum.
 
 **Upgrading local hooks.** Reinstall each hook you use, then run `tookliberties --doctor`. Git hooks use Git’s effective hooks path. An inactive result can mean the file is missing or lacks execute permission. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager. Hooks in a worktree may contain machine-specific paths. Keep these local.
 
@@ -64,7 +64,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: rossbuckley/tookliberties@v0.7.0
+      - uses: rossbuckley/tookliberties@v0.7.1
 ```
 
 | Input | Default | What it does |

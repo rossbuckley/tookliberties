@@ -1,6 +1,6 @@
 # Would you keep Tookliberties?
 
-A two-week trial of Tookliberties 0.7.0 on ordinary AI-assisted changes. Participation is voluntary. Stop at any time. Keep your source, prompts, transcripts, paths and customer information private. Return only anonymous totals to the organiser. There is no telemetry.
+A two-week trial of Tookliberties 0.7.1 on ordinary AI-assisted changes. Participation is voluntary. Stop at any time. Keep your source, prompts, transcripts, paths and customer information private. Return only anonymous totals to the organiser. There is no telemetry.
 
 ## Invitation for the organiser to send
 
@@ -8,7 +8,7 @@ A two-week trial of Tookliberties 0.7.0 on ordinary AI-assisted changes. Partici
 
 ## Day 1
 
-Time [installation](../README.md#quick-start) and confirm `tookliberties --version` reports 0.7.0. Start with manual scans. Leave hooks and model analysis off. Don't change your testing or merge policy. Check only files you intend to stage.
+Time [installation](../README.md#quick-start) and confirm `tookliberties --version` reports 0.7.1. Start with manual scans. Leave hooks and model analysis off. Don't change your testing or merge policy. Check only files you intend to stage.
 
 ## Week one
 
