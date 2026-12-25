@@ -3,8 +3,8 @@
 class Tookliberties < Formula
   desc "Shows the decisions in a change that nobody asked for, hardest to undo first"
   homepage "https://tookliberties.com"
-  url "https://github.com/rossbuckley/tookliberties/releases/download/v0.7.1/tookliberties"
-  sha256 "227b5bdccdf75d27a3a965cf9ce2855253ab27797ad6bd083dbee8cd450ae7f4"
+  url "https://github.com/rossbuckley/tookliberties/releases/download/v0.8.0/tookliberties"
+  sha256 "935b0b34f4e3e0a17479485c2ad764ca69a79e93489a9729048214b240eb1562"
   license "MIT"
 
   uses_from_macos "python"
