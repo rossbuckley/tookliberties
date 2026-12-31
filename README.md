@@ -96,6 +96,12 @@ That is all. Nobody on the team has to install anything.
 - **It stays silent on clean pull requests.** It comments only when something is hard or impossible to undo, keeps to one comment, and marks that comment resolved when a later push fixes it.
 - **The title and description are the request.** They are read automatically. If the change goes against them, the comment quotes the words. They can never excuse a serious finding, because the author wrote them.
 - **It does not fail the check** unless you add `with: { fail-on: hard }` or `fail-on: cant-undo`.
+- **Approve right in the pull request.** To let reviewers with write access comment `/tookliberties approve <id> <reason>` (or `all`) directly on a pull request, add `issue_comment` beside `pull_request`:
+  ```yaml
+  on:
+    pull_request:
+    issue_comment: { types: [created] }
+  ```
 - **It runs the file in this repository at the tag you pin**, downloads nothing else, and never runs code from the pull request. To pin harder, use the commit hash in place of the tag.
 
 [All the options, and how forks are handled](docs/REFERENCE.md#github-action).
@@ -193,7 +199,9 @@ More than 50 decision types are checked using deterministic patterns and reposit
 
 | I want to check… | Command |
 | :--- | :--- |
-| My working tree (or last commit if clean) | `tookliberties` |
+| My working tree (or `--recent 10` if clean in a terminal) | `tookliberties` |
+| Walk and approve open findings interactively (1 keystroke) | `tookliberties approve` |
+| Upgrade standalone install + re-pin repo hooks (SHA-256 verified) | `tookliberties self update` |
 | Everything on my feature branch | `tookliberties main` |
 | Only staged changes | `tookliberties --staged` |
 | A commit range | `tookliberties A..B` |

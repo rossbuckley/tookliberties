@@ -8,7 +8,7 @@ Full command reference, authorisation rules, hooks, evaluation evidence and know
 
 One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.8.0 executable and its checksum.
 
-**Upgrading local hooks.** Reinstall each hook you use, then run `tookliberties --doctor`. Git hooks use Git’s effective hooks path. An inactive result can mean the file is missing or lacks execute permission. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager. Hooks in a worktree may contain machine-specific paths. Keep these local.
+**Upgrading standalone installs and local hooks.** Run `tookliberties self update` (`--check` to check without changing anything, or `--version-target vX.Y.Z` for an explicit tag). For standalone installs, it downloads `tookliberties` and `SHA256SUMS` to a temporary directory, verifies the SHA-256 checksum before atomically replacing the executable, and automatically re-pins any active Tookliberties hooks in the current Git repository to the new digest. If Tookliberties was installed via Homebrew, `self update` leaves the Homebrew Cellar untouched and prints `brew update && brew upgrade rossbuckley/tap/tookliberties && tookliberties init`. Git hooks use Git’s effective hooks path; run `tookliberties --doctor` to inspect hook status. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager.
 
 **Upgrading GitHub Actions.** Run `tookliberties --install-hook github`. If the workflow differs, the command returns 2, leaves the workflow and scanner untouched and prints a proposed file path for comparison. To save the existing workflow under Git’s private directory and replace it, run `tookliberties --install-hook github --replace-workflow`. Review the diff and restore any necessary team-specific steps before committing. When the workflow is already current, installation refreshes the vendored executable. Workflows from before 0.3.3 should be upgraded before relying on them.
 
@@ -24,7 +24,9 @@ Tookliberties was called Unasked until version 0.6.0. What it finds, and how it 
 
 | Command | What it reads |
 | --- | --- |
-| `tookliberties` | uncommitted changes, untracked files included (the last commit if the tree is clean) |
+| `tookliberties` | uncommitted changes, untracked files included (in an interactive terminal on a clean tree, runs `--recent 10`; non-interactively, checks `HEAD~1..HEAD`) |
+| `tookliberties approve` | interactive TTY walkthrough (`[y] approve / [n] skip / [q] quit`) showing each finding, diff hunk, and causal proof trace |
+| `tookliberties self update` | SHA-256 verified standalone binary upgrade (`--check`, `--version-target vX.Y.Z`) + automatic repo hook re-pinning |
 | `tookliberties main` | everything since this branch left `main`, uncommitted work included |
 | `tookliberties A..B` | any range `git diff` understands |
 | `tookliberties --staged` | what is staged for the next commit |
@@ -83,6 +85,13 @@ The output `code` is 0 when nothing reaches `fail-on`, 1 when something does and
 - **An incomplete scan** leaves earlier comments alone and prints a warning. With `fail-on` set, it also fails the check.
 - **Forks.** GitHub gives their pull requests a read-only token, so there the report is only in the run summary. Do not switch to `pull_request_target` to get round that without reading GitHub's warnings about it.
 - **Approvals** already in `.unasked-approved` on the base branch count. Those a pull request adds to itself do not.
+- **PR-native comment approvals.** To allow human reviewers to approve flagged decisions directly on a pull request with `/tookliberties approve <id> <reason>` (or `/tookliberties approve all <reason>`), add the 2-line `issue_comment` trigger:
+  ```yaml
+  on:
+    pull_request:
+    issue_comment: { types: [created] }
+  ```
+  Authorization is fail-closed: Tookliberties verifies via the GitHub API that the commenter is a human `User` account (rejecting bots and apps), is not an unaffiliated fork commenter, and holds `admin`, `maintain`, or `write` permission on the repository. Approvals are bound to the PR head SHA at the time of the comment; pushing a new commit automatically invalidates stale PR-comment approvals. Always-shown security findings (credentials, disabled TLS, open CORS, hidden Unicode, poisoned agent instructions) still cannot be approved.
 
 On `pull_request`, GitHub runs the workflow file from the pull request itself, so a pull request can edit the workflow to skip the check. If you use `fail-on` as a gate, require review of `.github/`.
 
@@ -113,7 +122,7 @@ For a change that is already committed (`tookliberties A..B`, or the last commit
 
 For automatically recovered session asks, only words you typed count. Text pasted into a message (another tool's report, a log, a review) and the summaries Claude Code writes when it compacts a long session are left out, and the header says how many were. A message that is nothing but a paste is used one way only: a plain instruction in it, such as “do not touch the tests”, can contradict a finding, and the report says it came from a paste. It never clears anything. If the paste is the request, pass it with `--ask`. When the session a hook runs in holds no request, the hook uses none, and does not borrow one from another session.
 
-**Approving a decision.** Use `tookliberties --approve 2 --reason "backfilled in #412"` to approve a whole row. Use the same scan options when selecting by rank. Each finding in a grouped row shares the row's JSON `rank`. To select one finding, use its full JSON `id` with the `id:` prefix, for example `tookliberties --approve id:0123456789 --reason "backfilled in #412"`. This records the approval in `.unasked-approved` and prints the equivalent commit trailer.
+**Approving a decision.** In an interactive terminal, run `tookliberties approve` to step through open findings one by one with their diff hunk and causal proof trace (`[y] approve / [n] skip / [q] quit`); `tookliberties approve` requires a real interactive TTY (`stdin` and `stdout`) and fails closed if piped or invoked by an agent. For non-interactive CLI approval, use `tookliberties --approve 2 --reason "backfilled in #412"` to approve a whole row, or `tookliberties --approve id:0123456789 --reason "backfilled in #412"` to select one finding by exact JSON `id`. Both record the approval in `.unasked-approved`, ratify it locally in `.git/unasked/ratified.json`, and print the equivalent `Unasked-Approved: <id> <reason>` commit trailer if you prefer commit trailers over tracking `.unasked-approved`.
 
 When `--fail-on` blocks a change, its suggested command selects exact IDs and preserves the revision or staging scope. If any selected finding disappears, the command stops before recording approvals. Review the findings again. In a fresh checkout, the same command can ratify existing approvals from files or commit trailers locally without editing tracked files. Model findings require a separate review with `--deep`.
 

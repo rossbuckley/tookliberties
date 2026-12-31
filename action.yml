@@ -30,10 +30,68 @@ runs:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
+        trigger_cid=0
         if [ -z "$PR_NUMBER" ]; then
-          echo "::warning::tookliberties reads pull requests, and this event is not about one"
-          exit 0
+          resolved=$(python3 -I - <<'PY'
+        import json, os, re, subprocess, sys
+        ev_path = os.environ.get("GITHUB_EVENT_PATH", "")
+        try:
+            ev = json.loads(open(ev_path, encoding="utf-8").read()) if ev_path else {}
+        except Exception:
+            ev = {}
+        issue = ev.get("issue") if isinstance(ev, dict) else None
+        comment = ev.get("comment") if isinstance(ev, dict) else None
+        action = ev.get("action") if isinstance(ev, dict) else ""
+        if not (isinstance(issue, dict) and isinstance(issue.get("pull_request"), dict) and isinstance(comment, dict)):
+            print("NOT_PR")
+            sys.exit(0)
+        if action not in (None, "", "created"):
+            print("IGNORE")
+            sys.exit(0)
+        body = str(comment.get("body") or "")
+        if not re.search(r"(?m)^\s*/tookliberties\s+approve\b", body):
+            print("IGNORE")
+            sys.exit(0)
+        num = issue.get("number")
+        cid = comment.get("id")
+        repo = os.environ.get("GITHUB_REPOSITORY", "")
+        if not (isinstance(num, int) or (isinstance(num, str) and str(num).isdigit())) or not repo:
+            print("NOT_PR")
+            sys.exit(0)
+        cid_s = str(cid) if (isinstance(cid, int) or (isinstance(cid, str) and str(cid).isdigit())) else "0"
+        p = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{num}"], capture_output=True, text=True)
+        if p.returncode != 0:
+            print(f"FETCH_FAIL\t{num}")
+            sys.exit(0)
+        try:
+            pr = json.loads(p.stdout)
+            b_sha = str(pr["base"]["sha"]).strip()
+            h_sha = str(pr["head"]["sha"]).strip()
+        except Exception:
+            print(f"FETCH_FAIL\t{num}")
+            sys.exit(0)
+        if not (re.fullmatch(r"[0-9a-fA-F]{40}", b_sha) and re.fullmatch(r"[0-9a-fA-F]{40}", h_sha)):
+            print(f"FETCH_FAIL\t{num}")
+            sys.exit(0)
+        print(f"OK\t{num}\t{b_sha}\t{h_sha}\t{cid_s}")
+        PY
+          )
+          case "$resolved" in
+            IGNORE)
+              exit 0 ;;
+            NOT_PR)
+              echo "::warning::tookliberties reads pull requests, and this event is not about one"
+              exit 0 ;;
+            FETCH_FAIL*)
+              IFS=$'\t' read -r _ PR_NUMBER <<< "$resolved"
+              echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+              echo "::warning::tookliberties could not fetch this pull request, so it was not checked"
+              exit 0 ;;
+            OK*)
+              IFS=$'\t' read -r _ PR_NUMBER BASE_SHA HEAD_SHA trigger_cid <<< "$resolved" ;;
+          esac
         fi
+        echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
         dir=$(mktemp -d "$RUNNER_TEMP/tookliberties.XXXXXX")
         git init -q "$dir"
         # The token goes to git through the environment: not on a command line, and not into the repository's config.
@@ -48,6 +106,162 @@ runs:
           if git -C "$dir" cat-file -e "$HEAD_SHA:.unasked-approved" 2>/dev/null; then
             git -C "$dir" show "$HEAD_SHA:.unasked-approved" > "$dir/.unasked-approved"
           fi
+          comments_file="$RUNNER_TEMP/tookliberties.comments"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" > "$comments_file" 2>/dev/null || : > "$comments_file"
+          python3 -I - "$HEAD_SHA" "$trigger_cid" "$comments_file" "$RUNNER_TEMP/tookliberties.pr-approved" <<'PY'
+        import json, os, re, subprocess, sys
+        head_sha_arg, trigger_cid_arg, comments_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+        raw = open(comments_path, encoding="utf-8", errors="replace").read().strip()
+        comments, dec, idx = [], json.JSONDecoder(), 0
+        while idx < len(raw):
+            while idx < len(raw) and raw[idx].isspace():
+                idx += 1
+            if idx >= len(raw):
+                break
+            try:
+                obj, end = dec.raw_decode(raw, idx)
+            except ValueError:
+                break
+            idx = end
+            if isinstance(obj, list):
+                comments.extend(x for x in obj if isinstance(x, dict))
+        if not comments:
+            sys.exit(0)
+        head_sha = head_sha_arg.strip().lower()
+        try:
+            trigger_cid = int(trigger_cid_arg.strip())
+        except ValueError:
+            trigger_cid = 0
+        repo = os.environ.get("GITHUB_REPOSITORY", "")
+        # Server-side SHA binding only (never git author/committer dates, which a PR author can backdate):
+        # 1. Previously ratified comment IDs count ONLY if the bot's receipt comment recorded them under this exact 40-char HEAD_SHA.
+        # 2. A newly created `issue_comment` (`trigger_cid`) counts for `head_sha` ONLY if no prior bot receipt exists yet or the bot's
+        #    active receipt on the PR already points at `head_sha` (or the reviewer explicitly pinned `@<sha>`).
+        bound_cids = set()
+        bot_seen, bot_matches_head = False, False
+        for c in comments:
+            u = c.get("user") or {}
+            body = str(c.get("body") or "")
+            if u.get("login") == "github-actions[bot]" and body.startswith("<!-- unasked-pr-receipt -->"):
+                bot_seen = True
+                st_matches = list(re.finditer(r"<!--\s*unasked-approved-state:\s*sha=([0-9a-fA-F]{40})\s+comments=([0-9,]+)\s*-->", body))
+                if st_matches:
+                    rec_sha, rec_csv = st_matches[-1].group(1).lower(), st_matches[-1].group(2)
+                    if rec_sha == head_sha:
+                        bot_matches_head = True
+                        bound_cids = {int(x) for x in rec_csv.split(",") if x.isdigit()}
+                else:
+                    m_sub = re.search(r"<sub>head `+([0-9a-fA-F]{12})`+", body)
+                    if m_sub and head_sha.startswith(m_sub.group(1).lower()):
+                        bot_matches_head = True
+                break
+        def extract_commands(body):
+            cmds, in_fence = [], False
+            for ln in str(body or "").splitlines():
+                if re.match(r"^\s*(?:```|~~~)", ln):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
+                m = re.match(r"^\s*/tookliberties\s+approve(?:\s+(.*))?$", ln)
+                if m:
+                    cmds.append((m.group(1) or "").strip())
+            return cmds
+        perm_cache = {}
+        def is_authorized(c_obj):
+            user = c_obj.get("user")
+            if not isinstance(user, dict):
+                return False, "unknown"
+            login = str(user.get("login") or "").strip()
+            utype = str(user.get("type") or "")
+            assoc = str(c_obj.get("author_association") or "").upper()
+            if (not login or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login)
+                    or utype != "User" or login.lower().endswith("[bot]") or login.lower() == "github-actions"):
+                return False, login or "bot"
+            if assoc in ("NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN"):
+                return False, login
+            if login not in perm_cache:
+                ok = False
+                if repo:
+                    p = subprocess.run(["gh", "api", f"repos/{repo}/collaborators/{login}/permission"],
+                                       capture_output=True, text=True)
+                    if p.returncode == 0:
+                        try:
+                            data = json.loads(p.stdout)
+                        except ValueError:
+                            data = {}
+                        if isinstance(data, dict) and data.get("permission") in ("admin", "maintain", "write"):
+                            u2 = data.get("user")
+                            if not isinstance(u2, dict) or u2.get("type") == "User":
+                                ok = True
+                perm_cache[login] = ok
+            return perm_cache[login], login
+        all_note, id_notes, valid_cids, stale_count = "", {}, [], 0
+        for c in comments:
+            cmds = extract_commands(c.get("body"))
+            if not cmds:
+                continue
+            try:
+                cid = int(c.get("id") or 0)
+            except (TypeError, ValueError):
+                cid = 0
+            if cid <= 0:
+                stale_count += 1
+                continue
+            parsed_cmds = []
+            has_wrong_pin = False
+            all_explicitly_pinned = True
+            for rest in cmds:
+                m = re.match(r"^(?:id:)?([0-9a-fA-F]{6,40}|all)(?:@([0-9a-fA-F]{7,40}))?(?:[ \t]+(\S.*))?$", rest)
+                if not m or not (m.group(3) or "").strip():
+                    parsed_cmds.append(None)
+                    all_explicitly_pinned = False
+                    continue
+                pin = (m.group(2) or "").lower()
+                if pin:
+                    if not head_sha.startswith(pin):
+                        has_wrong_pin = True
+                else:
+                    all_explicitly_pinned = False
+                parsed_cmds.append((m.group(1).lower(), m.group(3).strip()))
+            if has_wrong_pin:
+                stale_count += 1
+                continue
+            in_bound = cid in bound_cids
+            is_fresh_trigger = (trigger_cid > 0 and cid == trigger_cid and (not bot_seen or bot_matches_head or all_explicitly_pinned))
+            if not (in_bound or is_fresh_trigger):
+                stale_count += 1
+                continue
+            ok, who = is_authorized(c)
+            if not ok:
+                safe_who = re.sub(r"[^A-Za-z0-9_.\-\[\]]", "_", who)[:40]
+                print(f"::warning::ignoring /tookliberties approve from {safe_who}: requires human collaborator with write, maintain, or admin permission")
+                continue
+            accepted_here = False
+            for item in parsed_cmds:
+                if item is None:
+                    print(f"::warning::ignoring /tookliberties approve from {who}: expected /tookliberties approve <id|all> <reason>")
+                    continue
+                target, reason = item
+                note = f"PR approval by @{who} ({head_sha[:12]}): {reason[:240]}"
+                if target == "all":
+                    all_note = note
+                else:
+                    id_notes[target] = note
+                accepted_here = True
+            if accepted_here and cid not in valid_cids:
+                valid_cids.append(cid)
+        if stale_count:
+            print(f"::notice::invalidated {stale_count} stale PR approval comment(s) not bound to commit {head_sha[:12]}")
+        if all_note or id_notes:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump({"head": head_sha, "all": all_note, "ids": id_notes}, fh)
+            cids_csv = ",".join(str(x) for x in valid_cids)
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+                gh_out.write(f"pr_approvals={out_path}\n")
+                gh_out.write(f"approval_state=sha={head_sha} comments={cids_csv}\n")
+        PY
+          rm -f "$comments_file"
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
           echo "range=$from..$HEAD_SHA" >> "$GITHUB_OUTPUT"
         else
@@ -55,11 +269,12 @@ runs:
         fi
     - name: Scan
       id: scan
-      if: github.event.pull_request.number
+      if: github.event.pull_request.number || steps.fetch.outputs.pr_number != ''
       shell: bash
       env:
         DIR: ${{ steps.fetch.outputs.dir }}
         RANGE: ${{ steps.fetch.outputs.range }}
+        PR_APPROVALS: ${{ steps.fetch.outputs.pr_approvals }}
         COMMENT_ON: ${{ inputs.comment-on }}
         FAIL_ON: ${{ inputs.fail-on }}
       run: |
@@ -73,7 +288,8 @@ runs:
           code=0
           # Ten minutes is far more than any ordinary change needs. After that it says so instead of holding the job up.
           limit=$(command -v timeout || true)
-          ${limit:+"$limit" 600} python3 -I "$GITHUB_ACTION_PATH/tookliberties" "$RANGE" --ask-pr --format pr-markdown --comment-on "$COMMENT_ON" \
+          ${limit:+"$limit" 600} python3 -I "$GITHUB_ACTION_PATH/tookliberties" "$RANGE" --ask-pr \
+            ${PR_APPROVALS:+--pr-approvals-file "$PR_APPROVALS"} --format pr-markdown --comment-on "$COMMENT_ON" \
             ${FAIL_ON:+--fail-on "$FAIL_ON"} > "$receipt" || code=$?
         fi
         case "$code" in 0 | 1) ;; *) code=2; : > "$receipt" ;; esac
@@ -86,8 +302,9 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ steps.fetch.outputs.pr_number || github.event.pull_request.number }}
         CODE: ${{ steps.scan.outputs.code }}
+        APPROVAL_STATE: ${{ steps.fetch.outputs.approval_state }}
       run: |
         receipt="$RUNNER_TEMP/tookliberties.md"
         if [ ! -s "$receipt" ] && [ "$CODE" != 0 ]; then
@@ -101,8 +318,11 @@ runs:
         fi
         prior=${prior%%$'\n'*}
         if [ ! -s "$receipt" ]; then
-          if [ -z "$prior" ]; then exit 0; fi
+          if [ -z "$prior" ] && [ -z "$APPROVAL_STATE" ]; then exit 0; fi
           printf '%s\n' '<!-- unasked-pr-receipt -->' '✅ Tookliberties: All previously flagged decisions are resolved or approved.' > "$receipt"
+        fi
+        if [ -n "$APPROVAL_STATE" ]; then
+          printf '<!-- unasked-approved-state: %s -->\n' "$APPROVAL_STATE" >> "$receipt"
         fi
         if [ -n "$prior" ]; then
           set -- "repos/$GITHUB_REPOSITORY/issues/comments/$prior" PATCH
@@ -111,7 +331,7 @@ runs:
         fi
         gh api "$1" -X "$2" -F "body=@$receipt" > /dev/null || echo "::warning::tookliberties could not comment (a fork's token is read-only); see the run summary"
     - name: Result
-      if: always() && inputs.fail-on != '' && github.event.pull_request.number
+      if: always() && inputs.fail-on != '' && (github.event.pull_request.number || steps.fetch.outputs.pr_number != '')
       shell: bash
       env:
         CODE: ${{ steps.scan.outputs.code }}
