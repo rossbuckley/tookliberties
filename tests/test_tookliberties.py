@@ -4489,12 +4489,12 @@ class RolloutReliability(unittest.TestCase):
                 sh(root, "git", "add", "README.md")
                 p = sh(root, "git", "commit", "-m", "docs")
                 self.assertEqual(p.returncode, 0, p.stderr)
-                self.assertIn("scanner  tookliberties", p.stderr + p.stdout)
+                self.assertIn("tookliberties: nothing costly to undo found", p.stderr + p.stdout)
                 with tempfile.TemporaryDirectory() as bare:
                     sh(bare, "git", "init", "-q", "--bare")
                     p = sh(root, "git", "push", bare, "main")
                     self.assertEqual(p.returncode, 0, p.stderr)
-                    self.assertIn("scanner  tookliberties", p.stderr + p.stdout)
+                    self.assertIn("tookliberties: nothing costly to undo found", p.stderr + p.stdout)
                 (hooks / "pre-commit").chmod(0o644)
                 self.assertIn("pre-commit: inactive (not executable", repo.run("--doctor").stdout)
 

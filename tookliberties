@@ -479,6 +479,20 @@ class Change:
             if f.cut_short:
                 self.skipped.append({"path": f.path, "reason": "the diff ends in the middle of this file"})
 
+    def unread(self) -> list:
+        """Expected results that this change edits and no rule here can compare. Not a fault in the scan, and not a pass."""
+        out = []
+        for f in self.files:
+            signs = {l.sign for h in f.hunks for l in h if l.text.strip()}
+            if f.status == "deleted" or not {"+", "-"} <= signs:
+                continue
+            if _SNAPSHOT.search(f.path):
+                out.append({"path": f.path, "reason": "recorded snapshots changed; their contents are not compared"})
+            elif is_test(f.path) and not is_noise(f.path) and is_code(f.path) and _TEST_CODE.search(f.path) and not _READS_ANSWERS.search(f.path):
+                if any(l.sign == "-" and re.search(r"(?i)assert|expect|should", l.text) for h in f.hunks for l in h):
+                    out.append({"path": f.path, "reason": "changed expectations in this language are not compared"})
+        return out
+
     def missing(self) -> list:
         """Everything that keeps this scan from being complete."""
         return self.skipped + ([{"path": "Python files", "reason": "examples were worked out for the first 128 changes only"}]
@@ -577,6 +591,11 @@ def is_locale(p): return bool(_LOCALE.search(p))
 # Names used for tests in every language, wider than _TEST. Only the checks on plain numbers use it: a file that
 # merely looks like a test by its name still gets every other check.
 _TEST_NAME = _Pattern(r"(^|/)test_[^/]*\.\w+$|_test\.\w+$|\.spec\.\w+$", re.I)
+
+
+_SNAPSHOT = _Pattern(r"\.snap$|(^|/)__snapshots__/|\.ambr$|\.approved\.\w+$|(^|/)testdata/.*\.golden$|\.golden$")
+_TEST_CODE = _Pattern(r"\.(?:rb|exs?|erl|swift|scala|groovy|clj[sc]?|hs|c|cc|cpp|cxx|m|mm|dart|lua|jl|r|vue|svelte|pl|t|bats|sh|fs|vb|zig|nim|cr|ml)$", re.I)
+_READS_ANSWERS = _Pattern(r"\.(?:py|[cm]?[jt]sx?|rs|go|java|kt|cs|php)$")   # where an edited expectation is compared: see _x_claim
 
 
 def is_noise(p): return base(p) in LOCKS or bool(_NOISE.search(p))
@@ -1306,6 +1325,40 @@ def _rewritten(text, hunk) -> bool:
             if theirs and len(mine & theirs) / min(len(mine), len(theirs)) >= 0.6:
                 return True
     return False
+
+
+def _whole_check(lines: list, i: int, sign: str) -> str:
+    """The check that starts on this line, up to where its brackets close, as one string."""
+    out, depth = "", 0
+    for l in lines[i:i + 40]:
+        if l.sign not in (sign, " "):
+            continue
+        text = _strip_trailing_comment(l.text).strip()
+        bare = _bare_code(text)
+        depth += sum(map(bare.count, "([{")) - sum(map(bare.count, ")]}"))
+        out += (" " if out else "") + text
+        if depth <= 0 or bare.endswith("{") and depth == 1:
+            return out
+    return ""
+
+
+def _laid_out_again(path: str, hunk: list, i: int) -> bool:
+    """Is this very check still in the hunk, only broken over other lines? Python is compared as parsed, so brackets that
+    change nothing do not count and brackets that change the meaning do. Elsewhere only white space may differ."""
+    import ast
+
+    def same_as(text):
+        if path.endswith((".py", ".pyi")):
+            try:
+                return ast.dump(_py_tree(text + (" pass" if text.endswith(":") else "")))
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                return ""
+        parts = re.split(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)""", text)
+        return re.sub(r",(?=[)\]}])", "", "".join(x if n % 2 else re.sub(r"\s+", "", x) for n, x in enumerate(parts)))
+
+    was = same_as(_whole_check(hunk, i, "-"))
+    return bool(was) and any(l.sign == "+" and (_GUARD.match(l.text) or _BARE_CHECK.match(l.text)) and same_as(_whole_check(hunk, n, "+")) == was
+                             for n, l in enumerate(hunk))
 
 
 def _edited_without(ident, text, hunk) -> bool:
@@ -2215,6 +2268,17 @@ _JOINS_WORDS = re.compile(r"\b(?:a|an|the|to|for|of|by|with|that|this|be|are|was
 _LABEL_LINE = re.compile(r"""^\s*(?:-\s+)?["']?(?:name|description|title|summary|comment|help|label|message|reason)["']?\s*:\s""")
 
 
+# `getOAuthClientId`, `loadAuthConfig`, `build_token_url`: these hand back a value about access. None of them refuses anyone.
+_LOOKS_UP = {"get", "fetch", "load", "read", "build", "make", "create", "parse", "resolve", "format"}
+_LOOKED_UP = {"id", "ids", "url", "urls", "uri", "uris", "config", "configs", "configuration", "configurations", "settings", "options", "name", "names",
+              "endpoint", "endpoints", "path", "paths", "label", "labels", "provider", "providers"}
+
+
+def _only_looks_up(name: str) -> bool:
+    ws = words(name)
+    return len(ws) > 2 and ws[0] in _LOOKS_UP and ws[-1] in _LOOKED_UP
+
+
 def _access_names(path: str, text: str) -> list:
     """The names on a line that would be a check there if they are about access, and not only a mention of it."""
     config = bool(_CONFIG_FILE.search(path))
@@ -2237,7 +2301,7 @@ def _access_names(path: str, text: str) -> list:
     out = []
     for m in _IDENT.finditer(code):
         name = m.group(0)
-        if name == "rejectUnauthorized" and re.match(r"\s*:\s*false\b", code[m.end():]):
+        if name == "rejectUnauthorized" and re.match(r"\s*:\s*false\b", code[m.end():]) or _only_looks_up(name):
             continue
         ws = [w for w in words(name) if w not in _AUTHOR]
         if (config or placed or ws[:1] == ["with"] or all(_AUTH_STRONG.match(w) for w in ws) or any(_ASKS_OR_REFUSES.match(w) for w in ws)
@@ -2282,7 +2346,7 @@ def d_removed_checks(c: Change):
                     continue
                 is_auth = (any(_auth_ident(t) for t in _IDENT.findall(_strip_regex_lits(body)))
                            or re.search(r"\b40[13]\b|forbidden|unauthori", _strip_regex_lits(body), re.I))
-                if reappears or _rewritten(l.text, h):
+                if reappears or _rewritten(l.text, h) or _laid_out_again(f.path, h, i):
                     if not (is_auth and _left_behind(c, f, l)):
                         continue
                 elif is_auth and _moved_to_helper(c, f, l) or not is_auth and _went_with_its_code(c, f, h, i):
@@ -2929,6 +2993,14 @@ def d_surface(c: Change):
                             line=new_decl[name].new, evidence=new_decl[name].text, short=f"`{name}`", subjects=(name,)),
                             not _adds_only_optional(before, after)))
                 elif name not in declared():
+                    if f.path.endswith((".py", ".pyi")) and any(re.match(rf"\s+{re.escape(name)}\s*(?::[^=]+)?=(?!=)", x.text) for x in f.lines("+")):
+                        # `Page.width = property(width)` is now `width = property(…)` inside the class. Every `.width` in the
+                        # code still works, so counting the files that say "width" would only frighten.
+                        pending.append(("export-removed", name, dict(
+                            title=f"{noun.capitalize()} moved into a class: `{name}`", file=f.path, line=l.old, evidence=l.text, sign="-",
+                            short=f"`{name}`", subjects=(name,), score=TIER_SCORE["costly"],
+                            why="Code that uses it as an attribute still works. Code that imports it by name does not."), False))
+                        continue
                     pending.append(("export-removed", name, dict(
                         title=f"Removed {noun}: `{name}`", file=f.path, line=l.old, evidence=l.text, sign="-",
                         short=f"`{name}`", subjects=(name,)), True))
@@ -4299,17 +4371,35 @@ def _asserts(path: str, text: str) -> bool:
     return bool(_ASSERT.search(_bare_code(text)))
 
 
+# JUnit and TestNG, xUnit, NUnit and MSTest, PHPUnit: the mark stands above the method, which can be called anything.
+_MARKED_TEST = _Pattern(r"^\s*(?:@(?:\w+\.)*(?:Test|ParameterizedTest|RepeatedTest|TestFactory)\b|#?\[(?:\w+\\)*(?:Fact|Theory|Test|TestCase|TestMethod|DataTestMethod)\b)")
+_MARKED_LANG = _Pattern(r"\.(?:java|kt|cs|php)$")
+_METHOD_NAME = _Pattern(r"(?:\bfun\s+`([^`]+)`|([A-Za-z_]\w*))\s*(?:<[^()]*>)?\(")
+
+
 def _tests_of(path: str, lines: list) -> dict:
     """{test name: its lines}. A test ends where the indentation comes back, which formatters in all of these
     languages keep; a closing bracket at the same level still belongs to it."""
     out, cur, level, attr, rust = {}, None, 0, False, path.endswith(".rs")
     js = bool(re.search(r"\.[cm]?[jt]sx?$", path))
+    marked = bool(_MARKED_LANG.search(path))
     for l in lines:
         t = l.text
         if not t.strip():
             continue
         depth, name = _indent(t), None
-        if rust:
+        if marked and not is_comment(t) and _MARKED_TEST.match(t):
+            attr, cur = True, None
+            t = re.sub(r"^\s*(?:@[\w.]+(?:\([^()]*\))?|#?\[[^\]]*\])\s*", "", t)   # `@Test void adds() {` on one line
+        if marked and attr and t.strip() and not re.match(r"\s*(?:@|#?\[|//|\*|/\*)", t):
+            m = _METHOD_NAME.search(t)
+            name, attr = m and (m.group(1) or m.group(2)), False
+        elif marked and attr:
+            continue
+        elif marked and cur is not None and t.strip() == "{" and depth == level and len(cur) == 1:
+            cur.append(l)   # C# puts the brace on a line of its own
+            continue
+        elif rust:
             if _RUST_TEST_ATTR.match(t):
                 attr = True
             elif attr and not is_comment(t) and not t.lstrip().startswith("#["):
@@ -4742,11 +4832,20 @@ _X_CALLS = {**dict.fromkeys(("equal", "equals", "strictequal", "deepequal", "dee
             "in": "in", "notin": "not in", "contains": "in", "notcontains": "not in", "greater": ">", "greaterequal": ">=",
             "less": "<", "lessequal": "<=", "greaterorequal": ">=", "lessorequal": "<=", "len": "length",
             "true": "true", "ok": "true", "!": "true", "false": "false", "isnone": "== None", "isnotnone": "!= None",
+            "areequal": "==", "arenotequal": "!=", "same": "==", "notsame": "!=", "arrayequals": "==", "iterableequals": "==",
+            "istrue": "true", "isfalse": "false", "isnull": "== None", "isnotnull": "!= None",
+            "stringcontainsstring": "in", "count": "length",
             "nil": "== None", "notnil": "!= None", "null": "== None", "notnull": "!= None"}
 _X_JS = {**dict.fromkeys(("toBe", "toEqual", "toStrictEqual", "toBeCloseTo", "equal", "equals", "eql", "eq"), "=="),
          "toBeNull": "== null", "toBeUndefined": "== undefined", "toBeTruthy": "true", "toBeFalsy": "false", "toBeGreaterThan": ">",
          "toBeGreaterThanOrEqual": ">=", "toBeLessThan": "<", "toBeLessThanOrEqual": "<=", "toContain": "in", "toHaveLength": "length"}
-_X_START = _Pattern(r"\bassert|\bexpect\s*\(|\brequire\.\w+\(|^\s*if\b.*[!=]=")
+# `assertThat(total).isEqualTo(105)` and `total.Should().Be(105)`
+_X_FLUENT = {**dict.fromkeys(("isEqualTo", "isSameAs", "containsExactly", "Be", "BeEquivalentTo", "Equal"), "=="),
+             **dict.fromkeys(("isNotEqualTo", "isNotSameAs", "NotBe"), "!="), **dict.fromkeys(("contains", "Contain"), "in"),
+             **dict.fromkeys(("doesNotContain", "NotContain"), "not in"), **dict.fromkeys(("hasSize", "HaveCount"), "length"),
+             "isGreaterThan": ">", "isLessThan": "<", "BeGreaterThan": ">", "BeLessThan": "<", "isGreaterThanOrEqualTo": ">=",
+             "isLessThanOrEqualTo": "<=", "isTrue": "true", "isFalse": "false", "BeTrue": "true", "BeFalse": "false"}
+_X_START = _Pattern(r"\b[aA]ssert|\.Should\(\)|\bexpect\s*\(|\brequire\.\w+\(|^\s*if\b.*[!=]=")
 _GO_FAILS = _Pattern(r"\bt\.(?:Error|Fatal)")
 
 
@@ -4873,6 +4972,39 @@ def _x_compare(toks: tuple):
     return (op, a, _x_plain(e))
 
 
+def _x_fluent(toks: tuple):
+    """An assertion that reads as a sentence, or None. NUnit's `Assert.That(total, Is.EqualTo(105))` too."""
+    for n, (kind, t) in enumerate(toks[:-1]):
+        if kind != "i" or toks[n + 1] != ("o", "("):
+            continue
+        if t in ("assertThat", "That"):
+            args, k = _x_args(toks, n + 1)
+            if not args:
+                return None
+            if t == "That":
+                if len(args) < 2 or args[1][:3] not in ((("i", "Is"), ("o", "."), ("i", "EqualTo")), (("i", "Is"), ("o", "."), ("i", "Not"))):
+                    return None
+                at = next((i for i, x in enumerate(args[1]) if x == ("i", "EqualTo")), None)
+                want = _x_args(args[1], at + 1)[0] if at is not None and at + 1 < len(args[1]) else None
+                return ("!=" if ("i", "Not") in args[1] else "==", args[0], _x_plain(want[0])) if want else None
+            asked = args[0]
+        elif t == "Should" and n > 1 and toks[n - 1] == ("o", "."):
+            _, k = _x_args(toks, n + 1)
+            asked = toks[:n - 1]
+        else:
+            continue
+        while k + 2 < len(toks) and toks[k] == ("o", ".") and toks[k + 1][0] == "i" and toks[k + 2] == ("o", "("):
+            want, end = _x_args(toks, k + 2)
+            op = _X_FLUENT.get(toks[k + 1][1])
+            if op and want is not None:
+                return (op, asked, _x_plain(sum((x + (("o", ","),) for x in want), ())[:-1]) if want else ())
+            if want is None:
+                return None
+            k = end
+        return None
+    return None
+
+
 def _x_claim(path: str, text: str, following: str):
     """What one assertion says: (operator, what is asked about, the answer), or None when it is not one this reads."""
     toks = _x_tokens(text, path.endswith(".py"))
@@ -4886,6 +5018,9 @@ def _x_claim(path: str, text: str, following: str):
         parts = _x_split(toks[1:-1] if toks[-1] == ("o", "{") else toks[1:], {";"})
         op, a, e = _x_compare(parts[-1])
         return (_X_FLIP[op], sum(parts[:-1:2], ()) + a, e) if op in ("==", "!=") else None
+    marked = bool(_MARKED_LANG.search(path))
+    if marked and re.search(r"\bassertThat\b|\.That\b|\bShould\b", text):
+        return _x_fluent(toks)
     for n, (kind, t) in enumerate(toks):
         if kind != "i":
             continue
@@ -4912,7 +5047,7 @@ def _x_claim(path: str, text: str, following: str):
             elif op == "==":
                 op, _, e = _x_compare((("i", "x"), ("o", "=="), *e)) if e else (op, (), e)
             return (_X_FLIP.get(op, "not " + op) if flip else op, args[0], e)
-        m = re.match(r"(?:debug_)?assert_?(.*)$", t)
+        m = re.match(r"(?:debug_)?[aA]ssert_?(.*)$" if marked else r"(?:debug_)?assert_?(.*)$", t)
         if not m and t != "require":
             continue
         name, k = m.group(1) if m else "", n + 1
@@ -5072,6 +5207,45 @@ def _x_say(toks: tuple) -> str:
     return out
 
 
+_ANSWER_COLUMN = re.compile(r"(?:expected|expect|want|wanted|result|output|answer|exp)(?:_\w+)?$|\w+_(?:expected|want|result|output)$")
+
+
+def _table_answers(lines: list) -> dict:
+    """{(test, what goes in): (answer, line)} for the rows of `@pytest.mark.parametrize` whose table names the answer."""
+    import ast
+    out, twice = {}, set()
+    try:
+        tree = _py_tree("\n".join(l.text for l in lines))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return out
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not fn.name.startswith("test"):
+            continue
+        for d in fn.decorator_list:
+            if not (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "parametrize" and len(d.args) >= 2
+                    and isinstance(d.args[1], (ast.List, ast.Tuple))):
+                continue
+            names = d.args[0]
+            names = ([x.strip() for x in names.value.split(",")] if isinstance(names, ast.Constant) and isinstance(names.value, str) else
+                     [getattr(x, "value", "") for x in names.elts] if isinstance(names, (ast.List, ast.Tuple)) else [])
+            answers = [n for n, name in enumerate(names) if isinstance(name, str) and _ANSWER_COLUMN.match(name)]
+            if len(answers) != 1 or len(names) < 2:
+                continue
+            for row in d.args[1].elts:
+                if isinstance(row, ast.Call) and isinstance(row.func, ast.Attribute) and row.func.attr == "param":
+                    cells = row.args
+                else:
+                    cells = row.elts if isinstance(row, (ast.Tuple, ast.List)) else []
+                if len(cells) != len(names) or any(isinstance(x, ast.Starred) for x in cells):
+                    continue
+                at = answers[0]
+                say = lambda x: re.sub(r"\s+", " ", ast.unparse(x))
+                key = (fn.name, ", ".join(say(x) for n, x in enumerate(cells) if n != at))
+                twice |= {key} & set(out)
+                out[key] = (say(cells[at]), lines[cells[at].lineno - 1], ast.dump(cells[at]))
+    return {k: v for k, v in out.items() if k not in twice}
+
+
 def _rewrites(c: Change) -> list:
     """Every expected result edited in a test that existed before: its file, test, line, and the answer before and now."""
     if c.rewritten is not None:
@@ -5091,7 +5265,15 @@ def _rewrites(c: Change) -> list:
         return names[0]
 
     for f in files:
-        was, now = _tests_of(f.path, _side(c, f, "-")), _tests_of(f.path, _side(c, f, "+"))
+        sides = _side(c, f, "-"), _side(c, f, "+")
+        if f.path.endswith(".py") and any("parametrize" in l.text for l in sides[1]):
+            before, after = map(_table_answers, sides)
+            for (test, given), (now_, line, tree) in after.items():
+                was_, prev, old_tree = before.get((test, given), (now_, line, tree))
+                if tree != old_tree and line.sign == "+" and prev.sign == "-":
+                    out.append({"file": f.path, "test": test, "line": line, "previous": prev.text, "call": f"{test}[{given}]", "calls": set(),
+                                "names": {test}, "was": was_, "now": now_})
+        was, now = _tests_of(f.path, sides[0]), _tests_of(f.path, sides[1])
         pairs = [(n, n) for n in was if n in now]
         pairs += [(a, b) for a in was if a not in now for b in now if b not in was]
         used, read = set(), {}
@@ -5332,7 +5514,7 @@ def d_files(c: Change):
         if (f.status == "deleted" and is_app_code(p) and not _MIGRATION.search(p) and not _FILE_ROUTE.search(p)
                 and not _CI.search(p)):   # a deleted workflow is reported once, by d_ci
             subj = (p, base(p), base(p).split(".")[0])
-            if re.search(r"(?i)auth|permission|polic(y|ies)|acl|rbac", p):
+            if re.search(r"(?i)auth|permission|polic(y|ies)|acl|rbac", p) and not _only_looks_up(base(p).split(".")[0]):
                 yield Finding("auth-removed", f"Deleted file: {p}", p, 1, sign="-", short=base(p), subjects=subj)
             elif re.search(r"(?i)validat|sanitiz|guard|middleware", p):
                 yield Finding("validation-removed", f"Deleted file: {p}", p, 1, sign="-", short=base(p), subjects=subj)
@@ -5741,6 +5923,9 @@ _HOOK_EVENT_NAMES = {
 }
 
 
+_MARKS_OUR_HOOK = re.compile(r"--(?:claude|agent)-hook\b")
+
+
 def _hook_entries(obj) -> dict:
     """Return {(event_name, command_str): (enabled_bool, matcher_str, if_str)} for Claude, Codex and Antigravity."""
     out = {}
@@ -5776,6 +5961,29 @@ def _hook_entries(obj) -> dict:
                         prev = out.get(key)
                         out[key] = (h_on or (prev[0] if prev else False), m_str, h_if)
     return out
+
+
+# The command `init` writes into an agent's settings: a Python, the pinned copy, its hash, and which agent it is for.
+# Nothing in it may be something the shell would run: `"/x/$(curl … | sh)/unasked/pinned/…"` is not ours.
+_OUR_HOOK_CMD = re.compile(
+    r'"([^"$`\n]+)" "([^"$`\n]+/unasked/pinned/tookliberties-[^"$`/\n]+)" --pinned-sha256 ([0-9a-f]{64})'
+    r"(?: --receipts-path (?:'[^'\n]*'|[\w@%+=:,./-]+))? (--claude-hook|--agent-hook (?:codex|antigravity))( --warn)?")
+
+
+def _our_hook(event: str, cmd: str):
+    """(which agent, only warns, trusted) for a hook command exactly as `init` writes it, or None for anything else.
+    Trusted: it runs this very scanner, under the Python this machine would use. Only that can pass without a word."""
+    m = _OUR_HOOK_CMD.search(cmd)
+    if not m or m.end() != len(cmd):
+        return None
+    if m.group(0) != cmd and not (event == "PreToolUse" and cmd == _fast_path(m.group(0), "antigravity" in m.group(4))):
+        return None
+    import hashlib
+    try:
+        same = m.group(3) == scanner()["sha256"] == hashlib.sha256(Path(m.group(2)).read_bytes()).hexdigest()
+    except OSError:
+        same = False
+    return m.group(4), bool(m.group(5)), same and m.group(1) == _lasting_python()
 
 
 def _unpinned_mcp_pkg(cmd: str, args: list) -> str:
@@ -5898,6 +6106,20 @@ def d_agent_surface(c: Change):
                                   hit_l.new if hit_l else 1, hit_l.text if hit_l else '"disableAllHooks": true', short="hooks disabled")
                 for (ev, cmd), (was_on, old_m, old_if) in old_h.items():
                     new_entry = new_h.get((ev, cmd))
+                    if was_on and not new_entry and _MARKS_OUR_HOOK.search(cmd):
+                        # `init` ran again: the same hook, now running another version, or switched between warning and
+                        # blocking. A hook that is only like ours, or that covers fewer tools, is still one that went.
+                        moved = next((ours for (e2, cmd2), (on2, m2, if2) in new_h.items() if e2 == ev and on2 and not if2
+                                      and (m2 == old_m or m2 in (_PRETOOL_MATCHER, _AGY_PRETOOL_MATCHER))
+                                      and (ours := _our_hook(ev, cmd2)) and ours[0].split()[0] in cmd), None)
+                        if moved:
+                            softer = moved[1] and not re.search(r" --warn$", cmd)
+                            if softer or not moved[2]:
+                                hit_l = at(1, "--pinned-sha256", first_p)
+                                yield Finding("agent-config", f"Tookliberties `{ev}` hook " + ("now only warns" if softer else "runs another copy")
+                                              + f" in {p}", p, hit_l.new if hit_l else 1, hit_l.text if hit_l else f'"{ev}"',
+                                              short=f"`{ev}` hook changed", subjects=(p, base(p), ev))
+                            continue
                     if was_on and (not new_entry or not new_entry[0]):
                         hit_l = at(1, "enabled", first_p)
                         yield Finding("agent-poisoned", f"Agent `{ev}` hook disabled or removed in {p}", p,
@@ -8702,6 +8924,12 @@ def _load_ratified(root: str) -> dict:
     return {str(k).lower(): str(v) for k, v in rat.items()} if isinstance(rat, dict) else {}
 
 
+def _goes_with(x, others: list) -> list:
+    """The rewritten expectation that "the result and its test changed together" already shows, with both answers."""
+    t = (x.example or {}).get("test") if x.kind == "result-and-test-changed" else None
+    return [y for y in others if t and y.kind == "test-expectation" and (y.file, y.line) == (t["file"], t["line"]) and not y.ambiguous]
+
+
 def approve_decisions(root: str, rows: list, pending: list, selectors: list, reason: str = "") -> str:
     if not root:
         raise Fail("cannot write .unasked-approved without a repository (use a git worktree)")
@@ -8725,6 +8953,7 @@ def approve_decisions(root: str, rows: list, pending: list, selectors: list, rea
         chosen.extend(rows[r - 1])
     if any(x.ambiguous for x in chosen):
         raise Fail("ambiguous repeated finding; separate the changes and rescan before approving")
+    chosen += [y for x in list(chosen) for y in _goes_with(x, [z for row in rows for z in row])]
     chosen = list({x.fid: x for x in chosen}.values())
     refused = [x for x in chosen if x.kind in _NEVER_ASKED]
     chosen = [x for x in chosen if x.kind not in _NEVER_ASKED]
@@ -9411,6 +9640,85 @@ def uninstall_skills(home: Path | None = None) -> str:
     return ("\n".join(["uninstalled tookliberties agent skills:", *removed]) if removed else "nothing to uninstall") + "\n"
 
 
+def _without_our_hooks(groups: list, marker: str) -> list:
+    """An agent's hook groups without this tool's commands. A group that held nothing else goes; the rest is untouched."""
+    kept = []
+    for g in groups:
+        if isinstance(g, dict) and marker in str(g.get("command", "")):
+            continue
+        if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+            left = [h for h in g["hooks"] if not (isinstance(h, dict) and marker in str(h.get("command", "")))]
+            if len(left) != len(g["hooks"]):
+                if not left:
+                    continue
+                g = {**g, "hooks": left}
+        kept.append(g)
+    return kept
+
+
+def uninstall_hooks(root: str) -> str:
+    """Take this tool's hooks out of this repository. Hooks, settings and files that somebody else wrote stay as they are."""
+    out = []
+    for label, path, marker in _hook_places(root):
+        try:
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        except (OSError, ValueError) as err:
+            out.append(f"  ! {label}: could not read {path} ({err})")
+            continue
+        if marker not in text:
+            continue
+        if label in ("pre-commit", "pre-push"):
+            try:
+                _check_hook_destination(root, label, marker)   # refuses a hook that is not the three lines this tool writes
+                path.unlink()
+            except (Fail, OSError) as err:
+                out.append(f"  ! {label}: left as it is ({err})")
+                continue
+            out.append(f"  removed {path}")
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            out.append(f"  ! {label}: {path} is not a JSON object, so it was left as it is")
+            continue
+        if isinstance(data.get("unasked"), dict) and marker in json.dumps(data["unasked"]):
+            del data["unasked"]
+        if isinstance(data.get("hooks"), dict):
+            for event, groups in list(data["hooks"].items()):
+                left = _without_our_hooks(groups, marker) if isinstance(groups, list) else groups
+                if groups and not left:
+                    del data["hooks"][event]
+                else:
+                    data["hooks"][event] = left
+            if not data["hooks"]:
+                del data["hooks"]
+        try:
+            if data:
+                path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            else:
+                path.unlink()
+                if not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+        except OSError as err:
+            out.append(f"  ! {label}: could not change {path} ({err})")
+            continue
+        out.append(f"  removed the {label} hooks from {path}")
+    return "\n".join([f"tookliberties hooks in {root}:", *out]) + "\n" if out else ""
+
+
+def run_uninstall() -> str:
+    """The way back from `init`: the hooks of this repository, then the agent skill."""
+    try:
+        hooks = uninstall_hooks(git("rev-parse", "--show-toplevel").strip())
+        elsewhere = "other repositories keep their hooks: run `tookliberties uninstall` inside each one\n"
+    except Fail:
+        hooks, elsewhere = "", "not inside a git repository, so no hooks were removed: run `tookliberties uninstall` inside each one\n"
+    skills = uninstall_skills()
+    return hooks + (skills if skills != "nothing to uninstall\n" or not hooks else "") + elsewhere
+
+
 _PRETOOL_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit|apply_patch|exec_command|shell|run_command|write_file|edit_file"
 _AGY_PRETOOL_MATCHER = "run_command|write_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|Bash|Write|Edit|MultiEdit"
 
@@ -9622,7 +9930,7 @@ def run_init(ledger: str = "", warn: bool = False) -> str:
         if now:
             out.append(f"  ! blocking until now, and only warning from here on: {', '.join(now)}")
         out.append("when you trust it, run `tookliberties init` to have them stop what is hard or impossible to undo")
-    out.append("undo: `tookliberties --uninstall-setup` removes the skill; the hooks are in the files named above")
+    out.append("undo: `tookliberties uninstall` removes these hooks and the skill")
     return "\n".join(out) + "\n"
 
 
@@ -11472,10 +11780,10 @@ def _own_branch_with_lease(sub_args: list, args: list, env_vars, units: list, ro
 _ONLY_NAMES_IT = {"grep", "egrep", "fgrep", "rg", "echo", "printf", "ls", "cat", "head", "tail", "wc", "git", "gh", "cd", "mkdir", "diff", "stat", "file"}
 
 
-def _runs_init(tokens: list, is_self) -> bool:
-    """Is `init` the argument this tool is started with? Not when it is the words of an option, as in --ask init."""
+def _runs_init(tokens: list, is_self, word: str = "init") -> bool:
+    """Is `init` (or another such word) the argument this tool is started with? Not when it is the words of an option, as in --ask init."""
     at = next((n for n, a in enumerate(tokens) if is_self(a)), len(tokens))
-    return any(a == "init" and tokens[n - 1] not in ("--ask", "--reason") for n, a in enumerate(tokens) if n > at)
+    return any(a == word and tokens[n - 1] not in ("--ask", "--reason") for n, a in enumerate(tokens) if n > at)
 
 
 def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
@@ -11547,6 +11855,8 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             if runs_self and plow not in _ONLY_NAMES_IT and _runs_init(all_toks, is_self):
                 return ("tookliberties PreToolUse: agents may not run `tookliberties init`; it installs hooks and chooses the scanner "
                         "they run. Ask the user to run it.")
+            if runs_self and plow not in _ONLY_NAMES_IT and ("--uninstall-setup" in args or _runs_init(all_toks, is_self, "uninstall")):
+                return "tookliberties PreToolUse: agents may not run `tookliberties uninstall`; it takes the hooks out. Ask the user to run it."
 
             if any(a.split("=", 1)[0] in _AGENT_BYPASS_FLAGS for a in all_toks):
                 return "tookliberties PreToolUse: agent permission and sandbox bypass flags are blocked."
@@ -12372,17 +12682,18 @@ _VERDICTS = {   # verdict: (what to do, in a word, and in a sentence)
     "block": ("block", "Settle every item marked block before you finish: put it back, or ask the user."),
     "disclose": ("disclose", "Name every item marked disclose in your final summary."),
     "clear": ("silent", "Nothing to do."),
+    "limited": ("disclose", "Nothing was found, and some of this change could not be compared: {}. Say so in your final summary."),
     "incomplete": ("review_required", "This change was not fully checked, so the result is not a pass. Not checked: {}. "
                                       "Fix the cause and scan again, or tell the user what was not checked."),
 }
 
 
-def verdict_of(findings: list, missing=()) -> str:
+def verdict_of(findings: list, missing=(), unread=()) -> str:
     """One word for the whole scan. What was not read cannot be clear, whatever the rest looks like."""
     if missing:
         return "incomplete"
     actions = {_ACTIONS_BY_TIER[tier(x.score)[0]] for x in findings}
-    return "block" if "block" in actions else "disclose" if "disclose" in actions else "clear"
+    return "block" if "block" in actions else "disclose" if "disclose" in actions else "limited" if unread else "clear"
 
 
 def _what_was_missed(missing) -> str:
@@ -12390,13 +12701,15 @@ def _what_was_missed(missing) -> str:
     return "; ".join(said[:5]) + (f"; and {len(said) - 5} more" if len(said) > 5 else "")
 
 
-def agent_directive(findings: list, label: str, skipped=(), limit: int = 0) -> dict:
+def agent_directive(findings: list, label: str, skipped=(), limit: int = 0, unread=()) -> dict:
     """What an agent should do about each finding. The action follows from the tier and nothing else."""
     items = [_directive_item(x) for row in rows_of(findings) for x in row]
     items.sort(key=lambda i: ("block", "disclose", "silent").index(i["action"]))
     counts = {a: sum(i["action"] == a for i in items) for a in ("block", "disclose", "silent")}
-    verdict = verdict_of(findings, skipped)
+    verdict = verdict_of(findings, skipped, unread)
     action, hint = _VERDICTS[verdict]
+    if verdict == "limited":
+        hint = hint.format(_what_was_missed(unread))
     if skipped:
         hint = hint.format(_what_was_missed(skipped))
         for i in items:
@@ -12404,7 +12717,7 @@ def agent_directive(findings: list, label: str, skipped=(), limit: int = 0) -> d
                 i["remediation_hint"] = "Easy to undo. The scan itself still needs a look."
     out = {"schema": DIRECTIVE_SCHEMA, "verdict": verdict, "action": action, "remediation_hint": hint,
            "counts": counts, "change": label, "scanner": {"version": VERSION, "sha256": scanner()["sha256"]},
-           "complete": not skipped, "skipped": list(skipped)}
+           "complete": not skipped, "skipped": list(skipped), "unread": list(unread)}
     if limit and len(items) > limit:
         out["omitted"] = len(items) - limit
         items = items[:limit]
@@ -12551,7 +12864,8 @@ def blocked_hint(r: dict, args, floor: int) -> str:
             out.append("    Run inside the repository the diff came from after checking the IDs.")
         # The ask and session can change row numbers. Never echo private ask text
         # or reselect by rank when the reviewer runs this command later.
-        ids = list(dict.fromkeys("id:" + x.fid for x in approvable))
+        told = {y.fid for x in approvable for y in _goes_with(x, approvable)}
+        ids = list(dict.fromkeys("id:" + x.fid for x in approvable if x.fid not in told))
         cmd = [*_approve_command(args, ids), "--reason", "why it is intended"]
         out.append("    " + shlex.join(cmd))
         out.append("  An agent should not approve its own change: name the decision in its reply and leave approving to a person.")
@@ -12601,6 +12915,11 @@ def render(r: dict, args, color: bool) -> str:
         out.append(paint("1;33", _COVERAGE_WARNING))
     for item in r["change"].skipped:
         out.append(f"skipped  {item['path']!r} ({item['reason']})")
+    unread = r["change"].unread()
+    for item in unread[:3]:
+        out.append(paint("1;33", f"not read  {clip(item['path'], width - 12)}") + f" ({item['reason']})")
+    if len(unread) > 3:
+        out.append(f"not read  and {len(unread) - 3} more like these; --json lists them")
     out.append(paint("2", f"change   {r['change'].label} · {files} file{'s' * (files != 1)} · +{plus:,} −{minus:,}"))
     out.append(paint("2", f"scanner  {scanner_stamp()}"))
     if r["ask"]:
@@ -13111,7 +13430,7 @@ def run_recent(n: int, top: int, as_js: bool, asked: bool = False) -> str:
 
     plural = lambda k, word: f"{k} {word}{'' if k == 1 else 's'}"
     width = max(60, min(shutil.get_terminal_size((100, 24)).columns, 110))
-    out = [f"scanned {plural(len(got), 'commit')} in {took:.1f}s · {plural(len(found), 'commit')} with decisions to check · {clean} clean"
+    out = [f"scanned {plural(len(got), 'commit')} in {took:.1f}s · {plural(len(found), 'commit')} with decisions to check · {clean} with nothing hard to undo"
            + (f" · {len(partial)} not fully read" if partial else "")]
     if asked:
         out += _wrap("note: " + note, width)
@@ -13155,9 +13474,10 @@ def as_json(r: dict) -> str:
                 "left_out": r["ask"].left_out} if r["ask"] else None,
         "deep": r["deep"],
         "coverage_warning": None if rows else _COVERAGE_WARNING,
-        "verdict": verdict_of(r["unasked"], r["change"].missing()),
+        "verdict": verdict_of(r["unasked"], r["change"].missing(), r["change"].unread()),
         "complete": not r["change"].missing(),
         "skipped": r["change"].missing(),
+        "unread": r["change"].unread(),
         "decisions": [x.as_dict(i) for i, items in enumerate(rows, 1) for x in items],
         "asked": [x.as_dict() for x in r["asked"]],
         "approved": [x.as_dict() for x in r.get("approved", [])],
@@ -13168,9 +13488,32 @@ def as_json(r: dict) -> str:
 
 # ─────────────────────────────────────────────────────────────────────────────
 
+_SHORT_HELP = """tookliberties: what a change did that nobody asked for, hardest to undo first.
+
+  tookliberties                    check your uncommitted changes, or the last commit
+  tookliberties main               check everything since this branch left main
+  tookliberties --recent 30        see what your last 30 commits hid. Installs nothing.
+  tookliberties init --warn        check every commit and agent session here, and only show what it finds
+  tookliberties init               the same, and stop what is hard to undo
+  tookliberties uninstall          take all of that out again
+
+It finds your request in local Claude Code, Codex and Antigravity sessions. To give it yourself:
+
+  tookliberties --ask "Fix the login timeout without changing authentication"
+
+Your code stays on your machine, unless you pass --deep.
+Every option: tookliberties --help-all
+"""
+
+
+class _ShortHelp(argparse.Action):
+    def __call__(self, parser, *_):
+        parser.exit(message=_SHORT_HELP)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        prog="tookliberties", formatter_class=argparse.RawDescriptionHelpFormatter,
+        prog="tookliberties", add_help=False, formatter_class=argparse.RawDescriptionHelpFormatter,
         description="The decisions in a change that nobody asked for, hardest to undo first.",
         epilog="examples:\n"
                "  tookliberties                       uncommitted changes (the last commit if the tree is clean)\n"
@@ -13181,8 +13524,11 @@ def main(argv=None) -> int:
                "  tookliberties --ask \"add CSV export to the reports page\" --deep\n"
                "  tookliberties --approve 1 --reason \"backfilled in #412\"\n"
                "  tookliberties init                  set up the skill and, inside a repository, its agent and git hooks\n"
-               "  tookliberties init --warn           the same hooks, but they only show what they find")
-    ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin; 'init' sets up the skill and hooks")
+               "  tookliberties init --warn           the same hooks, but they only show what they find\n"
+               "  tookliberties uninstall             take the hooks out of this repository, and the skill off this machine")
+    ap.add_argument("-h", "--help", action=_ShortHelp, nargs=0, help="show the few commands that most people need")
+    ap.add_argument("--help-all", action="help", help="show this list of every option")
+    ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin; 'init' sets up the skill and hooks, 'uninstall' removes them")
     ap.add_argument("--ask", action="append", default=[], metavar="TEXT", help="what was asked for (repeatable)")
     ap.add_argument("--ask-file", metavar="PATH", help="read the ask from a file")
     ap.add_argument("--ask-by-author", action="store_true",
@@ -13219,7 +13565,7 @@ def main(argv=None) -> int:
                     help="approve whole rows by rank or individual findings by exact id:ID")
     ap.add_argument("--reason", default="", metavar="TEXT", help="note saved alongside --approve")
     ap.add_argument("--setup", action="store_true", help="install the tookliberties SKILL.md into detected coding agents")
-    ap.add_argument("--uninstall-setup", action="store_true", help="remove agent skill links installed by --setup")
+    ap.add_argument("--uninstall-setup", action="store_true", help="the same as `tookliberties uninstall`: remove this repository's hooks and the agent skill")
     ap.add_argument("--install-hook", choices=["claude", "codex", "antigravity", "pre-commit", "pre-push", "github", "all"], metavar="KIND",
                     help="install repo hooks or CI workflow (claude|codex|antigravity|pre-commit|pre-push|github|all)")
     ap.add_argument("--warn", action="store_true",
@@ -13298,8 +13644,8 @@ def main(argv=None) -> int:
         if args.setup:
             sys.stdout.write(setup_skills())
             return 0
-        if args.uninstall_setup:
-            sys.stdout.write(uninstall_skills())
+        if args.uninstall_setup or args.rev == "uninstall":   # a branch of that name is refs/heads/uninstall
+            sys.stdout.write(run_uninstall())
             return 0
         if args.install_hook:
             sys.stdout.write(install_hook(args.install_hook, args.replace_workflow, ledger))
@@ -13426,12 +13772,19 @@ def main(argv=None) -> int:
     if args.json:
         sys.stdout.write(as_json(result))
     elif args.format == "agent-json":
-        sys.stdout.write(directive_text(agent_directive(result["unasked"] + result["self_approved"], change.label, change.missing())))
+        sys.stdout.write(directive_text(agent_directive(result["unasked"] + result["self_approved"], change.label, change.missing(),
+                                                        unread=change.unread())))
     elif args.format == "pr-markdown":
         sys.stdout.write(pr_markdown(result, root, args.rev or "", args.comment_on or "costly"))
     else:
         color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
-        sys.stdout.write(render(result, args, color))
+        nothing = not (change.skipped or notes or result["approved"] or [x for x in result["unasked"] + result["asked"] if tier(x.score)[0] != "easy"])
+        if args.receipt_source in ("pre-commit", "pre-push") and nothing:   # a git hook, on every ordinary commit and push
+            n, unread = change.stats[0], change.unread()
+            sys.stdout.write(f"tookliberties: nothing costly to undo found in {n} file{'s' * (n != 1)}"
+                             + (f"; not read: {clip(', '.join(x['path'] for x in unread), 120)}" if unread else "") + "\n")
+        else:
+            sys.stdout.write(render(result, args, color))
     if change.skipped:
         sys.stderr.write(f"tookliberties: incomplete scan, not checked: {_what_was_missed(change.skipped)}\n")
         return 0 if args.warn else 2
