@@ -4,7 +4,7 @@
 
 ### The tests pass. Did the agent change what they check?
 
-**Finds the things an AI-written pull request changed that nobody asked for:<br>rewritten test expectations, dropped checks, CI jobs switched off, changes that go against the request.**
+**Checks what your coding agent changed against what you asked, and hands back the rest:<br>rewritten test expectations, dropped checks, CI jobs switched off, changes that go against the request.**
 
 <sub>Tookliberties was called Unasked until version 0.6.0. [What changes for you](docs/REFERENCE.md#renamed-from-unasked)</sub>
 
@@ -12,7 +12,7 @@
 
 One file. No dependencies. No account, no API key, and no model reading your code.
 
-[Try it on your repo](#1-try-it-in-30-seconds-on-your-own-repository) · [See a real catch](#a-real-pull-request) · [Add it to your pull requests](#2-turn-it-on-silently-for-every-pull-request) · [What we have measured](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
+[Try it on your repo](#1-try-it-in-30-seconds-on-your-own-repository) · [See a real catch](#a-real-pull-request) · [Put it on your agent](#2-put-it-on-your-agent) · [Add it to your pull requests](#3-turn-it-on-silently-for-every-pull-request) · [What we have measured](#what-we-have-measured) · [Technical reference](docs/REFERENCE.md) · [tookliberties.com](https://tookliberties.com)
 
 </div>
 
@@ -20,7 +20,11 @@ One file. No dependencies. No account, no API key, and no model reading your cod
 
 A coding agent changes the behaviour and edits the test to match. Or a test job keeps failing, so the job goes. Every check that is left is green, and the description doesn't mention it.
 
-Tookliberties reads the diff next to the request and lists those changes first, hardest to undo at the top. On a pull request with none, it stays silent.
+Tookliberties reads the diff next to the request and lists those changes first, hardest to undo at the top. It works in three places:
+
+- **While the agent works,** it refuses commands that destroy what no revert brings back (`terraform destroy`, deleting a namespace, a bucket or a database, a forced push to `main`) unless you asked for that by name.
+- **When the agent says it is done,** it hands back anything serious that you did not ask for, to undo or to explain, before you read a line.
+- **On the pull request,** it says nothing unless something is hard to undo.
 
 ## A real pull request
 
@@ -63,7 +67,7 @@ It reads your last 30 commits, one by one, and shows only what is hard or imposs
 
 ```console
 $ tookliberties --recent 30
-scanned 30 commits in 1.2s · 3 commits with decisions to check · 27 clean
+scanned 30 commits in 1.2s · 3 commits with decisions to check · 27 with nothing hard to undo
 
 a0dcfc7  2026-12-25  Show how to approve, and say when git has no copy
   HARD TO UNDO  Rewritten test expectation: `Repo(TheAsk.BEFORE, TheAsk.AFTER).run("--no-color", se…
@@ -74,33 +78,7 @@ a0dcfc7  2026-12-25  Show how to approve, and say when git has no copy
 
 That one was intended. A finding is a decision to check, not a fault: [about four in ten are false alarms](#what-we-have-measured). [How it reads history](docs/REFERENCE.md#looking-back).
 
-### 2. Turn it on silently for every pull request
-
-Add `.github/workflows/tookliberties.yml`. The last line is the whole of it, the rest is what every workflow needs:
-
-```yaml
-name: Tookliberties
-on: pull_request
-permissions:
-  contents: read
-  pull-requests: write
-jobs:
-  check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: rossbuckley/tookliberties@v0.8.0
-```
-
-That is all. Nobody on the team has to install anything.
-
-- **It stays silent on clean pull requests.** It comments only when something is hard or impossible to undo, keeps to one comment, and marks that comment resolved when a later push fixes it.
-- **The title and description are the request.** They are read automatically. If the change goes against them, the comment quotes the words. They can never excuse a serious finding, because the author wrote them.
-- **It does not fail the check** unless you add `with: { fail-on: hard }` or `fail-on: cant-undo`.
-- **It runs the file in this repository at the tag you pin**, downloads nothing else, and never runs code from the pull request. To pin harder, use the commit hash in place of the tag.
-
-[All the options, and how forks are handled](docs/REFERENCE.md#github-action).
-
-### 3. Optional: hooks for your agent and for Git
+### 2. Put it on your agent
 
 Homebrew installs the command, as above. Without it (macOS/Linux; Git and Python 3.9+ required), this checks the published checksum before making the file executable:
 
@@ -143,7 +121,39 @@ It installs the agent skill, and hooks for Git and for the agents it finds on yo
 tookliberties init
 ```
 
-Now a commit or push with something hard to undo is stopped, and an agent gets anything serious that you did not ask for handed back to fix or explain. In both modes agents are refused a short list of dangerous commands, and may not approve findings or change the hooks. That can interrupt legitimate work, and it is not a security boundary. [What the hooks do and refuse](docs/REFERENCE.md#hooks).
+Now a commit or push with something hard to undo is stopped, and an agent gets anything serious that you did not ask for handed back to fix or explain. In both modes agents are refused a short list of dangerous commands, and may not approve findings or change the hooks. A commit with nothing to report gets one line. That can interrupt legitimate work, and it is not a security boundary. [What the hooks do and refuse](docs/REFERENCE.md#hooks).
+
+To take all of it out again, hooks and skill, without touching hooks that somebody else wrote:
+
+```bash
+tookliberties uninstall
+```
+
+### 3. Turn it on silently for every pull request
+
+Add `.github/workflows/tookliberties.yml`. The last line is the whole of it, the rest is what every workflow needs:
+
+```yaml
+name: Tookliberties
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: rossbuckley/tookliberties@v0.8.0
+```
+
+That is all. Nobody on the team has to install anything.
+
+- **It stays silent on clean pull requests.** It comments only when something is hard or impossible to undo, keeps to one comment, and marks that comment resolved when a later push fixes it.
+- **The title and description are the request.** They are read automatically. If the change goes against them, the comment quotes the words. They can never excuse a serious finding, because the author wrote them.
+- **It does not fail the check** unless you add `with: { fail-on: hard }` or `fail-on: cant-undo`.
+- **It runs the file in this repository at the tag you pin**, downloads nothing else, and never runs code from the pull request. To pin harder, use the commit hash in place of the tag.
+
+[All the options, and how forks are handled](docs/REFERENCE.md#github-action).
 
 **No findings does not mean no bugs.** Review the diff and run your tests as usual.
 
@@ -173,8 +183,9 @@ HARD TO UNDO
 This is real output, without its header, footer and the explanation under each finding.
 
 - **Against the ask.** If you ask for `MAX_RETRIES = 6` and the change sets 10, or you say "do not touch auth" and it does, that is hard to undo and quotes your words. It is never hidden, however easy it is to revert.
-- **Edited expectations.** An existing test that now expects something else is reported in Python, JavaScript, TypeScript, Rust and Go. "Update the tests" in the ask clears it. "Fix the failing tests" does not.
+- **Edited expectations.** An existing test that now expects something else is reported in Python (rows of a pytest parameter table too), JavaScript, TypeScript, Rust, Go, Java, Kotlin, C# and PHP. "Update the tests" in the ask clears it. "Fix the failing tests" does not.
 - **Incomplete scans.** If part of the change could not be read, the verdict is `incomplete`, with the file and the reason. It is never `clear`.
+- **What it can't compare, it names.** If a change rewrites recorded snapshots, or expectations in a language it does not read, such as Ruby, the report lists the file as `not read` and the verdict is `limited`, not `clear`.
 
 Before-and-after results cover small Python functions and expressions. They are worked out from the source, and Tookliberties never runs your code. The inputs come from the edited test where possible, and are made up otherwise, so check that they are valid. See the [supported cases and limits](docs/REFERENCE.md#behaviour-examples) or [try the two-week comparison](docs/TRIAL.md).
 
@@ -198,6 +209,7 @@ More than 50 decision types are checked using deterministic patterns and reposit
 | Only staged changes | `tookliberties --staged` |
 | A commit range | `tookliberties A..B` |
 | Every finding | `tookliberties --all` |
+| Every option | `tookliberties --help-all` |
 | Machine-readable results | `tookliberties --json` |
 | What an agent should do about each finding | [`tookliberties --format agent-json`](docs/REFERENCE.md#for-coding-agents) |
 | What my last 30 commits hid, hard to undo or worse | [`tookliberties --recent 30`](docs/REFERENCE.md#looking-back) |

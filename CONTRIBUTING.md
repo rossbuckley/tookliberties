@@ -5,10 +5,11 @@ Thanks for looking. tookliberties is one file, `tookliberties`, Python 3.9+ stan
 ## Run the tests
 
 ```
-python3 -m unittest discover -s tests
+python3 tests/run.py                          # all of them, on every core: a few minutes
+python3 tests/run.py test_trust test_init     # some of them
 ```
 
-Each test builds a throwaway git repo, makes a change and runs the real command, so the suite takes a minute or two.
+Each test builds a throwaway git repo, makes a change and runs the real command. `python3 -m unittest discover -s tests` runs the same tests one after another, which takes over ten minutes.
 
 ## A false alarm, or a decision it missed
 
