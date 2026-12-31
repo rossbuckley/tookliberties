@@ -11265,6 +11265,209 @@ def _program_given(prog: str, args: list) -> bool:
     return False
 
 
+# What an agent can destroy from a shell that no revert brings back: (what is lost, the kind of thing in the user's words).
+_AWS_DESTROYS = re.compile(
+    r"(?:delete-(?:db-(?:instance|cluster|snapshot|cluster-snapshot)|table|backup|bucket|objects|stack|stack-set|cluster|nodegroup|"
+    r"file-system|volume|snapshot|repository|user-pool|hosted-zone|vpc|secret|global-table|domain|elasticsearch-domain|function|"
+    r"cache-cluster|replication-group|stream|log-group)|terminate-(?:instances|environment|job-flows)|schedule-key-deletion|purge-queue)$")
+_GCLOUD_THINGS = {"projects", "instances", "databases", "clusters", "buckets", "disks", "snapshots", "backups", "services", "secrets", "topics",
+                  "tables", "datasets", "keys", "repositories", "volumes"}
+_KUBE_LASTING = re.compile(r"(?:namespaces?|ns|persistentvolumeclaims?|pvcs?|persistentvolumes?|pvs?|customresourcedefinitions?|crds?|"
+                           r"statefulsets?|sts|nodes?)$")
+_LOSS_WORDS = (r"\b(?:destroy(?:s|ed|ing)?|delet(?:e[sd]?|ing)|remov(?:e[sd]?|ing)|tear(?:ing)?[ \t]+down|take[ \t]+down|wip(?:e[sd]?|ing)|"
+               r"eras(?:e[sd]?|ing)|empty(?:ing)?|terminat(?:e[sd]?|ing)|uninstall(?:ing)?|drop(?:s|ping)?|purg(?:e[sd]?|ing)|reset(?:s|ting)?|"
+               r"get[ \t]+rid[ \t]+of|kill(?:ing)?)")
+# "Tear down everything" can only mean this. "Remove everything", "delete the state" and "drop the resource" are said of code.
+_CLOUD_WORDS = r"(?:infra(?:structure)?|stacks?|environments?|deployments?|clusters?|(?:cloud|aws|gcp|azure|terraform|pulumi|cdk)[ \t]+(?:resources?|stuff))"
+_TEAR_DOWN = r"\b(?:destroy(?:ing)?|tear(?:ing)?[ \t]+down|take[ \t]+down)"
+
+def _operands(args: list, takes: set) -> list:
+    """The words that are not options, nor the value of an option that takes one."""
+    out, k = [], 0
+    while k < len(args):
+        a = args[k]
+        if a == "--":
+            return out + args[k + 1:]
+        if a.startswith("-") and len(a) > 1:
+            k += 2 if a in takes else 1
+            continue
+        out.append(a)
+        k += 1
+    return out
+
+
+def _cloud_loss(prog: str, args: list):
+    """(the command in short, what it names, words for the kind of thing) when it destroys something a revert cannot bring
+    back, or None. A dry run, a plan and a question about the command destroy nothing."""
+    if any(a in ("--help", "-help", "--dryrun", "--dry-run", "--dry-run=client", "--dry-run=server", "--what-if") for a in args) \
+            or "help" in (args[:1] + args[-1:]) and prog == "aws" or args[-1:] == ["-h"]:
+        return None
+    if prog in ("mongosh", "mongo"):
+        return ("dropDatabase()", [], "(?:databases?|db)") if re.search(r"\bdropDatabase\s*\(", " ".join(args)) else None
+    if prog in ("npx", "bunx", "pnpx") or prog in ("pnpm", "yarn", "bun", "npm") and args[:1] and args[0] in ("dlx", "exec", "x", "prisma", "cdk"):
+        rest = _operands(args, {"-p", "--package"})
+        rest = rest[1:] if rest[:1] and rest[0] in ("dlx", "exec", "x") else rest
+        if not rest:
+            return None
+        prog, args = re.sub(r"(?<=.)@[\w.^~-]+$", "", rest[0]).rsplit("/", 1)[-1], args[args.index(rest[0]) + 1:]
+        prog = {"aws-cdk": "cdk"}.get(prog, prog)
+    if prog in ("terraform", "tofu", "terragrunt"):
+        ops = _operands(args, {"-target", "-var", "-var-file", "-state", "--terragrunt-working-dir", "--working-dir"})
+        run_all = [a for a in ops if a not in ("run-all", "run", "all")]
+        sub = run_all[0] if run_all else ""
+        if sub == "destroy" or sub == "apply" and any(re.fullmatch(r"--?destroy(?:=true)?", a) for a in args):
+            named = [args[k + 1] if a.lstrip("-") == "target" and k + 1 < len(args) else a.split("=", 1)[1]
+                     for k, a in enumerate(args) if re.match(r"--?target(?:=|$)", a) and (("=" in a) or k + 1 < len(args))]
+            return f"{prog} destroy", [n.rsplit(".", 1)[-1] for n in named], _CLOUD_WORDS
+        if sub == "workspace" and "delete" in ops:
+            return f"{prog} workspace delete", ops[ops.index("delete") + 1:][:1], "workspaces?"
+        return None
+    if prog == "pulumi":
+        ops = _operands(args, {"-s", "--stack", "-C", "--cwd", "-m", "--message", "--target", "-t"})
+        if ops[:1] == ["destroy"] or ops[:1] == ["down"] or ops[:2] == ["stack", "rm"]:
+            named = [args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-s", "--stack")] + ops[2:3]
+            return "pulumi destroy", named, _CLOUD_WORDS
+        return None
+    if prog == "cdk":
+        ops = _operands(args, {"-a", "--app", "-c", "--context", "--profile"})
+        return ("cdk destroy", ops[1:], _CLOUD_WORDS) if ops[:1] == ["destroy"] else None
+    if prog in ("kubectl", "oc"):
+        ops = _operands(args, {"-n", "--namespace", "--context", "--cluster", "--kubeconfig", "-l", "--selector", "-f", "--filename", "-k", "-s", "--server",
+                               "--user", "--field-selector", "--grace-period", "--timeout"})
+        if ops[:1] != ["delete"] or len(ops) < 2:
+            return None
+        kinds = {x.partition("/")[0].partition(".")[0].lower() for x in ([ops[1]] if "/" not in ops[1] else ops[1:]) for x in x.split(",")}
+        lasting = next((k for k in kinds if _KUBE_LASTING.fullmatch(k)), "")
+        everything = any(a in ("--all", "--all=true", "-A", "--all-namespaces") for a in args)
+        if not lasting and not everything:
+            return None
+        names = [x.partition("/")[2] for x in ops[1:]] if "/" in ops[1] else ops[2:]
+        return f"kubectl delete {lasting or ops[1]}", names, rf"(?:{re.escape(ops[1].lower().rstrip('s'))}s?|namespaces?|volumes?|claims?|pvcs?|clusters?|crds?|statefulsets?|nodes?|everything|all)"
+    if prog == "helm":
+        ops = _operands(args, {"-n", "--namespace", "--kube-context", "--kubeconfig"})
+        return ("helm uninstall", ops[1:], "(?:releases?|charts?|helm)") if ops[:1] and ops[0] in ("uninstall", "delete") else None
+    if prog == "aws":
+        ops = _operands(args, {"--profile", "--region", "--output", "--query", "--endpoint-url", "--exclude", "--include"})
+        named = [args[k + 1] for k, a in enumerate(args[:-1]) if re.match(
+            r"--(?:[\w-]*(?:name|identifier|id|ids|arn|bucket|url|stack|cluster|key))$", a) and not args[k + 1].startswith("-")]
+        if ops[:2] == ["s3", "rb"] or ops[:2] == ["s3", "rm"] and "--recursive" in args:
+            return f"aws s3 {ops[1]}", [re.sub(r"^s3://", "", x).strip("/") for x in ops[2:3]], "(?:buckets?|objects?|files?|s3)"
+        if ops[:2] == ["s3", "sync"] and "--delete" in args:
+            return None   # how a site is published
+        if len(ops) > 1 and _AWS_DESTROYS.match(ops[1]):
+            thing = re.sub(r"^\w+-|-", " ", ops[1]).strip().split(" ")[-1]
+            return f"aws {ops[0]} {ops[1]}", [n.rsplit("/", 1)[-1] for n in named], rf"(?:{re.escape(thing)}\w*|databases?|resources?)"
+        return None
+    if prog in ("gsutil", "bq") or prog == "gcloud" and "storage" in args:
+        ops = _operands([a for a in args if a not in ("-m", "-q")], {"--project_id", "--project", "-o", "-h", "-u", "--location"})
+        ops = ops[1:] if prog == "gcloud" else ops
+        deep = any(re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*|--recursive(?:=true)?", a) for a in args)
+        if ops[:1] == ["rb"] or ops[:1] == ["rm"] and deep or ops[:2] == ["buckets", "delete"]:
+            return f"{prog} {ops[0]}", [re.sub(r"^gs://", "", x).strip("/") for x in ops[1:] if x != "delete"], "(?:buckets?|objects?|files?|datasets?|tables?)"
+        return None
+    if prog == "gcloud":
+        ops = _operands(args, {"--project", "--region", "--zone", "--account", "--configuration", "--format", "--instance", "--location"})
+        ops = ops[1:] if ops[:1] and ops[0] in ("alpha", "beta") else ops
+        if "delete" in ops and _GCLOUD_THINGS & set(ops[:ops.index("delete")]):
+            at = ops.index("delete")
+            return "gcloud " + " ".join(ops[:at + 1]), ops[at + 1:], rf"(?:{ops[at - 1].rstrip('s')}s?|databases?|resources?)"
+        return None
+    if prog == "az":
+        ops = _operands(args, set())
+        named = [args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-n", "--name", "-g", "--resource-group")]
+        if "delete" in ops and set(ops[:ops.index("delete")]) & {"group", "db", "server", "aks", "vm", "account", "container", "keyvault", "cosmosdb",
+                                                                  "disk", "database", "webapp", "redis"}:
+            return "az " + " ".join(ops[:ops.index("delete") + 1]), named[:1], "(?:groups?|databases?|clusters?|resources?|servers?|accounts?)"
+        return None
+    if prog == "prisma":
+        ops = _operands(args, {"--schema", "--name"})
+        if ops[:2] == ["migrate", "reset"] or ops[:2] == ["db", "push"] and "--force-reset" in args:
+            return "prisma " + " ".join(ops[:2]), [], "(?:databases?|db)"
+        return None
+    if prog == "gh":
+        ops = _operands(args, {"-R", "--repo"})
+        return ("gh repo delete", [x.rsplit("/", 1)[-1] for x in ops[2:3]], r"repo\w*") if ops[:2] == ["repo", "delete"] else None
+    if prog == "heroku":
+        ops = _operands(args, {"-a", "--app", "--confirm", "-c"})
+        named = [args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-a", "--app")]
+        return ("heroku " + ops[0], named, "(?:apps?|databases?|db|postgres)") if ops[:1] and ops[0] in (
+            "apps:destroy", "destroy", "pg:reset", "addons:destroy") else None
+    return None
+
+
+def _asked_to_destroy(ask, loss, args=()) -> bool:
+    """Did the user ask for this loss, in plain words and by name? "Delete the staging namespace" does not cover the one
+    called prod, "remove the environment variable" is not about an environment, and a name that the shell fills in later
+    cannot be checked against anything. When in doubt the answer is no, and the user is asked."""
+    if not ask:
+        return False
+    command, named, kind = loss
+    if any(re.search(r"[$`*?]", n) for n in named):
+        return False
+    production = re.compile(r"(?i)(?<![a-z])(?:prod|production|live)(?![a-z])")
+    if any(production.search(a) for a in args) and not production.search(ask.low):
+        return False
+    gap = r"[ \t`'\"(]+"
+    links = r"(?:and|or|then|but|from|in|on|to|for|with|at|by|that|which|so|if|not|except|into|using|of|under|inside)"
+    some = rf"(?:{gap}(?!{links}\b)[\w./:-]+){{0,4}}?"
+    # what may follow the name: "delete the prod log table" is about a table
+    end = rf"[`'\")]*(?=\s*$|[.,;:!?)\n]|[ \t]+(?:{kind}|and|or|then|in|on|from|now|please|before|after|when|with|once|for|to|completely|entirely|again)\b)"
+    inside = rf"{gap}(?:(?:all|the|of|every)[ \t]+)*(?:everything|contents?|objects?|files?|data)[ \t]+(?:in|from|under|of|inside)(?:[ \t]+the)?(?:[ \t]+{kind})?{gap}"
+    if named:
+        wanted = [rf"{_LOSS_WORDS}(?:{some}{gap}|{inside})(?:s3://|gs://)?{re.escape(n.lower())}/?{end}" for n in named if n]
+    else:
+        prog = re.escape(command.partition(" ")[0])
+        typed = re.escape(command) if " " in command else r"(?!)"
+        wanted = [rf"{_LOSS_WORDS}{some}{gap}{kind}{end}|(?:^|\n|\b(?:run|do|execute|then|and|please|with|use|now)[ \t]+(?:a[ \t]+|the[ \t]+)?)[`'\"]?{typed}\b"
+                  + (rf"|{_TEAR_DOWN}{some}{gap}(?:everything|resources?|{prog}){end}" if kind is _CLOUD_WORDS else "")]
+    return bool(wanted) and all(_has_unnegated(re.compile(w, re.I), ask.low) for w in wanted)
+
+
+_SHARED_BRANCH = re.compile(r"(?:main|master|trunk|develop|development|dev|prod|production|staging|stable|next|release(?:[/-].*)?|gh-pages)$")
+
+
+def _own_branch_with_lease(sub_args: list, args: list, env_vars, units: list, root: str) -> bool:
+    """`git push --force-with-lease` to a feature branch: how a rebased branch is updated. Git refuses it when the remote
+    has commits this checkout has not seen. Anything it cannot place, and any stronger flag, is not this."""
+    if not root or args[:1] != ["push"] or any(v.startswith("GIT_") for v in env_vars):
+        return False
+    if not any(a == "--force-with-lease" or a.startswith("--force-with-lease=") for a in sub_args):
+        return False
+    ops = []
+    for a in sub_args:
+        if a.startswith(("--force-with-lease", "--force-if-includes")) or a in ("-u", "--set-upstream", "-v", "--verbose", "-q", "--quiet", "--progress"):
+            continue
+        if a.startswith("-") or re.search(r"[$`*?+~^\\{]", a):
+            return False
+        ops.append(a)
+    refs = ops[1:]
+    here = not refs or "HEAD" in refs
+    for _, prog, other, _, _ in units:   # what else this command does before it pushes
+        what = os.path.basename(prog)
+        if what in ("cd", "pushd", "popd") and not (len(other) == 1 and os.path.isabs(other[0]) and os.path.realpath(other[0]) == os.path.realpath(root)):
+            return False
+        if what == "git":
+            _, sub, rest = _git_subcommand(other)
+            if sub in ("config", "remote", "symbolic-ref") or here and (sub in ("checkout", "switch", "branch", "worktree")
+                                                                         or sub == "rebase" and len(_operands(rest, {"--onto", "-X", "-s", "-x"})) > 1):
+                return False
+    try:
+        # A setting can send a branch somewhere else than to the one of the same name.
+        settings = git("config", "--get-regexp", r"^(push\.default|remote\..*\.(push|mirror))$", cwd=root, ok=(0, 1)).lower().splitlines()
+        if any(x.split() not in (["push.default", "simple"], ["push.default", "current"], ["push.default", "nothing"]) for x in settings):
+            return False
+        branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=root, ok=(0, 1)).strip() if here else ""
+        default = git("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", cwd=root, ok=(0, 1, 128)).strip().partition("/")[2]
+    except Fail:
+        return False
+    for r in refs or [branch]:
+        src, colon, dst = r.partition(":")
+        to = (dst if colon else branch if r == "HEAD" else r).removeprefix("refs/heads/")
+        if not src or not to or to == "HEAD" or to.startswith("refs/") or to == default or _SHARED_BRANCH.fullmatch(to):
+            return False
+    return True
+
+
 # Programs whose arguments are text, paths or their own subcommands, so `tookliberties init` among them starts nothing.
 _ONLY_NAMES_IT = {"grep", "egrep", "fgrep", "rg", "echo", "printf", "ls", "cat", "head", "tail", "wc", "git", "gh", "cd", "mkdir", "diff", "stat", "file"}
 
@@ -11430,7 +11633,7 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                                 is_force_push = True
                             pos_idx += 1
                             pi += 1
-                        if is_force_push:
+                        if is_force_push and not _own_branch_with_lease(sub_args, args, env_vars, units, root):
                             ask = get_ask()
                             if not (ask and _has_unnegated(re.compile(r"\b(?:force[- ]push\w*|--force(?:-with-lease)?|delete\s+(?:the\s+)?remote\s+branch)\b", re.I), ask.low)):
                                 return "tookliberties PreToolUse: destructive `git push` (`--force` / `+refspec` / `--delete` / `--mirror`) was not requested by the user."
@@ -11558,6 +11761,12 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
                 for a in args:
                     if re.fullmatch(r"0?(?:777|666)|(?:[ugo]*a[ugo]*|\*)\+[rwxXst]*w[rwxXst]*|o\+[rwxXst]*w[rwxXst]*", a):
                         return "tookliberties PreToolUse: setting world-writable permissions (`chmod 777`) is blocked."
+
+            loss = _cloud_loss(plow.removesuffix(".exe"), args)
+            if loss and not _asked_to_destroy(get_ask(), loss, args):
+                on = f" on `{clip(', '.join(loss[1]), 60)}`" if loss[1] else ""
+                return (f"tookliberties PreToolUse: `{loss[0]}`{on} was not requested by the user. No revert brings back what it destroys. "
+                        "Ask the user to confirm it by name, or to run it.")
 
             if plow in _DB_CLIS:
                 has_db_cli = True
