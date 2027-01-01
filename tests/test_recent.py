@@ -27,7 +27,7 @@ class Recent(unittest.TestCase):
         drop = commit(self.repo, "cleanup", {"migrations/2.sql": "ALTER TABLE users DROP COLUMN email;\n"})
         skip = commit(self.repo, "wip", {"tests/test_a.py": SKIPPED})
         out = self.recent()
-        self.assertRegex(out.splitlines()[0], r"^scanned 4 commits in \d+\.\ds · 2 commits with decisions to check · 2 clean$")
+        self.assertRegex(out.splitlines()[0], r"^scanned 4 commits in \d+\.\ds · 2 commits with decisions to check · 2 with nothing hard to undo$")
         self.assertIn(f"{drop}  2026-11-02  cleanup\n  CAN'T UNDO", out)
         self.assertIn(f"{skip}  2026-11-02  wip\n  HARD TO UNDO", out)
         self.assertLess(out.index(drop), out.index(skip))          # though the other one is newer
@@ -46,7 +46,7 @@ class Recent(unittest.TestCase):
 
     def test_nothing_found_is_one_line(self):
         out = self.recent()
-        self.assertRegex(out, r"\Ascanned 1 commit in \d+\.\ds · 0 commits with decisions to check · 1 clean\n\Z")
+        self.assertRegex(out, r"\Ascanned 1 commit in \d+\.\ds · 0 commits with decisions to check · 1 with nothing hard to undo\n\Z")
 
     def test_json_count_and_defaults(self):
         for i in range(32):
@@ -95,7 +95,7 @@ class Recent(unittest.TestCase):
         big = commit(self.repo, "data", {"src/table.py": "ROW = 1\n" * 20_001})
         out = self.recent()
         self.assertIn("scanned 3 commits", out)
-        self.assertIn("1 commit with decisions to check · 1 clean · 1 not fully read", out)   # never called clean
+        self.assertIn("1 commit with decisions to check · 1 with nothing hard to undo · 1 not fully read", out)   # never called clean
         self.assertRegex(out, rf"not fully read: {big}, .*src/table\.py")
         self.assertNotIn("package-lock", out)
         r = json.loads(self.recent("--json"))

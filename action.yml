@@ -17,7 +17,8 @@ outputs:
     value: ${{ steps.scan.outputs.code }}
 # The pull request is fetched, read and never run: there is no checkout, and nothing of it is executed or installed.
 # The scanner reads its title and body from the event file, so they never pass through a shell. No `run:` holds an
-# expression, and tests/test_action.py runs each script on its own.
+# expression, and tests/test_action.py runs each script on its own. That holds for `issue_comment` as well, where the job's
+# token can write: the commit is only ever read, by the scanner that came with this Action.
 runs:
   using: composite
   steps:
@@ -30,10 +31,128 @@ runs:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
-        if [ -z "$PR_NUMBER" ]; then
-          echo "::warning::tookliberties reads pull requests, and this event is not about one"
-          exit 0
-        fi
+        # Which pull request, at which commit, and which `/tookliberties approve` comments count for that commit.
+        rm -f "$RUNNER_TEMP/tookliberties.pr"
+        python3 -I - <<'PY'
+        import hashlib, json, os, re, subprocess, sys
+        env, temp = os.environ, os.environ["RUNNER_TEMP"]
+        repo = "repos/" + env["GITHUB_REPOSITORY"]
+        SHA, TIME = r"[0-9a-f]{40}", r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+
+        def gh(*args):
+            p = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+            return p.stdout if p.returncode == 0 else ""
+
+        def output(name, value):
+            with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                f.write(f"{name}={value}\n")
+
+        def commands(comment):
+            """The text after each `/tookliberties approve` at the start of a line, outside code blocks."""
+            fenced = False
+            for line in str(comment.get("body") or "").splitlines():
+                if re.match(r"\s*(?:```|~~~)", line):
+                    fenced = not fenced
+                m = None if fenced else re.match(r"\s*/tookliberties\s+approve(?:\s+(.*))?$", line)
+                if m:
+                    yield (m[1] or "").strip()
+
+        number, base, head = env["PR_NUMBER"], env["BASE_SHA"], env["HEAD_SHA"]
+        trigger = 0
+        with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+            event = json.load(f)
+        pull = event.get("pull_request") or {}
+        if not number:   # `issue_comment`: the event does not say which commit, so GitHub is asked
+            issue, comment = event.get("issue") or {}, event.get("comment") or {}
+            if not issue.get("pull_request"):
+                print("::warning::tookliberties reads pull requests, and this event is not about one")
+                sys.exit()
+            if event.get("action") != "created" or not any(True for _ in commands(comment)):
+                sys.exit()
+            number, trigger = str(int(issue["number"])), int(comment["id"])
+            try:
+                pull = json.loads(gh(f"{repo}/pulls/{number}"))
+                base, head = pull["base"]["sha"], pull["head"]["sha"]
+            except (ValueError, KeyError, TypeError):
+                pull, base, head = {}, "", ""
+        output("pr_number", number)
+        into = hashlib.sha256(str((pull.get("base") or {}).get("ref")).encode()).hexdigest()[:12]   # aimed at another branch, it is another change
+        if not (re.fullmatch(SHA, base) and re.fullmatch(SHA, head)):
+            print("::warning::tookliberties could not fetch this pull request, so it was not checked")
+            sys.exit()
+        with open(f"{temp}/tookliberties.pr", "w", encoding="utf-8") as f:
+            f.write(f"{number} {base} {head}\n")
+
+        raw, comments, at = gh("--paginate", f"{repo}/issues/{number}/comments?per_page=100").strip(), [], 0
+        while at < len(raw):   # one list for each page
+            try:
+                page, at = json.JSONDecoder().raw_decode(raw, at)
+            except ValueError:
+                break
+            comments += [c for c in page if isinstance(c, dict)] if isinstance(page, list) else []
+            at += len(raw[at:]) - len(raw[at:].lstrip())
+
+        # An approval counts for one commit: the one this Action's own comment showed when the approval was written. Only
+        # GitHub's clock and GitHub's comment ids say so. The dates in a commit are whatever its author typed. The state is
+        # read from the last line alone, because the lines above it quote the pull request.
+        since, bound = "", set()
+        for c in comments:
+            if (c.get("user") or {}).get("login") == "github-actions[bot]" and str(c.get("body")).startswith("<!-- unasked-pr-receipt -->"):
+                last = c["body"].rstrip().splitlines()[-1]
+                m = re.fullmatch(rf"<!-- unasked-approved-state: sha=({SHA}) into=([0-9a-f]{{12}}) since=({TIME}|) comments=([0-9,]*) -->", last)
+                if m and (m[1], m[2]) == (head, into):
+                    since = m[3] or str(c.get("updated_at") or "")
+                    since = since if re.fullmatch(TIME, since) else ""
+                    bound = {int(x) for x in m[4].split(",") if x}
+                break
+
+        may = {}
+        def may_approve(comment):
+            user = comment.get("user") or {}
+            login = str(user.get("login") or "")
+            if user.get("type") != "User" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}", login):
+                return False
+            if login not in may:
+                try:
+                    may[login] = json.loads(gh(f"{repo}/collaborators/{login}/permission")).get("permission") in ("admin", "maintain", "write")
+                except (ValueError, AttributeError):
+                    may[login] = False
+            return may[login]
+
+        note_for_all, notes, counted, stale = "", {}, [], 0
+        for c in comments:
+            asked = [re.fullmatch(r"(all|(?:id:)?[0-9a-f]{6,40}(?:,(?:id:)?[0-9a-f]{6,40})*)(?:@([0-9a-f]{7,40}))?\s+(\S.*)", x) for x in commands(c)]
+            if not asked:
+                continue
+            pins = [m[2] or "" for m in asked if m]
+            new = c.get("id") == trigger and (bool(since) and str(c.get("created_at") or "") > since
+                                              or bool(pins) and all(p == head for p in pins))
+            if not (c.get("id") in bound or new) or not all(head.startswith(p) for p in pins):
+                stale += 1
+                continue
+            who = re.sub(r"[^\w-]", "_", str((c.get("user") or {}).get("login")))[:40]
+            if not may_approve(c):
+                print(f"::warning::the approval from {who} does not count: it takes a person with write access")
+                continue
+            if None in asked:
+                print(f"::warning::an approval from {who} was not understood: write /tookliberties approve <id|all> <reason>")
+            for m in filter(None, asked):
+                note = f"PR approval by @{who} ({head[:12]}): {m[3][:240]}"
+                if m[1] == "all":
+                    note_for_all = note
+                else:
+                    notes.update((x.replace("id:", ""), note) for x in m[1].split(","))
+                counted = [*dict.fromkeys([*counted, c["id"]])]
+        if stale:
+            print(f"::notice::{stale} approval comment(s) do not count: they were not written for commit {head[:12]}. Look at it, then approve again.")
+        if counted:
+            with open(f"{temp}/tookliberties.approved", "w", encoding="utf-8") as f:
+                json.dump({"head": head, "all": note_for_all, "ids": notes}, f)
+            output("pr_approvals", f"{temp}/tookliberties.approved")
+        output("approval_state", f"sha={head} into={into} since={since} comments={','.join(map(str, counted))}")
+        PY
+        [ -s "$RUNNER_TEMP/tookliberties.pr" ] || exit 0
+        read -r PR_NUMBER BASE_SHA HEAD_SHA < "$RUNNER_TEMP/tookliberties.pr"
         dir=$(mktemp -d "$RUNNER_TEMP/tookliberties.XXXXXX")
         git init -q "$dir"
         # The token goes to git through the environment: not on a command line, and not into the repository's config.
@@ -55,11 +174,12 @@ runs:
         fi
     - name: Scan
       id: scan
-      if: github.event.pull_request.number
+      if: github.event.pull_request.number || steps.fetch.outputs.pr_number != ''
       shell: bash
       env:
         DIR: ${{ steps.fetch.outputs.dir }}
         RANGE: ${{ steps.fetch.outputs.range }}
+        PR_APPROVALS: ${{ steps.fetch.outputs.pr_approvals }}
         COMMENT_ON: ${{ inputs.comment-on }}
         FAIL_ON: ${{ inputs.fail-on }}
       run: |
@@ -73,7 +193,8 @@ runs:
           code=0
           # Ten minutes is far more than any ordinary change needs. After that it says so instead of holding the job up.
           limit=$(command -v timeout || true)
-          ${limit:+"$limit" 600} python3 -I "$GITHUB_ACTION_PATH/tookliberties" "$RANGE" --ask-pr --format pr-markdown --comment-on "$COMMENT_ON" \
+          ${limit:+"$limit" 600} python3 -I "$GITHUB_ACTION_PATH/tookliberties" "$RANGE" --ask-pr \
+            ${PR_APPROVALS:+--pr-approvals-file "$PR_APPROVALS"} --format pr-markdown --comment-on "$COMMENT_ON" \
             ${FAIL_ON:+--fail-on "$FAIL_ON"} > "$receipt" || code=$?
         fi
         case "$code" in 0 | 1) ;; *) code=2; : > "$receipt" ;; esac
@@ -86,8 +207,9 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ steps.fetch.outputs.pr_number || github.event.pull_request.number }}
         CODE: ${{ steps.scan.outputs.code }}
+        APPROVAL_STATE: ${{ steps.fetch.outputs.approval_state }}
       run: |
         receipt="$RUNNER_TEMP/tookliberties.md"
         if [ ! -s "$receipt" ] && [ "$CODE" != 0 ]; then
@@ -101,8 +223,11 @@ runs:
         fi
         prior=${prior%%$'\n'*}
         if [ ! -s "$receipt" ]; then
-          if [ -z "$prior" ]; then exit 0; fi
+          if [ -z "$prior" ] && [ -z "${APPROVAL_STATE##*comments=}" ]; then exit 0; fi
           printf '%s\n' '<!-- unasked-pr-receipt -->' '✅ Tookliberties: All previously flagged decisions are resolved or approved.' > "$receipt"
+        fi
+        if [ -n "$APPROVAL_STATE" ]; then   # always the last line, where nothing the pull request says can stand
+          printf '<!-- unasked-approved-state: %s -->\n' "$APPROVAL_STATE" >> "$receipt"
         fi
         if [ -n "$prior" ]; then
           set -- "repos/$GITHUB_REPOSITORY/issues/comments/$prior" PATCH
@@ -111,7 +236,7 @@ runs:
         fi
         gh api "$1" -X "$2" -F "body=@$receipt" > /dev/null || echo "::warning::tookliberties could not comment (a fork's token is read-only); see the run summary"
     - name: Result
-      if: always() && inputs.fail-on != '' && github.event.pull_request.number
+      if: always() && inputs.fail-on != '' && (github.event.pull_request.number || steps.fetch.outputs.pr_number != '')
       shell: bash
       env:
         CODE: ${{ steps.scan.outputs.code }}
