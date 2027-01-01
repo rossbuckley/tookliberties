@@ -123,7 +123,9 @@ tookliberties init
 
 Now a commit or push with something hard to undo is stopped, and an agent gets anything serious that you did not ask for handed back to fix or explain. In both modes agents are refused a short list of dangerous commands, and may not approve findings or change the hooks. A commit with nothing to report gets one line. That can interrupt legitimate work, and it is not a security boundary. [What the hooks do and refuse](docs/REFERENCE.md#hooks).
 
-To take all of it out again, hooks and skill, without touching hooks that somebody else wrote:
+If something it stopped was intended, `tookliberties approve` goes through the findings in your terminal, one keystroke and a reason each.
+
+`tookliberties self update` fetches the latest release, compares it with the published checksum, and moves this repository's hooks to it. To take all of it out again, hooks and skill, without touching hooks that somebody else wrote:
 
 ```bash
 tookliberties uninstall
@@ -151,6 +153,7 @@ That is all. Nobody on the team has to install anything.
 - **It stays silent on clean pull requests.** It comments only when something is hard or impossible to undo, keeps to one comment, and marks that comment resolved when a later push fixes it.
 - **The title and description are the request.** They are read automatically. If the change goes against them, the comment quotes the words. They can never excuse a serious finding, because the author wrote them.
 - **It does not fail the check** unless you add `with: { fail-on: hard }` or `fail-on: cant-undo`.
+- **Approve it where you review it.** Add `issue_comment: { types: [created] }` under `on:`, and anyone with write access can comment `/tookliberties approve <id> <reason>`. It counts for that commit only: the next push needs a new look.
 - **It runs the file in this repository at the tag you pin**, downloads nothing else, and never runs code from the pull request. To pin harder, use the commit hash in place of the tag.
 
 [All the options, and how forks are handled](docs/REFERENCE.md#github-action).
@@ -204,7 +207,8 @@ More than 50 decision types are checked using deterministic patterns and reposit
 
 | I want to check… | Command |
 | :--- | :--- |
-| My working tree (or last commit if clean) | `tookliberties` |
+| My uncommitted work, or my last 10 commits if there is none | `tookliberties` |
+| What it found, one by one, to approve or leave | `tookliberties approve` |
 | Everything on my feature branch | `tookliberties main` |
 | Only staged changes | `tookliberties --staged` |
 | A commit range | `tookliberties A..B` |

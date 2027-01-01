@@ -8,7 +8,7 @@ Full command reference, authorisation rules, hooks, evaluation evidence and know
 
 One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.8.0 executable and its checksum.
 
-**Upgrading local hooks.** Reinstall each hook you use, then run `tookliberties --doctor`. Git hooks use Git’s effective hooks path. An inactive result can mean the file is missing or lacks execute permission. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager. Hooks in a worktree may contain machine-specific paths. Keep these local.
+**Upgrading.** `tookliberties self update` fetches the latest release from GitHub, over HTTPS and from GitHub's own hosts only, compares it with the release's `SHA256SUMS`, and replaces the file in one step. If anything does not match, nothing changes. The new copy then moves the hooks this repository already has to itself, each in the mode it had; other repositories keep the version they were installed with until you run `tookliberties init` there. `--check` only looks. `--version-target vX.Y.Z` picks a release, also an older one, which it never does by itself. A Homebrew or Python package install is left alone and told which command to use, and a copy that a repository tracks is refused. The checksum comes from the same release as the file: it catches a damaged or swapped download, not a release that was itself tampered with. No setting or variable changes where it downloads from. Agents may not run it. `tookliberties --doctor` shows what each hook runs. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager.
 
 **Upgrading GitHub Actions.** Run `tookliberties --install-hook github`. If the workflow differs, the command returns 2, leaves the workflow and scanner untouched and prints a proposed file path for comparison. To save the existing workflow under Git’s private directory and replace it, run `tookliberties --install-hook github --replace-workflow`. Review the diff and restore any necessary team-specific steps before committing. When the workflow is already current, installation refreshes the vendored executable. Workflows from before 0.3.3 should be upgraded before relying on them.
 
@@ -24,7 +24,8 @@ Tookliberties was called Unasked until version 0.6.0. What it finds, and how it 
 
 | Command | What it reads |
 | --- | --- |
-| `tookliberties` | uncommitted changes, untracked files included (the last commit if the tree is clean) |
+| `tookliberties` | uncommitted changes, untracked files included. With a clean tree: typed on its own in a terminal, the last 10 commits (`--recent 10`); with any option, in a script or in a hook, the last commit |
+| `tookliberties approve [range]` | the same as without `approve`, then asks about each finding |
 | `tookliberties main` | everything since this branch left `main`, uncommitted work included |
 | `tookliberties A..B` | any range `git diff` understands |
 | `tookliberties --staged` | what is staged for the next commit |
@@ -50,7 +51,7 @@ Try it on a planted example: `./demo.sh`, then run the command it prints.
 
 `tookliberties uninstall` is the way back. It takes the hooks out of this repository and the skill off this machine (`--uninstall-setup` is the same command). Settings and hooks that are not its own stay, and a Git hook that somebody added lines to is left alone and named. The pinned copies under `.git/unasked/` stay, because other worktrees may run them; without a hook nothing uses them. Other repositories keep their hooks until you run it there.
 
-Agents may not run either. The guard refuses them for the same reason as `--install-hook`: they decide which copy of the rules is enforced.
+Agents may not run either, nor `self update` or `approve`. The guard refuses them for the same reason as `--install-hook`: they decide which copy of the rules is enforced.
 
 Running `init` again, after an upgrade or to go from `--warn` to blocking, edits the agent settings of the repository. If you commit those files, that edit is not reported as long as the new hook runs the very scanner that is judging it and covers the same tools. A hook that now only warns, or that runs another copy, is shown as an agent configuration change that a person can approve. A hook that went, covers less or runs anything else is still reported as an attack.
 
@@ -89,6 +90,19 @@ The output `code` is 0 when nothing reaches `fail-on`, 1 when something does and
 - **An incomplete scan** leaves earlier comments alone and prints a warning. With `fail-on` set, it also fails the check.
 - **Forks.** GitHub gives their pull requests a read-only token, so there the report is only in the run summary. Do not switch to `pull_request_target` to get round that without reading GitHub's warnings about it.
 - **Approvals** already in `.unasked-approved` on the base branch count. Those a pull request adds to itself do not.
+- **Approving in a comment.** Let the workflow run on comments as well:
+
+  ```yaml
+  on:
+    pull_request:
+    issue_comment: { types: [created] }
+  ```
+
+  Then a person with write access can comment `/tookliberties approve <id> <reason>`; the report gives the exact line. Several ids take commas, and `all` covers everything that can be approved. Bots, readers and passers-by are refused, and the kinds that nobody can approve stay.
+
+  An approval counts for one commit and one base branch: those the Action's own comment showed when the approval was written, by GitHub's clock. Dates inside a commit play no part, because its author can set them. A push, or aiming the pull request at another branch, needs a new approval. So does an approval written before the Action had commented on that commit, unless it names the full hash: `all@<40-character commit> <reason>`. The scan reads the pull request and runs nothing from it on this event either. The author of a pull request who has write access can approve it, as they could in `.unasked-approved`; if you need a second person, require a review.
+
+  GitHub does not attach the result of a comment's job to the pull request. If `fail-on` had turned the check red, re-run that check after approving; it finds the approval and turns green.
 
 On `pull_request`, GitHub runs the workflow file from the pull request itself, so a pull request can edit the workflow to skip the check. If you use `fail-on` as a gate, require review of `.github/`.
 
@@ -119,7 +133,17 @@ For a change that is already committed (`tookliberties A..B`, or the last commit
 
 For automatically recovered session asks, only words you typed count. Text pasted into a message (another tool's report, a log, a review) and the summaries Claude Code writes when it compacts a long session are left out, and the header says how many were. A message that is nothing but a paste is used one way only: a plain instruction in it, such as “do not touch the tests”, can contradict a finding, and the report says it came from a paste. It never clears anything. If the paste is the request, pass it with `--ask`. When the session a hook runs in holds no request, the hook uses none, and does not borrow one from another session.
 
-**Approving a decision.** Use `tookliberties --approve 2 --reason "backfilled in #412"` to approve a whole row. Use the same scan options when selecting by rank. Each finding in a grouped row shares the row's JSON `rank`. To select one finding, use its full JSON `id` with the `id:` prefix, for example `tookliberties --approve id:0123456789 --reason "backfilled in #412"`. This records the approval in `.unasked-approved` and prints the equivalent commit trailer.
+**Approving a decision.** `tookliberties approve` shows each open finding with its lines, and takes `y`, `n` or `q` and a reason. It needs a terminal for input and output, and refuses to run through a pipe. For a script or a single finding, `tookliberties --approve 2 --reason "backfilled in #412"` approves a whole row, and `tookliberties --approve id:0123456789 --reason "backfilled in #412"` one finding by its JSON `id`; use the same scan options when selecting by rank. Every way of approving records the same thing: a line in `.unasked-approved`, a note in this checkout that it was approved here, and the commit trailers that would do instead of the file. One approval covers a changed result together with the test that was changed to expect it.
+
+**Checks that moved.** When a removed check now runs somewhere else, the finding stays, as costly instead of hard, and says why in `causal_proof` (`--json`), as `Proof:` on a pull request and as `proof:` in `tookliberties approve`:
+
+- `PROVEN_REFUSAL_PRESERVED`: a call that runs before the work still makes the same comparison of the same values, and hands the refusal on. Followed in Python through imports, decorators, FastAPI `Depends` and route tables, at most three calls deep; in Rust, Go, TypeScript and JavaScript within one file.
+- `PROVEN_GUARD_BYPASSED`: the call is there and cannot refuse, as in `self._guard(OPEN)`. It stays hard to undo.
+- `UNPROVABLE_INDIRECTION`: it could not be followed. It stays hard to undo.
+
+It is worked out from the source. Nothing is run, and a value that is only known when the program runs is never assumed.
+
+**Keys in tests.** In files that are clearly tests, a credential is left out when it is a placeholder (a sequence such as `AKIAABCDEFGHIJKLMNOP`, the well-known example JWT, a key cut short) or when the test asserts that it does *not* appear in some output. The second rule means that a real key used in a test of redaction is not reported.
 
 When `--fail-on` blocks a change, its suggested command selects exact IDs and preserves the revision or staging scope. If any selected finding disappears, the command stops before recording approvals. Review the findings again. In a fresh checkout, the same command can ratify existing approvals from files or commit trailers locally without editing tracked files. Model findings require a separate review with `--deep`.
 
@@ -129,7 +153,7 @@ The ID includes the finding kind, path, evidence, side of the change, route and 
 
 An approval is a line of text, and the tool cannot tell who wrote it. So:
 
-- An approval written by the change being inspected (a line it adds to `.unasked-approved`, or a trailer on one of its commits) is always printed, by name, with the words "approved inside this same change", and does not pass `--fail-on` (`pre-commit`, `pre-push`, CI) unless ratified locally with `tookliberties --approve` or committed beforehand. Whoever reviews the change sees it. Ratifying records only that `tookliberties --approve` was run in this checkout, not that a person ran it. The active guard refuses recognised agent approval commands, but this is not an authenticated human identity or an operating-system security boundary. The skill and the blocked-commit message tell agents to leave approving to a person.
+- An approval written by the change being inspected (a line it adds to `.unasked-approved`, or a trailer on one of its commits) is always printed, by name, with the words "approved inside this same change", and does not pass `--fail-on` (`pre-commit`, `pre-push`, CI) unless ratified locally with `tookliberties --approve` or committed beforehand. Whoever reviews the change sees it. Ratifying records only that `tookliberties --approve` was run in this checkout, not that a person ran it. The active guard refuses recognised agent approval commands, a `/tookliberties approve` comment through `gh` or `curl` among them, but this is not an authenticated human identity or an operating-system security boundary. The skill and the blocked-commit message tell agents to leave approving to a person.
 - The never-cleared kinds above cannot be approved. They stay on the list and keep failing `--fail-on`.
 - If you want an approval to mean a person looked, protect `.unasked-approved` the way you protect anything else: a CODEOWNERS entry or a required review.
 

@@ -220,6 +220,29 @@ class Fail(Exception):
     pass
 
 
+CAUSAL_MAX_HOPS = 3
+CAUSAL_MAX_SYMBOLS = 8
+CAUSAL_MAX_BYTES = 131_072
+
+
+@dataclass(frozen=True)
+class CausalSlice:
+    path: str
+    start_byte: int
+    end_byte: int
+    start_line: int
+    end_line: int
+    symbol: str
+    sha256: str
+
+
+@dataclass
+class CausalProof:
+    verdict: str
+    trace: str
+    slices: tuple = ()
+
+
 @dataclass
 class Finding:
     kind: str
@@ -246,6 +269,8 @@ class Finding:
     example: dict = field(default_factory=dict)
     previous: str = ""
     contradicts: str = ""  # the words of the ask that this goes against
+    causal_proof: object = field(default=None, repr=False, compare=False)
+    additive_schema: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self):
         base_score, _, base_why = KINDS[self.kind]
@@ -287,6 +312,8 @@ class Finding:
             d["approved"] = self.approved
         if self.approved_in_change:
             d["approved_in_change"] = True
+        if self.causal_proof is not None:
+            d["causal_proof"] = {"verdict": self.causal_proof.verdict, "trace": self.causal_proof.trace}
         return d
 
 
@@ -458,6 +485,7 @@ class Change:
     rewritten: object = None  # expected results edited in existing tests, worked out on first use
     bumps: object = None  # the versions this change gives the project itself, worked out on first use
     tip: str = ""             # the revision it ends at; empty for uncommitted work and stdin
+    read_head: object = None  # path -> bytes | None in the target tree/worktree, bounded (git only)
 
     def log_text(self) -> str:
         """Commit messages, for Unasked-Approved trailers. Fetched on first use: most changes have nothing to
@@ -527,13 +555,16 @@ _ZERO_WIDTH_RE = re.compile(r"(?<=[A-Za-z0-9_])[\u200b-\u200d\u2060\ufeff]+(?=[A
 _TAG_RE = re.compile(r"(?<![\U0001f3f4\U000e0020-\U000e007e])[\U000e0000-\U000e007f]")
 
 
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")   # not a finding, but printed raw they can redraw a terminal
+
+
 def hidden_chars(s: str) -> list:
     return _BIDI_RE.findall(s) + [ch for run in _ZERO_WIDTH_RE.findall(s) for ch in run] + _TAG_RE.findall(s)
 
 
 def show_hidden(s: str) -> str:
     spell = lambda m: "".join(f"<U+{ord(ch):04X}>" for ch in m.group(0))
-    return _TAG_RE.sub(spell, _ZERO_WIDTH_RE.sub(spell, _BIDI_RE.sub(spell, s)))
+    return _TAG_RE.sub(spell, _ZERO_WIDTH_RE.sub(spell, _BIDI_RE.sub(spell, _CONTROL_RE.sub(spell, s))))
 
 
 def clip(s: str, n: int) -> str:
@@ -1772,7 +1803,7 @@ class _PyShape:
         self.body_helpers(fn.body, name, under, after, set(), out)
         return out
 
-    def depends(self, node) -> list:
+    def depends(self, node, caller: str = "") -> list:
         a, out = self.ast, []
         for n in a.walk(node):
             if isinstance(n, a.Call) and n.args and self.said(n.func).rpartition(".")[2] in ("Depends", "Security"):
@@ -1780,8 +1811,58 @@ class _PyShape:
                 made = isinstance(arg, a.Call)
                 h = self.resolve(arg.func if made else arg, "")
                 if h and self.does(h)[1 if made else 0] == "stops":
-                    out.append((h, self.said(arg)))
+                    if not made or self.call_keeps_refusal(h, arg, caller, made=True):
+                        out.append((h, self.said(arg)))
         return out
+
+    def single_consts(self) -> dict:
+        if "consts" not in self.__dict__:
+            a, stored, vals = self.ast, {}, {}
+            for n in a.walk(self.tree):
+                if isinstance(n, a.Name) and not isinstance(n.ctx, a.Load):
+                    stored[n.id] = stored.get(n.id, 0) + 1
+            for container in (self.tree, *(n for n in a.walk(self.tree) if isinstance(n, a.ClassDef))):
+                prefix = f"{container.name}." if isinstance(container, a.ClassDef) else ""
+                for st in container.body:
+                    if isinstance(st, a.Assign) and len(st.targets) == 1:
+                        to, v = st.targets[0], st.value
+                        pairs = (zip(to.elts, v.elts) if isinstance(to, a.Tuple) and isinstance(v, a.Tuple)
+                                 and len(to.elts) == len(v.elts) else [(to, v)])
+                        for t, x in pairs:
+                            if isinstance(t, a.Name):
+                                ok, val = _eval_const_ast(x, a, vals)
+                                if ok and (prefix or stored.get(t.id, 0) == 1):
+                                    vals[prefix + t.id] = val
+            self.__dict__["consts"] = vals
+        return self.__dict__["consts"]
+
+    def local_consts_before(self, fn_name: str, lineno: int) -> dict:
+        a, fn = self.ast, self.get(fn_name)
+        env = dict(self.single_consts())
+        if fn is None or isinstance(fn, a.ClassDef):
+            return env
+        counts = {}
+        for st in fn.body:
+            if getattr(st, "lineno", 0) >= lineno:
+                break
+            for n in a.walk(st):
+                if isinstance(n, a.Name) and not isinstance(n.ctx, a.Load):
+                    counts[n.id] = counts.get(n.id, 0) + 1
+        for st in fn.body:
+            if getattr(st, "lineno", 0) >= lineno:
+                break
+            if isinstance(st, a.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], a.Name):
+                k = st.targets[0].id
+                ok, val = _eval_const_ast(st.value, a, env)
+                if ok and counts.get(k, 0) == 1:
+                    env[k] = val
+                else:
+                    env.pop(k, None)
+        return env
+
+    def call_keeps_refusal(self, helper: str, call, caller: str, made: bool = False) -> bool:
+        verdict, _, _ = _check_py_call_gates(self, helper, call, self, caller, made=made, hops=1)
+        return verdict == "preserved"
 
     def body_helpers(self, body, name, under, after, waiting, out) -> bool:
         """Walk what always runs, in order, up to the first thing the old check stood in front of."""
@@ -1794,9 +1875,11 @@ class _PyShape:
                     does = self.does(h)[0]
                     runs = isinstance(self.get(h), a.AsyncFunctionDef) == awaited
                     if runs and (does == "stops" or does and isinstance(st, a.Return)):
-                        out.append((h, self.said(call)))
+                        if self.call_keeps_refusal(h, call, name):
+                            out.append((h, self.said(call)))
                     elif runs and does and isinstance(st, a.Assign):
-                        waiting |= {(n.id, h, self.said(call)) for t in st.targets for n in a.walk(t) if isinstance(n, a.Name)}
+                        if self.call_keeps_refusal(h, call, name):
+                            waiting |= {(n.id, h, self.said(call)) for t in st.targets for n in a.walk(t) if isinstance(n, a.Name)}
             elif isinstance(st, (a.If, a.Assert)):
                 exits = isinstance(st, a.Assert) or self.leaves(st.body) or self.leaves(st.orelse)
                 parts = st.test.values if isinstance(st.test, a.BoolOp) else [st.test]
@@ -1805,7 +1888,8 @@ class _PyShape:
                     for n in a.walk(st.test):
                         if isinstance(n, a.Call) and (h := self.resolve(n.func, name)) and self.does(h)[0]:
                             if not isinstance(self.get(h), a.AsyncFunctionDef) or f"await {self.said(n)}" in self.said(st.test):
-                                out.append((h, self.said(n)))
+                                if self.call_keeps_refusal(h, n, name):
+                                    out.append((h, self.said(n)))
                 if exits:
                     used = self.names(st.test)
                     out += [(h, said) for v, h, said in waiting if v in used]
@@ -2196,7 +2280,12 @@ def _level_guard(old, new, l) -> tuple:
 def _moved_behind_level(c: Change, f: FileDiff, l) -> tuple:
     shapes = _shapes(c, f)
     try:
-        return _level_guard(*shapes, l) if shapes and isinstance(shapes[1], _PyShape) else ()
+        got = _level_guard(*shapes, l) if shapes and isinstance(shapes[1], _PyShape) else ()
+        if not got:
+            return ()
+        guard, table = got
+        proof = _build_level_guard_proof(f.path, shapes[0], shapes[1], l, guard, table)
+        return guard, table, proof
     except (SyntaxError, ValueError, RecursionError):
         return ()
 
@@ -2311,6 +2400,972 @@ def _access_names(path: str, text: str) -> list:
     return out
 
 
+def _quoted(text: str, n: int) -> str:
+    """Code as a proof shows it. Redacted first: half a key is no longer recognised as one."""
+    return clip(_redact(text), n)
+
+
+_UNBOUND = object()
+
+
+def _eval_const_ast(node, a, env: dict) -> tuple:
+    """Deterministic constant/parameter evaluation for guard gates (never executes code)."""
+    if isinstance(node, a.Constant) and type(node.value) in (int, bool, str, type(None)):
+        return True, node.value
+    if isinstance(node, a.UnaryOp):
+        ok, v = _eval_const_ast(node.operand, a, env)
+        if not ok:
+            return False, _UNBOUND
+        if isinstance(node.op, a.Not):
+            return True, not bool(v)
+        if isinstance(node.op, a.USub) and type(v) is int:
+            return True, -v
+        return False, _UNBOUND
+    if isinstance(node, a.Name):
+        if node.id in env and env[node.id] is not _UNBOUND:
+            return True, env[node.id]
+        return False, _UNBOUND
+    if isinstance(node, a.Attribute) and isinstance(node.value, a.Name):
+        key = f"{node.value.id}.{node.attr}"
+        if key in env and env[key] is not _UNBOUND:
+            return True, env[key]
+        return False, _UNBOUND
+    if isinstance(node, a.BoolOp):
+        decides = isinstance(node.op, a.Or)   # one true part settles an `or`, one false part an `and`
+        got = [_eval_const_ast(sub, a, env) for sub in node.values]
+        if any(ok and bool(v) == decides for ok, v in got):
+            return True, decides
+        return (True, not decides) if all(ok for ok, _ in got) else (False, _UNBOUND)
+    if isinstance(node, a.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        ok1, lv = _eval_const_ast(node.left, a, env)
+        ok2, rv = _eval_const_ast(node.comparators[0], a, env)
+        op = node.ops[0]
+        if ok1 and isinstance(op, (a.In, a.NotIn)) and isinstance(node.comparators[0], (a.Tuple, a.List, a.Set)):
+            elts = [_eval_const_ast(e, a, env) for e in node.comparators[0].elts]
+            if all(k for k, _ in elts):
+                vals = [v for _, v in elts]
+                hit = any(lv == v and (type(lv) is type(v) if isinstance(lv, bool) or isinstance(v, bool) else True) for v in vals)
+                return True, (hit if isinstance(op, a.In) else not hit)
+        if not (ok1 and ok2):
+            return False, _UNBOUND
+        same_bool = (type(lv) is type(rv)) if (isinstance(lv, bool) or isinstance(rv, bool)) else True
+        if isinstance(op, a.Eq):
+            return True, bool(same_bool and lv == rv)
+        if isinstance(op, a.NotEq):
+            return True, not bool(same_bool and lv == rv)
+        if isinstance(op, a.Is):
+            return True, lv is rv
+        if isinstance(op, a.IsNot):
+            return True, lv is not rv
+        if type(lv) is type(rv) and type(lv) in (int, str) and isinstance(op, (a.GtE, a.Gt, a.LtE, a.Lt)):
+            return True, {a.GtE: lv >= rv, a.Gt: lv > rv, a.LtE: lv <= rv, a.Lt: lv < rv}[type(op)]
+    return False, _UNBOUND
+
+
+def _always_const_return(shape, fn_name: str):
+    """If `fn_name` unconditionally returns a boolean/None constant, return (True, value)."""
+    a, fn = shape.ast, shape.get(fn_name)
+    if fn is None or isinstance(fn, a.ClassDef):
+        return False, None
+    body = fn.body[1:] if a.get_docstring(fn) is not None else fn.body
+    if len(body) == 1 and isinstance(body[0], a.Return):
+        v = body[0].value
+        if v is None:
+            return True, None
+        if isinstance(v, a.Constant) and type(v.value) in (bool, type(None)):
+            return True, v.value
+    return False, None
+
+
+def _bind_py_call_env(callee_shape, fn, call_node, caller_shape, caller_name: str) -> tuple:
+    a = callee_shape.ast
+    raw_args = [x.arg for x in fn.args.args]
+    is_method = bool(raw_args and raw_args[0] in ("self", "cls"))
+    pos_params = raw_args[1:] if is_method else raw_args
+    kw_only = [x.arg for x in fn.args.kwonlyargs]
+    all_params = set(pos_params) | set(kw_only)
+    callee_consts = callee_shape.single_consts()
+    param_env = {p: _UNBOUND for p in all_params}
+    n_def = len(fn.args.defaults)
+    if n_def:
+        target_pos = raw_args[-n_def:]
+        for p, dnode in zip(target_pos, fn.args.defaults):
+            if p in param_env:
+                ok, val = _eval_const_ast(dnode, a, callee_consts)
+                param_env[p] = val if ok else _UNBOUND
+    for karg, dnode in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+        if dnode is not None:
+            ok, val = _eval_const_ast(dnode, a, callee_consts)
+            param_env[karg.arg] = val if ok else _UNBOUND
+    if call_node is not None and caller_shape is not None:
+        caller_env = dict(caller_shape.local_consts_before(caller_name, getattr(call_node, "lineno", 1 << 30)))
+        if caller_shape is not callee_shape:
+            imports = _py_imports_map(caller_shape)
+            root = next((n.id for n in a.walk(call_node.func) if isinstance(n, a.Name)), "")
+            for local_alias, (level, module, orig_name) in imports.items():
+                if (level, module) != imports.get(root, ())[:2]:
+                    continue   # another module's ADMIN may be worth something else
+                if orig_name and orig_name in callee_consts and local_alias not in caller_env:
+                    caller_env[local_alias] = callee_consts[orig_name]
+                elif not orig_name:
+                    for ck, cv in callee_consts.items():
+                        if "." not in ck:
+                            caller_env.setdefault(f"{local_alias}.{ck}", cv)
+        # Calling `Handler._guard(self, need)` explicitly passes `self` as arg 0.
+        call_args = list(call_node.args)
+        if is_method and not isinstance(call_node.func, a.Attribute) or (
+            is_method and isinstance(call_node.func, a.Attribute) and isinstance(call_node.func.value, a.Name)
+            and call_node.func.value.id not in ("self", "cls") and call_node.func.value.id in callee_shape.fns
+        ):
+            call_args = call_args[1:]
+        for idx, arg_node in enumerate(call_args):
+            if idx < len(pos_params):
+                ok, val = _eval_const_ast(arg_node, caller_shape.ast, caller_env)
+                param_env[pos_params[idx]] = val if ok else _UNBOUND
+        for kw in call_node.keywords:
+            if kw.arg and kw.arg in param_env:
+                ok, val = _eval_const_ast(kw.value, caller_shape.ast, caller_env)
+                param_env[kw.arg] = val if ok else _UNBOUND
+    return all_params, param_env, callee_consts
+
+
+def _is_pure_param_gate(part, a, param_names: set, callee_consts: dict) -> bool:
+    if any(isinstance(n, (a.Call, a.Subscript)) for n in a.walk(part)):
+        return False
+    seen_param = False
+    for n in a.walk(part):
+        if isinstance(n, a.Attribute):
+            if not (isinstance(n.value, a.Name) and f"{n.value.id}.{n.attr}" in callee_consts):
+                return False
+        elif isinstance(n, a.Name):
+            if n.id in param_names:
+                seen_param = True
+            elif n.id not in callee_consts:
+                return False
+    return seen_param
+
+
+def _check_py_call_gates(callee_shape, helper_name: str, call_node, caller_shape, caller_name: str,
+                         made: bool = False, hops: int = 0) -> tuple:
+    """('preserved' | 'bypassed' | 'unprovable', detail_trace, refusal_stmt)."""
+    if hops > CAUSAL_MAX_HOPS:
+        return "unprovable", f"call depth exceeds {CAUSAL_MAX_HOPS} hops", None
+    a = callee_shape.ast
+    fn = callee_shape.get(helper_name)
+    if fn is None:
+        return "unprovable", f"`{helper_name}` could not be uniquely resolved", None
+    if isinstance(fn, a.ClassDef):
+        if callee_shape.does(helper_name)[1] == "stops":
+            return _check_py_call_gates(callee_shape, helper_name + ".__call__", None, callee_shape, helper_name, hops=hops + 1)
+        return "bypassed", f"`{helper_name}` does not refuse", None
+    param_names, param_env, callee_consts = _bind_py_call_env(callee_shape, fn, call_node, caller_shape, caller_name)
+    target_fn = fn
+    if made:
+        inner = next((st for st in fn.body if isinstance(st, (a.FunctionDef, a.AsyncFunctionDef))), None)
+        if inner is None:
+            return "bypassed", f"`{helper_name}()` returns no guard function", None
+        target_fn = inner
+    short_h = helper_name.rpartition(".")[2]
+    broken = []
+    unprovable = []
+
+    def walk_block(stmts, env_now):
+        passed = False
+        for st in stmts:
+            full_env = {**callee_consts, **env_now}
+            if isinstance(st, a.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], a.Name):
+                k = st.targets[0].id
+                if k in param_names:
+                    ok, val = _eval_const_ast(st.value, a, full_env)
+                    env_now[k] = val if ok else _UNBOUND
+            if isinstance(st, (a.Expr, a.Assign, a.AnnAssign)):
+                val_node = st.value
+                if val_node is not None:
+                    sub_call, awaited = callee_shape.call(val_node)
+                    if sub_call is not None and hops + 1 > CAUSAL_MAX_HOPS:
+                        unprovable.append(f"call depth exceeds {CAUSAL_MAX_HOPS} hops")
+                        continue
+                    sub_h = callee_shape.resolve(sub_call.func, helper_name) if sub_call else ""
+                    if sub_h:
+                        sub_fn = callee_shape.get(sub_h)
+                        if isinstance(sub_fn, a.AsyncFunctionDef) and not awaited:
+                            broken.append(f"async `{sub_h.rpartition('.')[2]}()` not awaited")
+                            continue
+                        vrd, det, rst = _check_py_call_gates(callee_shape, sub_h, sub_call, callee_shape, helper_name, hops=hops + 1)
+                        if vrd == "preserved" and callee_shape.does(sub_h)[0] == "stops":
+                            return "preserved", f"{short_h}() → {det}", rst
+                        if vrd == "bypassed":
+                            broken.append(det)
+                        elif vrd == "unprovable":
+                            unprovable.append(det)
+            elif isinstance(st, a.Return):
+                v = st.value
+                if v is None:
+                    return "bypassed", f"`{short_h}()` returns early before refusing", None
+                if isinstance(v, a.Constant) and type(v.value) in (bool, type(None)):
+                    return "bypassed", f"`{short_h}()` always returns `{v.value!r}`", None
+                sub_call, awaited = callee_shape.call(v)
+                if sub_call is not None and hops + 1 > CAUSAL_MAX_HOPS:
+                    return "unprovable", f"call depth exceeds {CAUSAL_MAX_HOPS} hops", None
+                sub_h = callee_shape.resolve(sub_call.func, helper_name) if sub_call else ""
+                if sub_h:
+                    return _check_py_call_gates(callee_shape, sub_h, sub_call, callee_shape, helper_name, hops=hops + 1)
+                if not callee_shape.constant(v) and _authy(callee_shape.said(v)):
+                    ok, cval = _eval_const_ast(v, a, full_env)
+                    if ok:
+                        return "bypassed", f"`{short_h}()` evaluates to constant `{cval!r}`", None
+                    return "preserved", _quoted(callee_shape.said(v), 120), st
+                return "bypassed", f"`{short_h}()` returns without refusing", None
+            elif isinstance(st, a.Raise):
+                if passed:
+                    return "preserved", _quoted(callee_shape.said(st), 120), st
+            elif isinstance(st, (a.If, a.Assert)):
+                is_assert = isinstance(st, a.Assert)
+                how_body = "stops" if is_assert else callee_shape.leaves(st.body)
+                how_else = "" if is_assert else callee_shape.leaves(st.orelse)
+                how = how_body or how_else
+                if not how and isinstance(st, a.If):
+                    if any(isinstance(x, a.Return) for x in st.body):
+                        ok, tv = _eval_const_ast(st.test, a, full_env)
+                        if ok and bool(tv):
+                            return "bypassed", f"`{short_h}()` returns early on `{_quoted(callee_shape.said(st.test), 120)}`", None
+                        if _authy(callee_shape.said(st.test)):
+                            passed = True
+                    continue
+                parts = (st.test.values if isinstance(st.test, a.BoolOp) and isinstance(st.test.op, a.And) and how_body
+                         else [st.test])
+                gate_failed = False
+                gate_unknown = False
+                for p in parts:
+                    if _is_pure_param_gate(p, a, param_names, callee_consts):
+                        ok, gv = _eval_const_ast(p, a, full_env)
+                        if is_assert or (not how_body and how_else):
+                            gv = (not bool(gv)) if ok else _UNBOUND
+                        if ok and not bool(gv):
+                            if isinstance(p, a.Compare) and len(p.ops) == 1:
+                                _, lv = _eval_const_ast(p.left, a, full_env)
+                                _, rv = _eval_const_ast(p.comparators[0], a, full_env)
+                                broken.append(_quoted(f"{callee_shape.said(p)} false ({lv!r} vs {rv!r})", 120))
+                            else:
+                                broken.append(f"{_quoted(callee_shape.said(p), 120)} false")
+                            gate_failed = True
+                            break
+                        if not ok:
+                            unprovable.append(f"unprovable gate `{_quoted(callee_shape.said(p), 120)}`")
+                            gate_unknown = True
+                            break
+                if gate_failed or gate_unknown:
+                    continue
+                # Check if a local decision helper in the condition was gutted to a constant boolean.
+                const_bypass = ""
+                for p in parts:
+                    neg = isinstance(p, a.UnaryOp) and isinstance(p.op, a.Not)
+                    inner_c = p.operand if neg else p
+                    if isinstance(inner_c, a.Call):
+                        dec_h = callee_shape.resolve(inner_c.func, helper_name)
+                        if dec_h:
+                            is_c, cval = _always_const_return(callee_shape, dec_h)
+                            if is_c and ((neg and cval is True) or (not neg and not cval)):
+                                const_bypass = f"`{dec_h.rpartition('.')[2]}()` always returns `{cval!r}`"
+                                break
+                if const_bypass:
+                    broken.append(const_bypass)
+                    continue
+                exits_text = "" if is_assert else " ".join(
+                    callee_shape.said(x) for x in (*st.body, *st.orelse) if isinstance(x, (a.Raise, a.Return, a.Expr))
+                )
+                if not callee_shape.constant(st.test) and _authy(callee_shape.said(st.test) + " " + exits_text):
+                    ref_txt = "assert" if is_assert else _quoted(exits_text.strip(), 42)
+                    return "preserved", f"{_quoted(callee_shape.said(st.test), 48)} → {ref_txt}", st
+            elif isinstance(st, (a.With, a.AsyncWith)):
+                got = walk_block(st.body, env_now)
+                if got[0] == "preserved":
+                    return got
+            elif isinstance(st, a.Try):
+                if any(callee_shape.leaves(h.body) == "stops" and _authy(callee_shape.said(h)) for h in st.handlers) and any(
+                        isinstance(n, a.Call) for x in st.body for n in a.walk(x)):
+                    return "preserved", f"try/except → {short_h}() refuses", st
+                if not callee_shape.swallows(st):
+                    got = walk_block(st.body, env_now)
+                    if got[0] == "preserved":
+                        return got
+        return "", "", None
+
+    body_stmts = target_fn.body[1:] if a.get_docstring(target_fn) is not None else target_fn.body
+    vrd, det, rst = walk_block(body_stmts, dict(param_env))
+    if vrd:
+        return vrd, det, rst
+    if broken:
+        return "bypassed", broken[0], None
+    if unprovable:
+        return "unprovable", unprovable[0], None
+    return "bypassed", f"`{short_h}()` has no reachable refusal", None
+
+
+def _make_causal_slice(path: str, lines: list, start_line: int, end_line: int, symbol: str) -> CausalSlice:
+    import hashlib
+    texts = [l.text if hasattr(l, "text") else str(l) for l in lines]
+    s = max(1, min(start_line, max(1, len(texts))))
+    e = max(s, min(end_line, max(1, len(texts))))
+    prefix_bytes = sum(len(texts[i].encode("utf-8", "replace")) + 1 for i in range(s - 1))
+    span_str = "\n".join(texts[s - 1:e]) + ("\n" if texts else "")
+    span_bytes = span_str.encode("utf-8", "replace")
+    return CausalSlice(
+        path=path,
+        start_byte=prefix_bytes,
+        end_byte=prefix_bytes + len(span_bytes),
+        start_line=s,
+        end_line=e,
+        symbol=symbol,
+        sha256=hashlib.sha256(span_bytes).hexdigest(),
+    )
+
+
+def _node_slice(path: str, shape, node, symbol: str) -> CausalSlice:
+    s = getattr(node, "lineno", 1)
+    e = getattr(node, "end_lineno", s)
+    return _make_causal_slice(path, shape.lines, s, e, symbol)
+
+
+def _build_level_guard_proof(path: str, old, new, l, guard: str, table: str) -> CausalProof:
+    a = new.ast
+    slices = []
+    caller_name = old.at(l.old).rpartition(".")[2]
+    for q in new.by_name.get(caller_name, ())[:1]:
+        fn = new.get(q)
+        if fn is not None:
+            slices.append(_node_slice(path, new, fn, q))
+    table_node = next((st for st in new.tree.body if isinstance(st, a.Assign) and len(st.targets) == 1
+                       and isinstance(st.targets[0], a.Name) and st.targets[0].id == table), None)
+    if table_node is not None:
+        slices.append(_node_slice(path, new, table_node, table))
+    guard_q = next(iter(new.by_name.get(guard, ())), "")
+    guard_fn = new.get(guard_q) if guard_q else None
+    if guard_fn is not None:
+        slices.append(_node_slice(path, new, guard_fn, guard_q))
+        for sub_q in sorted(new.reaches(guard_q)):
+            if len(slices) >= CAUSAL_MAX_SYMBOLS:
+                break
+            sub_fn = new.get(sub_q)
+            if sub_fn is not None:
+                slices.append(_node_slice(path, new, sub_fn, sub_q))
+    was = old.around(old.at(l.old), l.old)
+    routes = sorted({n for t in (was[2] if was else ()) for n in re.findall(r"([A-Za-z_]\w*)\(", t) if n in old.by_name})
+    route_lbl = ",".join(routes) or caller_name
+    consts = new.single_consts()
+    lvl_names = []
+    if table_node is not None and isinstance(table_node.value, a.Tuple):
+        for r in table_node.value.elts:
+            if isinstance(r, a.Tuple) and any(new.said(elt).rpartition(".")[2] in routes for elt in r.elts):
+                for elt in r.elts:
+                    if isinstance(elt, a.Name) and elt.id in consts:
+                        lvl_names.append(f"{elt.id}={consts[elt.id]}")
+                    elif isinstance(elt, a.Constant) and type(elt.value) is int:
+                        lvl_names.append(str(elt.value))
+    lvl_lbl = ",".join(dict.fromkeys(lvl_names)) or "level"
+    ref_detail = "refusal preserved"
+    if guard_fn is not None:
+        g_params = {x.arg for x in guard_fn.args.args if x.arg not in ("self", "cls")}
+        for st in guard_fn.body:
+            if isinstance(st, a.If) and len(st.body) == 1 and isinstance(st.body[0], a.Raise):
+                if not g_params or any(isinstance(n, a.Name) and n.id in g_params for n in a.walk(st.test)):
+                    ref_detail = f"{_quoted(new.said(st.test), 44)} → {_quoted(new.said(st.body[0]), 36)}"
+                    break
+    trace = f"PROVEN_REFUSAL_PRESERVED: {table}[{route_lbl}] → {guard}({lvl_lbl}) → {ref_detail}"
+    return CausalProof("PROVEN_REFUSAL_PRESERVED", trace, tuple(slices[:CAUSAL_MAX_SYMBOLS]))
+
+
+def _resolve_py_import_paths(from_file: str, mod_spec: str, level: int) -> list:
+    parts = [p for p in (mod_spec or "").split(".") if p]
+    if level > 0:
+        base_parts = [p for p in os.path.dirname(from_file).split("/") if p]
+        up = level - 1
+        if up > len(base_parts):
+            return []
+        prefix = base_parts[:len(base_parts) - up] + parts
+        rel = "/".join(prefix)
+        return [f"{rel}.py", f"{rel}/__init__.py"] if rel else ["__init__.py"]
+    if not parts:
+        return []
+    rel = "/".join(parts)
+    cands = []
+    cur_dir = os.path.dirname(from_file)
+    if cur_dir:
+        cands.extend([f"{cur_dir}/{rel}.py", f"{cur_dir}/{rel}/__init__.py"])
+    cands.extend([f"{rel}.py", f"{rel}/__init__.py", f"src/{rel}.py", f"src/{rel}/__init__.py"])
+    return list(dict.fromkeys(cands))
+
+
+def _load_py_shape_for_path(c: Change, path: str):
+    cache = c.__dict__.setdefault("_causal_py_cache", {})
+    if path not in cache:
+        shape = None
+        if c.read_head is not None:
+            raw = c.read_head(path)
+            if raw is not None and len(raw) <= CAUSAL_MAX_BYTES:
+                text = raw.decode("utf-8", "replace")
+                dlines = [DLine("+", ln, 0, idx) for idx, ln in enumerate(text.splitlines(), 1)]
+                try:
+                    shape = _PyShape(dlines)
+                except (SyntaxError, ValueError, RecursionError, MemoryError):
+                    shape = None
+        cache[path] = shape
+    return cache[path]
+
+
+def _py_imports_map(shape) -> dict:
+    """local_alias -> (level, module_spec, imported_attr_or_None)."""
+    a, out = shape.ast, {}
+    for st in shape.tree.body:
+        if isinstance(st, a.ImportFrom):
+            for n in st.names:
+                if n.name != "*":
+                    out[n.asname or n.name] = (st.level or 0, st.module or "", n.name)
+        elif isinstance(st, a.Import):
+            for n in st.names:
+                alias = n.asname or n.name.split(".")[0]
+                out[alias] = (0, n.name, None if not n.asname else "")
+    return out
+
+
+def _causal_slice_py_auth(c: Change, f: FileDiff, l) -> tuple:
+    """Follow a removed Python auth check to where it may have gone: (file, function, proof) when a call that runs before the
+    work still refuses the same people, ("", "", proof) when it can be said why not, ("", "", None) when there is nothing to say."""
+    if not f.path.endswith(".py"):
+        return "", "", None
+    slices, fn_short = [], ""
+    said_as = lambda verdict, said: CausalProof(verdict, f"{verdict}: {said}", tuple(slices))
+    bypassed = lambda said: said_as("PROVEN_GUARD_BYPASSED", said)
+    unprovable = lambda said: said_as("UNPROVABLE_INDIRECTION", said)
+    shapes = _shapes(c, f)
+    if not shapes or not isinstance(shapes[1], _PyShape):
+        return "", "", unprovable(f"{f.path}:{l.old} → partial diff without full file context → cannot prove refusal preserved")
+    old, new = shapes
+    a = new.ast
+    old_fn_q = old.at(l.old)
+    if not old_fn_q:
+        return "", "", unprovable(f"{f.path}:{l.old} → outside function scope → cannot prove refusal preserved")
+    old_check, under, after = old.around(old_fn_q, l.old) or (l.text, set(), set())
+    fn_short = old_fn_q.rpartition(".")[2]
+    new_fn_q = old_fn_q if new.get(old_fn_q) is not None else next(iter(new.by_name.get(fn_short, ())), "")
+    new_fn = new.get(new_fn_q) if new_fn_q else None
+    if new_fn is None or isinstance(new_fn, a.ClassDef):
+        return "", "", None
+    slices.append(_node_slice(f.path, new, new_fn, new_fn_q))
+    imports = _py_imports_map(new)
+
+    def add_slice(path, shape, node, symbol):
+        if len(slices) >= CAUSAL_MAX_SYMBOLS:
+            return False
+        sl = _node_slice(path, shape, node, symbol)
+        if sl not in slices:
+            slices.append(sl)
+        return True
+
+    # 1. Guards imported from another file: decorators, FastAPI's Depends and Security, calls before the work.
+    candidates = []   # (the call or None, imported name, attribute, how it is placed, why it cannot refuse here)
+
+    def candidate(call, target, how, issue=""):
+        if isinstance(target, a.Name) and target.id in imports:
+            candidates.append((call, target.id, "", how, issue))
+        elif isinstance(target, a.Attribute) and isinstance(target.value, a.Name) and target.value.id in imports:
+            candidates.append((call, target.value.id, target.attr, how, issue))
+
+    for d in new_fn.decorator_list:
+        made = isinstance(d, a.Call)
+        candidate(d if made else None, d.func if made else d, "decorator")
+    for x in (*new_fn.decorator_list, *new_fn.args.defaults, *(k for k in new_fn.args.kw_defaults if k),
+              *(g.annotation for g in a.walk(new_fn.args) if isinstance(g, a.arg) and g.annotation)):
+        for sub in a.walk(x):
+            if isinstance(sub, a.Call) and sub.args and new.said(sub.func).rpartition(".")[2] in ("Depends", "Security"):
+                arg = sub.args[0]
+                made = isinstance(arg, a.Call)
+                candidate(arg if made else None, arg.func if made else arg, "depends_made" if made else "depends")
+
+    worked = False   # has the work the check stood before begun?
+
+    def scan(stmts, only_if="", swallowed=False):
+        nonlocal worked
+        for st in stmts:
+            too_late = "runs after guarded work" if worked else f"gated by `{only_if}`" if only_if else ""
+            if isinstance(st, (a.Expr, a.Assign, a.AnnAssign, a.Return)):
+                call, awaited = new.call(st.value) if st.value is not None else (None, False)
+                if call is not None:
+                    how = "return" if isinstance(st, a.Return) else "call"
+                    candidate(call, call.func, how + ("" if awaited else "_sync"),
+                              too_late or ("exception swallowed by try/except" if swallowed else ""))
+            elif isinstance(st, (a.If, a.Assert)):
+                exits = isinstance(st, a.Assert) or new.leaves(st.body) or new.leaves(st.orelse)
+                for sub in a.walk(st.test):
+                    if isinstance(sub, a.Call):
+                        awaited = f"await {new.said(sub)}" in new.said(st.test)
+                        candidate(sub, sub.func, "if_cond" + ("" if awaited else "_sync"),
+                                  too_late or ("" if exits else "condition does not refuse"))
+                if isinstance(st, a.If):
+                    cond = new.said(st.test)
+                    scan(st.body, only_if if cond in under else only_if or _quoted(cond, 36), swallowed)
+            elif isinstance(st, (a.With, a.AsyncWith)):
+                scan(st.body, only_if, swallowed)
+            elif isinstance(st, a.Try):
+                scan(st.body, only_if, swallowed or new.swallows(st))
+            if new.said(st) in after and new.said(st) != "return":
+                worked = True
+
+    scan(new_fn.body)
+
+    why_not = None   # the best reason found so far; a proven bypass says more than something unknown
+    for call_node, alias, attr, how, issue in candidates:
+        level, module, imported = imports[alias]
+        name = attr or imported
+        if not name:
+            continue
+        t_path, t_shape = next(((p, shape) for p in _resolve_py_import_paths(f.path, module, level)
+                                for shape in [_load_py_shape_for_path(c, p)] if shape is not None), ("", None))
+        if t_shape is None:
+            if _auth_ident(name) or _auth_ident(module.rpartition(".")[2]):
+                why_not = why_not or unprovable(f"{f.path}:{fn_short} → {module or '.'}:{name} → unresolved external/missing module")
+            continue
+        t_fn = t_shape.get(name)
+        if t_fn is None:
+            why_not = why_not or unprovable(f"{f.path}:{fn_short} → {t_path}:{name} → symbol not uniquely defined")
+            continue
+        for q in (name, *sorted(t_shape.reaches(name))):
+            node = t_shape.get(q)
+            if node is not None and not add_slice(t_path, t_shape, node, q):
+                return "", "", unprovable(f"{f.path}:{fn_short} → {t_path}:{name} → symbol budget ({CAUSAL_MAX_SYMBOLS}) exceeded")
+        call = _quoted(new.said(call_node), 44) if call_node is not None else f"{name}()"
+        where = f"{f.path}:{fn_short} → {t_path}:{call}"
+        direct, wraps = t_shape.does(name)
+        made = how == "depends_made" or how == "decorator" and call_node is not None and wraps != ""
+        if not issue and isinstance(t_fn, a.AsyncFunctionDef) and how.endswith("_sync"):
+            issue = "async coroutine not awaited"
+        if not issue and (wraps if made or how == "decorator" else direct) == "answers" and how.startswith(("call", "depends")):
+            issue = "boolean answer discarded"
+        verdict = detail = ""
+        if not issue:
+            verdict, detail, _ = _check_py_call_gates(t_shape, name, call_node, new, new_fn_q, made=made, hops=1)
+            issue = detail if verdict == "bypassed" else ""
+        if issue:
+            why_not = bypassed(f"{where} → {issue} → refusal unreachable")
+            continue
+        if verdict == "unprovable":
+            why_not = why_not or unprovable(f"{where} → {detail}")
+            continue
+        # A helper that decides, and moved to the other file with the guard, has to say the same there.
+        changed = next((h for h in {name} | {q.rpartition(".")[2] for q in t_shape.reaches(name)}
+                        if h in old.by_name and _plainly(old, h) and _plainly(t_shape, h) != _plainly(old, h)), "")
+        if changed:
+            why_not = bypassed(f"{where} → `{changed}()` predicate changed during move")
+            continue
+        _, bound, _ = _bind_py_call_env(t_shape, t_fn, call_node, new, new_fn_q)   # so that role='admin' counts as asked for
+        values = " ".join(v for v in bound.values() if isinstance(v, str))
+        if not _asks_enough(old_check or l.text, t_shape.asks_for(name), f"{call} {values}"):
+            why_not = bypassed(f"{where} → weaker privilege/subject check than `{_quoted(old_check or l.text, 36)}`")
+            continue
+        return t_path, name, said_as("PROVEN_REFUSAL_PRESERVED", f"{where} → {detail}")
+    if why_not is not None:
+        return "", "", why_not
+
+    # 2. In this file: the row of a route table, or a call such as `self._guard(OPEN)`, that lets everyone through.
+    def judged(call, guard, where):
+        """The proof that this call of `guard` refuses nobody, or that nobody can tell; None when it may refuse."""
+        verdict, detail, _ = _check_py_call_gates(new, guard, call, new, new_fn_q, hops=1)
+        return (bypassed(f"{where} → {detail} → refusal unreachable") if verdict == "bypassed" else
+                unprovable(f"{where} → {detail}") if verdict == "unprovable" else None)
+
+    stored = [n.id if isinstance(n, a.Name) else n.attr for n in a.walk(new.tree)
+              if isinstance(n, (a.Name, a.Attribute)) and not isinstance(n.ctx, a.Load)]
+    old_routes = {n for t in after for n in re.findall(r"([A-Za-z_]\w*)\(", t) if n in old.by_name}
+    tables = {}   # name -> its rows, or None when it is not a plain table
+    for st in new.tree.body:
+        if isinstance(st, a.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], a.Name):
+            plain = isinstance(st.value, a.Tuple) and st.value.elts and all(isinstance(r, a.Tuple) for r in st.value.elts)
+            tables[st.targets[0].id] = [r.elts for r in st.value.elts] if plain else None
+
+    for loop in a.walk(new_fn):
+        if not (isinstance(loop, a.For) and isinstance(loop.iter, a.Name) and loop.iter.id in tables):
+            continue
+        table, rows = loop.iter.id, tables[loop.iter.id]
+        if rows is None or stored.count(table) > 1:
+            return "", "", unprovable(f"{fn_short} → `{table}` dynamically assigned or rebound → cannot prove refusal preserved")
+        cols = [t.id for t in loop.target.elts if isinstance(t, a.Name)] if isinstance(loop.target, a.Tuple) else []
+        if not cols or len(cols) != len(loop.target.elts) or any(len(r) != len(cols) for r in rows):
+            continue
+        for sub in (n for n in a.walk(loop) if isinstance(n, a.Call)):
+            guard = new.resolve(sub.func, new_fn_q)
+            if not guard or len(sub.args) != 1:
+                continue
+            if new.get(guard) is not None:
+                add_slice(f.path, new, new.get(guard), guard)
+            short, need = guard.rpartition(".")[2], sub.args[0]
+            if not (isinstance(need, a.Name) and need.id in cols):   # `self._guard(OPEN)` inside the loop
+                proof = judged(sub, guard, f"{fn_short} → {_quoted(new.said(sub), 36)}")
+                if proof and proof.verdict == "PROVEN_GUARD_BYPASSED":
+                    return "", "", proof
+                continue
+            if sum(isinstance(n, a.Name) and n.id == need.id and not isinstance(n.ctx, a.Load) for n in a.walk(new_fn)) > 1:
+                return "", "", bypassed(f"{fn_short} → `{need.id}` overwritten before `{short}()` → guard level defeated")
+            for row in rows:
+                for route in (r for r in old_routes if any(new.said(x).rpartition(".")[2] == r for x in row)):
+                    level = row[cols.index(need.id)]
+                    proof = judged(a.Call(func=sub.func, args=[level], keywords=[]), guard, f"{table}[{route}] → {short}({new.said(level)})")
+                    if proof:
+                        return "", "", proof
+
+    worked = False
+    for st in new_fn.body:
+        for sub in (n for n in a.walk(st) if isinstance(n, a.Call)):
+            guard = new.resolve(sub.func, new_fn_q)
+            node = new.get(guard) if guard and guard != new_fn_q else None
+            if node is None or isinstance(node, a.ClassDef) or not (
+                    any(new.does(guard)) or _authy(new.said(node)) or _auth_ident(guard.rpartition(".")[2]) or "guard" in guard.lower()):
+                continue
+            add_slice(f.path, new, node, guard)
+            where = f"{fn_short} → {re.sub(r'^(?:self|cls)[.]', '', _quoted(new.said(sub), 40))}"
+            proof = judged(sub, guard, where) or (bypassed(f"{where} runs after guarded work → refusal too late") if worked else None)
+            if proof:
+                return "", "", proof
+        if new.said(st) in after and new.said(st) != "return":
+            worked = True
+    return "", "", None
+
+
+# ── structural alpha-normalized helper extraction (Rust / TS / JS / Go) ─────
+
+_BRACE_CODE_EXT = re.compile(r"\.(?:rs|go|[cm]?[jt]sx?)$", re.I)
+_BRACE_FN_HEAD = _Pattern(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+|export\s+(?:default\s+)?|async\s+|unsafe\s+|const\s+)*"
+    r"(?:fn\s+([A-Za-z_]\w*)|func\s+(?:\(\s*(?:\w+\s+)?\*?([A-Za-z_]\w*)\s*\)\s*)?([A-Za-z_]\w*)|"
+    r"function\s*\*?\s*([A-Za-z_$][\w$]*))\s*(?:<[^{;]*?>)?\s*\("
+)
+_RUST_IMPL_HEAD = re.compile(r"^\s*impl(?:\s*<[^>]*>)?\s+(?:[\w:]+\s+for\s+)?([A-Za-z_]\w*)")
+_CONST_INT_DEF = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+|export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*(0x[0-9a-fA-F_]+|\d[\d_]*)\s*;?\s*$")
+_BRACE_KEYWORDS = _KEYWORDS | _LANG_WORDS | {
+    "fn", "pub", "mut", "match", "Some", "None", "Ok", "Err", "usize", "u64", "u32", "u16", "u8",
+    "isize", "i64", "i32", "i16", "i8", "f64", "f32", "str", "Vec", "Box", "Result", "Option",
+    "func", "defer", "go", "chan", "map", "range", "select", "fallthrough", "interface", "package", "import",
+}
+_WRITE_EFFECT_RE = _Pattern(
+    r"\.(?:write_all|write_vectored|write|flush|send|execute|save|insert|update|delete|Write|WriteString)\s*\("
+    r"|\b(?:fs::write|File::create|io::copy|os\.WriteFile|fs\.writeFile\w*|res\.(?:send|json|end))\s*\("
+)
+_DYN_ALLOC_OR_FEED_RE = _Pattern(
+    r"\b(?:Vec::with_capacity|Buffer\.alloc(?:Unsafe)?|make\s*\(\s*\[\]|inflate)\s*\("
+    r"|\bvec!\s*\[\s*[^;\]]+;\s*([A-Za-z_]\w*|\d[\d_\s*]*)\s*\]"
+    r"|\.(?:feed|reserve|resize)\s*\("
+)
+_ERR_EXIT_RE = _Pattern(
+    r"\b(?:return\s+Err\s*\(|Err\s*\(|bail!\s*\(|ensure!\s*\(|panic!\s*\(|throw\b|return\s+(?:[^;\n]*,\s*)?(?:err\b|fmt\.Errorf|errors\.New)|"
+    r"res\.status\(\s*4\d\d|abort\s*\()"
+)
+
+
+def _brace_units(lines: list, path: str) -> tuple:
+    """(fns, consts, raw_clean) for a Rust/Go/TS/JS file:
+    fns: [(qual_name, bare_name, start_1idx, end_1idx, is_async)]
+    consts: {NAME: canonical_int_str} for single-assignment integer constants."""
+    raw = ["" if is_comment(l.text) else _strip_trailing_comment(l.text) for l in lines]
+    bare = [_bare_code(t) for t in raw]
+    const_seen, const_counts = {}, {}
+    for t in raw:
+        m = _CONST_INT_DEF.match(t)
+        if m:
+            k, v = m.group(1), m.group(2).replace("_", "").lower()
+            try:
+                val_s = str(int(v, 16 if v.startswith("0x") else 10))
+            except ValueError:
+                val_s = v
+            const_seen[k] = val_s
+            const_counts[k] = const_counts.get(k, 0) + 1
+    consts = {k: v for k, v in const_seen.items() if const_counts.get(k) == 1}
+
+    depth = 0
+    impl_stack = []   # [(impl_type, open_depth)]
+    fns = []
+    i = 0
+    n_lines = len(bare)
+    while i < n_lines:
+        t = bare[i]
+        im = _RUST_IMPL_HEAD.match(t) if path.endswith(".rs") else None
+        if im and "{" in t:
+            impl_stack.append((im.group(1), depth + 1))
+        fm = _BRACE_FN_HEAD.match(t)
+        if fm:
+            fn_bare = fm.group(1) or fm.group(3) or fm.group(4)
+            go_recv = fm.group(2) or ""
+            is_async = bool(re.search(r"\basync\b", t))
+            # Find opening `{` of function signature (may span a few lines)
+            sig_end = i
+            p_bal = 0
+            found_brace = False
+            while sig_end < min(n_lines, i + 12):
+                st_line = bare[sig_end]
+                for ch in st_line:
+                    if ch == "(":
+                        p_bal += 1
+                    elif ch == ")":
+                        p_bal = max(0, p_bal - 1)
+                    elif ch == "{" and p_bal == 0:
+                        found_brace = True
+                        break
+                    elif ch == ";" and p_bal == 0:
+                        break
+                if found_brace or (";" in st_line and p_bal == 0):
+                    break
+                sig_end += 1
+            if found_brace:
+                b_depth = 0
+                end_i = i
+                for j in range(i, n_lines):
+                    b_depth += bare[j].count("{") - bare[j].count("}")
+                    if j >= sig_end and b_depth <= 0:
+                        end_i = j
+                        break
+                else:
+                    end_i = n_lines - 1
+                owner = go_recv or (impl_stack[-1][0] if impl_stack else "")
+                sep = "::" if path.endswith(".rs") else "."
+                qual = f"{owner}{sep}{fn_bare}" if owner else fn_bare
+                fns.append((qual, fn_bare, i + 1, end_i + 1, is_async))
+        for ch in t:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+                while impl_stack and depth < impl_stack[-1][1]:
+                    impl_stack.pop()
+        i += 1
+    return fns, consts, raw
+
+
+def _names_only(text: str) -> str:
+    """An expression without borrows and dereferences, and with `self.x` as one name."""
+    s = re.sub(r"\b(?:self|this)\.", "$self_", text)
+    s = re.sub(r"&\s*mut\b\s*", "", s)
+    s = re.sub(r"(?<![\w)\]}])&(?!&)\s*", "", s)   # a borrow, not `a & b`
+    return re.sub(r"(?:^|(?<=[(\[,;=!<>|&?:+\-]))\s*\*(?=[A-Za-z_])", " ", s).strip()   # a dereference, not `a * b`
+
+
+def _alpha_guard_skeleton(line_text: str, next_lines: list, consts: dict, path: str) -> tuple:
+    """Return (skeleton_str, kind_tag, has_error_refusal, renamed_names) for a guard line in Rust/Go/TS/JS.
+    Local variables are consistently alpha-renamed ($0, $1, ...), while ALL operators, comparators,
+    literals/constants, and called function/method/field names are preserved verbatim."""
+    t = _strip_trailing_comment(line_text).strip()
+    bare = _bare_code(t)
+    g = _GUARD.match(bare)
+    if g and g.group(1) in ("if", "unless", "guard"):
+        # Extract condition up to opening `{` (or refusal keyword on one-line guard)
+        cond = re.sub(r"^\s*(?:\}\s*)?(?:else\s+)?(?:if|unless|guard)\b\s*", "", bare)
+        inline_tail = ""
+        if "{" in cond:
+            cond, _, inline_tail = cond.partition("{")
+        elif _ONE_LINE_GUARD.match(bare):
+            parts = _EXIT_SPLIT.split(cond, 1)
+            cond = parts[0]
+            inline_tail = bare[len(bare) - len(parts[-1]) - 10:]
+        cond = cond.strip()
+        if cond.startswith("(") and cond.endswith(")"):
+            # Strip outer parens in JS/TS if balanced
+            bal, ok = 0, True
+            for idx, ch in enumerate(cond):
+                bal += (ch == "(") - (ch == ")")
+                if bal == 0 and idx < len(cond) - 1:
+                    ok = False
+                    break
+            if ok:
+                cond = cond[1:-1].strip()
+        refusal_win = " ".join([inline_tail, *(_strip_trailing_comment(x).strip() for x in next_lines[:4])])
+        # Stop refusal window at closing brace of the `if` block
+        refusal_body = refusal_win.partition("}")[0] if (inline_tail.strip() == "" and "}" in refusal_win) else refusal_win
+        has_err = bool(_ERR_EXIT_RE.search(refusal_body))
+        kind_tag = "if"
+    elif _BARE_CHECK.match(bare):
+        cond = bare.rstrip(";").strip()
+        has_q = cond.endswith("?")
+        if path.endswith(".rs"):
+            # In Rust, a Result-returning check like `check_cancelled()?` must preserve `?` or `return`!
+            has_err = has_q or cond.startswith(("assert", "return "))
+        else:
+            has_err = True
+        kind_tag = "call_q" if has_q else "call"
+    else:
+        return "", "", False, ()
+
+    s = _names_only(cond)
+    # Replace `<CONST> as <ty>` or `<CONST>` with its single-assignment integer literal value
+    if consts:
+        s = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+as\s+(?:u?size|u(?:8|16|32|64|128)|i(?:8|16|32|64|128))\b",
+                   lambda m: consts.get(m.group(1), m.group(0)), s)
+        s = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\b",
+                   lambda m: consts[m.group(1)] if m.group(1) in consts else m.group(0), s)
+    # Normalize numeric literals (`0x0403_4b50` -> `67324752`, `1_000` -> `1000`) so hex/underscore formatting matches,
+    # while any changed threshold (`30` -> `29`) produces a different integer!
+    def norm_num(m):
+        raw_n = m.group(0).replace("_", "").lower()
+        try:
+            return str(int(raw_n, 16 if raw_n.startswith("0x") else 10))
+        except ValueError:
+            return raw_n
+    s = re.sub(r"\b(?:0x[0-9a-fA-F_]+|\d[\d_]*)\b", norm_num, s)
+
+    # Tokenize keeping ALL operators/punctuation exact, alpha-renaming only local variable identifiers!
+    tok_rx = re.compile(r"[A-Za-z_$][\w$]*|\d+|==|!=|<=|>=|&&|\|\||::|->|=>|[^\s]")
+    raw_toks = tok_rx.findall(s)
+    alpha_map = {}
+    norm_toks = []
+    for idx, tok in enumerate(raw_toks):
+        if re.match(r"^[A-Za-z_$]", tok):
+            prev_t = raw_toks[idx - 1] if idx > 0 else ""
+            next_t = raw_toks[idx + 1] if idx + 1 < len(raw_toks) else ""
+            # Keep keywords, method/field names (after `.` or `::`), function/macro/type names (before `(`, `!`, `::`)
+            if (tok in _BRACE_KEYWORDS or prev_t in (".", "::") or next_t in ("(", "!", "::")):
+                norm_toks.append(tok)
+            else:
+                if tok not in alpha_map:
+                    alpha_map[tok] = f"${len(alpha_map)}"
+                norm_toks.append(alpha_map[tok])
+        else:
+            norm_toks.append(tok)
+    return " ".join(norm_toks), kind_tag, has_err, tuple(alpha_map)
+
+
+def _line_has_untrusted_effect(raw_line: str, consts: dict) -> tuple:
+    """(has_write, has_dyn_alloc_or_feed) on a stripped code line."""
+    if not raw_line.strip():
+        return False, False
+    has_w = bool(_WRITE_EFFECT_RE.search(raw_line))
+    has_a = False
+    for m in _DYN_ALLOC_OR_FEED_RE.finditer(raw_line):
+        sz = m.group(1)
+        if sz is not None:
+            # `vec![0; 128 * 1024]` or `vec![0; SCRATCH]` where SCRATCH is a file constant is fixed-size, not untrusted!
+            cleaned = sz.replace("_", "").strip()
+            if re.fullmatch(r"[\d\s*]+", cleaned) or cleaned in consts:
+                continue
+        has_a = True
+        break
+    return has_w, has_a
+
+
+def _blocks_around(raw: list, start: int, line: int, before: str = "") -> list:
+    """The heads of the blocks inside the function at `start` that `line` stands in; `before` is what precedes it on its line."""
+    stack = []
+    for t in (*raw[start - 1:line - 1], before):
+        code = _bare_code(t)
+        for i, ch in enumerate(code):
+            if ch == "{":
+                stack.append(norm(code[:i]))
+            elif ch == "}" and stack:
+                stack.pop()
+    return stack[1:] + (["else"] if re.search(r"\belse\b", before) else [])
+
+
+def _bound_names(raw: list, head: int, call: str, name: str):
+    """{parameter: what the call passes for it} for a function whose head is at `head`, or None when they cannot be paired."""
+    params = _params(" ".join(raw[head - 1:head + 9]), name)
+    if params is None:
+        return None
+    params = [x for x in _split_top_params(params) if not re.match(r"&?\s*(?:'\w+\s+)?(?:mut\s+)?self\b", x)]
+    names = [re.match(r"(?:mut\s+)?([A-Za-z_$][\w$]*)", x) for x in params]
+    passed = [_names_only(x) for x in _split_top_params(_params(call, name) or "")]
+    return {m.group(1): x for m, x in zip(names, passed)} if all(names) and len(names) == len(passed) else None
+
+
+def _is_assigned(names, lines: list) -> bool:
+    """Is one of these names given another value on these lines? Then a check on it is a check on something else."""
+    said = [re.escape(n).replace(r"\$self_", r"(?:self|this)\.") for n in names]
+    return any(re.search(rf"(?<![\w$.]){n}\b[^=!<>;]*(?::=|[-+*/%|&^]?=(?![=>]))", t) for n in said for t in lines)
+
+
+def _error_goes_up(path: str, raw: list, line: int, last: int, at: int, guard: str) -> bool:
+    """Does the call at `raw[line - 1][at:]` hand on the refusal of the helper whose check is `guard`?"""
+    text = " ".join(_bare_code(t) for t in raw[line - 1:min(last, line + 4)])
+    end = _balanced_end(text, text.index("(", at))
+    returned = re.search(r"\breturn\s*$", text[:at])
+    if path.endswith(".rs"):
+        return bool(returned or re.match(r"\s*(?:\.await)?\s*(?:\.map_err\s*\(|\?)", text[end:]) or line == last - 1 and not text[end:].strip(" }"))
+    if path.endswith(".go"):
+        return bool(returned or re.search(r"!=\s*nil\s*\{\s*(?:return|panic|log\.Fatal)", text[end:]))
+    return bool(returned) or bool(re.search(r"\bthrow\b", guard))   # a helper that only sends an answer stops itself, not its caller
+
+
+def _moved_validation_helper(c: Change, f: FileDiff, l):
+    """Rust, Go, TypeScript, JavaScript: a check that moved into a helper of the same file, or up into the caller of a helper that
+    is gone. (function, proof), or None unless everything holds: the same comparison of the same values, on every path, with
+    the refusal handed on, and before every write and allocation it stood before."""
+    if not _BRACE_CODE_EXT.search(f.path):
+        return None
+    old_lines, new_lines = _whole(c, f, "-"), _whole(c, f, "+")
+    if not old_lines or not new_lines:
+        return None
+    old_fns, old_consts, old_raw = _brace_units(old_lines, f.path)
+    new_fns, new_consts, new_raw = _brace_units(new_lines, f.path)
+    around = [(e - s, q, b, s, e) for q, b, s, e, _ in old_fns if s <= l.old <= e]
+    if not around:
+        return None
+    _, old_qual, old_bare, old_s, old_e = min(around)
+    skeleton = lambda raw, n, last, consts: _alpha_guard_skeleton(raw[n - 1], raw[n:min(last, n + 4)], consts, f.path)
+    old_skel, old_tag, old_err, old_ids = skeleton(old_raw, l.old, old_e, old_consts)
+    if not old_skel or not old_err:
+        return None
+
+    def effects(raw, consts, first, before):
+        """(a write, an allocation or feed) on the lines from `first` up to `before`."""
+        got = [_line_has_untrusted_effect(t, consts) for t in raw[first - 1:before - 1]]
+        return any(w for w, _ in got), any(a for _, a in got)
+    later = lambda was, now: any(y and not x for x, y in zip(was, now))   # something now happens first that did not
+    before_old, old_blocks = effects(old_raw, old_consts, old_s, l.old), _blocks_around(old_raw, old_s, l.old, old_raw[l.old - 1].partition("if")[0])
+    old_text = {norm(t) for t in old_raw}
+    is_new = lambda first, before: [t for t in new_raw[first - 1:before - 1] if norm(t) not in old_text]
+    calls = lambda name, raw, first, last: ((n, m) for n in range(first + 1, last + 1)
+                                            for m in [re.search(rf"(?<![\w$]){re.escape(name)}\s*\(", _bare_code(raw[n - 1]))] if m)
+    caller = next((x for x in new_fns if x[0] == old_qual), None)
+
+    for t_qual, t_bare, t_s, t_e, t_async in new_fns:
+        if t_qual == old_qual:
+            continue
+        for n in range(t_s, t_e + 1):
+            skel, tag, err, ids = skeleton(new_raw, n, t_e, new_consts)
+            if not err or (skel, tag) != (old_skel, old_tag) or later(before_old, effects(new_raw, new_consts, t_s, n)):
+                continue
+            blocks = _blocks_around(new_raw, t_s, n, new_raw[n - 1].partition("if")[0])
+            guard = " ".join(new_raw[n - 1:min(t_e, n + 4)])
+            if caller is not None:   # down into a helper
+                _, _, cs, ce, _ = caller
+                if (_is_assigned(ids, new_raw[t_s:n - 1])
+                        or any(re.search(r"\breturn\b", t) and not _ERR_EXIT_RE.search(t) for t in new_raw[t_s:n - 1])):
+                    continue
+                for at, m in calls(t_bare, new_raw, cs, ce):
+                    line = _bare_code(new_raw[at - 1])
+                    bound = _bound_names(new_raw, t_s, " ".join(map(_bare_code, new_raw[at - 1:ce]))[m.start():], t_bare)
+                    if (bound is None or [bound.get(x, x) for x in ids] != list(old_ids)
+                            or not set(blocks + _blocks_around(new_raw, cs, at, line[:m.start()])) <= set(old_blocks)
+                            or not _error_goes_up(f.path, new_raw, at, ce, m.start(), guard)
+                            or t_async and not re.search(r"\bawait\b", line)
+                            or _is_assigned(old_ids, is_new(cs + 1, at))
+                            or later(before_old, effects(new_raw, new_consts, cs, at))):
+                        continue
+                    return t_qual, CausalProof(
+                        "PROVEN_REFUSAL_PRESERVED",
+                        f"PROVEN_REFUSAL_PRESERVED: {old_qual} → {_quoted(new_raw[at - 1].strip(), 38)} → "
+                        f"{t_qual} ({_quoted(new_raw[n - 1].strip().rstrip('{').strip(), 44)}) → error return preserved",
+                        (_make_causal_slice(f.path, new_lines, cs, ce, old_qual), _make_causal_slice(f.path, new_lines, t_s, t_e, t_qual)))
+                continue
+            was = next((x for x in old_fns if x[0] == t_qual), None)   # up into the function that called the helper
+            for at, m in calls(old_bare, old_raw, was[2], was[3]) if was else ():
+                bound = _bound_names(old_raw, old_s, " ".join(map(_bare_code, old_raw[at - 1:was[3]]))[m.start():], old_bare)
+                if (bound is None or [bound.get(x, x) for x in old_ids] != list(ids)
+                        or not set(blocks) <= set(old_blocks + _blocks_around(old_raw, was[2], at))
+                        or _is_assigned(ids, is_new(t_s + 1, n))
+                        or later([x or y for x, y in zip(before_old, effects(old_raw, old_consts, was[2], at))], effects(new_raw, new_consts, t_s, n))):
+                    continue
+                return t_qual, CausalProof(
+                    "PROVEN_REFUSAL_PRESERVED",
+                    f"PROVEN_REFUSAL_PRESERVED: {old_qual} inlined into {t_qual} ({_quoted(new_raw[n - 1].strip(), 48)}) → error return preserved",
+                    (_make_causal_slice(f.path, new_lines, t_s, t_e, t_qual),))
+    return None
+
+
 # `[400, 401, 403, 404]` lists answers; it gives none. `rejectUnauthorized` is about certificates.
 _NO_REFUSAL = re.compile(r"\b[1-5]\d\d(?:\s*,\s*[1-5]\d\d){2,}\b|\brejectUnauthorized\b")
 
@@ -2339,6 +3394,19 @@ def d_removed_checks(c: Change):
                 # `raise X unless ok`, `validate(x)`. An `if` that merely has an error somewhere below it is not.
                 g = _GUARD.match(l.text)
                 nxt = h[i + 1].text if i + 1 < len(h) and h[i + 1].sign == "-" else ""
+                if not nxt and g and i + 1 < len(h) and h[i + 1].sign == "+":
+                    plus_between = []
+                    after_plus = None
+                    for x in h[i + 1:]:
+                        if x.sign == "+":
+                            plus_between.append(x)
+                        else:
+                            after_plus = x
+                            break
+                    if (after_plus is not None and after_plus.sign == " " and after_plus.old == l.old + 1
+                            and any(_DEF.match(x.text) for x in plus_between)
+                            and re.match(r"^\s*(?:raise|throw|abort)\b", after_plus.text)):
+                        nxt = after_plus.text
                 body = _NO_REFUSAL.sub(" ", l.text + " " + nxt)
                 if not ((g and (g.group(1) == "assert" or _ONE_LINE_GUARD.match(_NO_REFUSAL.sub(" ", l.text))
                                 or (_EXIT_LINE.match(nxt) and _FAIL.search(nxt))))
@@ -2357,11 +3425,30 @@ def d_removed_checks(c: Change):
                     yield Finding("auth-removed", f"Auth check moved in the same file, verify route coverage: `{cond}`", f.path, l.old, l.text,
                                   sign="-", short=f"`{clip(cond, 40)}` (moved)", subjects=tuple(sorted(_tokens(l.text))), score=TIER_SCORE["costly"],
                                   why=f"`{moved[0]}()` now makes this check, at the level each row of `{moved[1]}` asks for. The routes it stood "
-                                      "in front of still ask for it; check that the other rows ask for enough.")
+                                      "in front of still ask for it; check that the other rows ask for enough.",
+                                  causal_proof=moved[2] if len(moved) > 2 else None)
                     continue
+                proof = None
+                if is_auth:
+                    x_path, x_fn, proof = _causal_slice_py_auth(c, f, l)
+                    if x_path and proof and proof.verdict == "PROVEN_REFUSAL_PRESERVED":
+                        yield Finding("auth-removed", f"Auth check moved to `{x_path}`, verify coverage: `{cond}`", f.path, l.old, l.text,
+                                      sign="-", short=f"`{clip(cond, 40)}` (moved)", subjects=tuple(sorted(_tokens(l.text))), score=TIER_SCORE["costly"],
+                                      why=f"`{x_fn}()` in `{x_path}` now makes this check before execution proceeds; verify all sibling callers pass the required level.",
+                                      causal_proof=proof)
+                        continue
+                else:
+                    ext_moved = _moved_validation_helper(c, f, l)
+                    if ext_moved:
+                        h_name, v_proof = ext_moved
+                        yield Finding("validation-removed", f"Check moved to `{h_name}()` in the same file: `{cond}`", f.path, l.old, l.text,
+                                      sign="-", short=f"`{clip(cond, 40)}` (moved)", subjects=tuple(sorted(_tokens(l.text))), score=TIER_SCORE["costly"],
+                                      why=f"`{h_name}()` now runs this check with local variables renamed and error propagation preserved.",
+                                      causal_proof=v_proof)
+                        continue
                 yield Finding("auth-removed" if is_auth else "validation-removed",
                               f"Removed {'auth ' if is_auth else ''}check: `{cond}`", f.path, l.old, l.text, sign="-",
-                              short=f"`{clip(cond, 40)}`", subjects=tuple(sorted(_tokens(l.text))))
+                              short=f"`{clip(cond, 40)}`", subjects=tuple(sorted(_tokens(l.text))), causal_proof=proof)
     in_new_code = set(re.findall(r"[\w$]+", c.added_code)) if gone else set()
     for ident, spots in gone.items():
         if ident in stripped:
@@ -2374,8 +3461,15 @@ def d_removed_checks(c: Change):
         if at is None:
             continue   # everything that used it now runs a helper that makes the check
         f, l = at
+        x_path, x_fn, proof = _causal_slice_py_auth(c, f, l)
+        if x_path and proof and proof.verdict == "PROVEN_REFUSAL_PRESERVED":
+            yield Finding("auth-removed", f"Auth check moved to `{x_path}`, verify coverage: `{ident}`", f.path, l.old, l.text,
+                          sign="-", short=f"`{ident}` (moved)", subjects=(ident,), score=TIER_SCORE["costly"],
+                          why=f"`{x_fn}()` in `{x_path}` now makes this check before execution proceeds; verify all sibling callers pass the required level.",
+                          causal_proof=proof)
+            continue
         yield Finding("auth-removed", f"Removed auth check: `{ident}`", f.path, l.old, l.text, sign="-",
-                      short=f"`{ident}`", subjects=(ident,))
+                      short=f"`{ident}`", subjects=(ident,), causal_proof=proof)
 
 
 # ── schema, data, infrastructure ────────────────────────────────────────────
@@ -2496,12 +3590,27 @@ def d_schema(c: Change):
                         subjects = (qual,) if names[-1].lower() in _GENERIC_COLS else (qual, names[-1])
                     else:
                         subjects = tuple(names[-1:])
+                    additive = False
+                    if kind == "schema-added" and not fmt.startswith("New constraint"):
+                        full_stmt = (_sql_continuation(h, idx_l)[0] or evidence) if (mig and ";" not in evidence) else evidence
+                        if fmt.startswith("New column:"):
+                            not_null_no_def = bool(
+                                re.search(r"(?i)\bNOT\s+NULL\b|\b(?:nullable|null)\s*=\s*False\b", full_stmt)
+                                and not re.search(r"(?i)\b(?:DEFAULT|GENERATED|server_default)\b|\bdefault\s*=", full_stmt)
+                            )
+                            additive = not not_null_no_def
+                        elif fmt.startswith("New index:") and re.search(r"(?i)\bCREATE\s+UNIQUE\s+INDEX\b", full_stmt):
+                            on_m = re.search(rf"(?i)\bON\s+(?:ONLY\s+)?{_ID}", full_stmt)
+                            on_tbl = on_m.group(1).split(".")[-1].lower() if on_m else ""
+                            additive = bool(on_tbl and re.search(rf"(?i)\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\[]?(?:\w+\.)?{re.escape(on_tbl)}\b", c.added_code))
+                        else:
+                            additive = True
                     yield Finding(kind, title, f.path, anchor.new, evidence, short=".".join(names) or title,
-                                  subjects=subjects, score=score)
+                                  subjects=subjects, score=score, additive_schema=additive)
                     hits += 1
                     break
         if mig and f.status == "added" and not hits and not whole_down:
-            yield Finding("schema-added", f"New migration: {base(f.path)}", f.path, 1, short=base(f.path))
+            yield Finding("schema-added", f"New migration: {base(f.path)}", f.path, 1, short=base(f.path), additive_schema=True)
         # ORM models outside migration files
         if not mig or base(f.path) == "schema.prisma":
             prisma = base(f.path) == "schema.prisma"
@@ -2855,15 +3964,76 @@ def _route_subjects(path: str, method: str = ""):
 
 
 def _params(text, name):
-    m = re.search(re.escape(name) + r"\s*(?:=\s*(?:async\s*)?)?\(([^()]*)\)", text)
-    return norm(m.group(1)) if m else None
+    m = re.search(re.escape(name) + r"\s*(?:<[^{;()]*?>\s*)?(?:=\s*(?:async\s*)?(?:<[^{;()]*?>\s*)?)?\(", text)
+    if not m:
+        return None
+    start = m.end() - 1
+    end = _balanced_end(text, start)
+    return norm(text[start + 1:end - 1]) if (end > start + 1 and text[end - 1] == ")") else None
+
+
+def _decl_with_continuation(hunk: list, idx: int, sign: str) -> str:
+    parts = [hunk[idx].text]
+    joined = parts[0]
+    if "(" in joined:
+        open_i = joined.index("(")
+        end_i = _balanced_end(joined, open_i)
+        if not (end_i > open_i + 1 and joined[end_i - 1] == ")"):
+            for k in range(idx + 1, min(len(hunk), idx + 10)):
+                if hunk[k].sign not in (" ", sign):
+                    continue
+                parts.append(hunk[k].text.strip())
+                joined = " ".join(parts)
+                end_i = _balanced_end(joined, open_i)
+                if end_i > open_i + 1 and joined[end_i - 1] == ")":
+                    break
+    return joined
+
+
+def _top_level(text: str):
+    """(index, character) of what stands in a parameter list outside every bracket and string."""
+    depth = angle = 0
+    quote, escaped = "", False
+    for i, ch in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+        elif ch in "'\"`":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "<" and text[i - 1:i] not in ("=", "-"):
+            angle += 1
+        elif ch == ">" and angle and text[i - 1:i] not in ("=", "-"):
+            angle -= 1
+        elif not depth and not angle:
+            yield i, ch
+
+
+def _split_top_params(text: str) -> list:
+    cuts = [-1, *(i for i, ch in _top_level(text) if ch == ","), len(text)]
+    return [x for x in (text[a + 1:b].strip() for a, b in zip(cuts, cuts[1:])) if x]
+
+
+def _has_top_default(param: str) -> bool:
+    return any(ch == "=" and param[i - 1:i] not in ("=", "!", "<", ">") and param[i + 1:i + 2] not in ("=", ">")
+               for i, ch in _top_level(param))
 
 
 def _adds_only_optional(before: str, after: str) -> bool:
-    """`(a, b)` -> `(a, b, c?)` or `(a, b, c=1)`: every existing call still works."""
-    was = [x.replace(" ", "") for x in before.split(",") if x.strip()]
-    now = [x.replace(" ", "") for x in after.split(",") if x.strip()]
-    return len(now) > len(was) and now[:len(was)] == was and all(re.search(r"\?:|=|^\*|^\.\.\.", x) for x in now[len(was):])
+    """`(a, b)` -> `(a, b, c?)`, `(a, b, env: dict[str, str] | None = None)` or Go's `(a, b, opts ...Option)`: every call still works."""
+    takes_rest = lambda x: re.match(r"(?:\*{1,2}|\.{3})[A-Za-z_$]|\w+ \.{3}\S", x)
+    was, now = _split_top_params(before), _split_top_params(after)
+    new = now[len(was):]
+    return (any(x != "*" for x in new) and not any(map(takes_rest, was))
+            and [x.replace(" ", "") for x in now[:len(was)]] == [x.replace(" ", "") for x in was]
+            and all(x == "*" or takes_rest(x) or _has_top_default(x) or re.match(r"[A-Za-z_$][\w$]*\?\s*(?::|$)", x) for x in new))
 
 
 def _with_callers(c: Change, pending: list, touched: set):
@@ -2961,6 +4131,7 @@ def d_surface(c: Change):
             if not re.search(ext, f.path):
                 continue
             new_decl = {}
+            new_decl_full = {}
             if re.search(r"\.[cm]?[jt]sx?$", f.path):
                 for line in f.lines("+"):
                     ns = re.match(r"^\s*export\s+\*\s+as\s+([\w$]+)\s+from\b", line.text)
@@ -2972,38 +4143,48 @@ def d_surface(c: Change):
                             alias = re.fullmatch(r"\s*(?:[\w$]+\s+as\s+)?([\w$]+)\s*", spec)
                             if alias:
                                 new_decl[alias[1]] = line
-            for l in f.lines("+"):
-                m = rx.match(l.text)
-                if m:
-                    new_decl[next(g for g in m.groups() if g)] = l
-            for l in f.lines("-"):
-                m = rx.match(l.text)
-                if not m:
-                    continue
-                name = next(g for g in m.groups() if g)
-                if f.path.endswith((".py", ".pyi")) and name in new_decl and all(re.match(r"\s*class\b", x) for x in (l.text, new_decl[name].text)):
-                    continue   # `class A(Base)`: what stands in the brackets is no parameter
-                if f.path.endswith((".py", ".pyi")) and any(re.match(rf"{re.escape(name)}\s*(?::[^=]+)?=(?!=)", x.text) for x in f.lines("+")):
-                    continue   # `class Kind(Enum)` is now `Kind = Enum("Kind", …)`
-                if name in new_decl:
-                    before, after = _params(l.text, name), _params(new_decl[name].text, name)
-                    if before is not None and after is not None and before.replace(" ", "") != after.replace(" ", ""):
-                        pending.append(("signature-changed", name, dict(
-                            title=f"Changed signature: `{name}({clip(before, 22)})` → `({clip(after, 30)})`", file=f.path,
-                            line=new_decl[name].new, evidence=new_decl[name].text, short=f"`{name}`", subjects=(name,)),
-                            not _adds_only_optional(before, after)))
-                elif name not in declared():
-                    if f.path.endswith((".py", ".pyi")) and any(re.match(rf"\s+{re.escape(name)}\s*(?::[^=]+)?=(?!=)", x.text) for x in f.lines("+")):
-                        # `Page.width = property(width)` is now `width = property(…)` inside the class. Every `.width` in the
-                        # code still works, so counting the files that say "width" would only frighten.
-                        pending.append(("export-removed", name, dict(
-                            title=f"{noun.capitalize()} moved into a class: `{name}`", file=f.path, line=l.old, evidence=l.text, sign="-",
-                            short=f"`{name}`", subjects=(name,), score=TIER_SCORE["costly"],
-                            why="Code that uses it as an attribute still works. Code that imports it by name does not."), False))
+            for h_s in f.hunks:
+                for idx_s, l in enumerate(h_s):
+                    if l.sign == "+":
+                        m = rx.match(l.text)
+                        if m:
+                            nm = next(g for g in m.groups() if g)
+                            new_decl[nm] = l
+                            new_decl_full[nm] = _decl_with_continuation(h_s, idx_s, "+")
+            for h_s in f.hunks:
+                for idx_s, l in enumerate(h_s):
+                    if l.sign != "-":
                         continue
-                    pending.append(("export-removed", name, dict(
-                        title=f"Removed {noun}: `{name}`", file=f.path, line=l.old, evidence=l.text, sign="-",
-                        short=f"`{name}`", subjects=(name,)), True))
+                    m = rx.match(l.text)
+                    if not m:
+                        continue
+                    name = next(g for g in m.groups() if g)
+                    if f.path.endswith((".py", ".pyi")) and name in new_decl and all(re.match(r"\s*class\b", x) for x in (l.text, new_decl[name].text)):
+                        continue   # `class A(Base)`: what stands in the brackets is no parameter
+                    if f.path.endswith((".py", ".pyi")) and any(re.match(rf"{re.escape(name)}\s*(?::[^=]+)?=(?!=)", x.text) for x in f.lines("+")):
+                        continue   # `class Kind(Enum)` is now `Kind = Enum("Kind", …)`
+                    if name in new_decl:
+                        old_full = _decl_with_continuation(h_s, idx_s, "-")
+                        new_full = new_decl_full.get(name, new_decl[name].text)
+                        before, after = _params(old_full, name), _params(new_full, name)
+                        if before is not None and after is not None and before.replace(" ", "") != after.replace(" ", ""):
+                            fits = _adds_only_optional(before, after)
+                            pending.append(("signature-changed", name, dict(
+                                title=f"Changed signature: `{name}({clip(before, 22)})` → `({clip(after, 30)})`", file=f.path,
+                                line=new_decl[name].new, evidence=new_decl[name].text, short=f"`{name}`", subjects=(name,),
+                                **({"why": "Calls that exist still work. The new parameter is part of the interface from now on."} if fits else {})), not fits))
+                    elif name not in declared():
+                        if f.path.endswith((".py", ".pyi")) and any(re.match(rf"\s+{re.escape(name)}\s*(?::[^=]+)?=(?!=)", x.text) for x in f.lines("+")):
+                            # `Page.width = property(width)` is now `width = property(…)` inside the class. Every `.width` in the
+                            # code still works, so counting the files that say "width" would only frighten.
+                            pending.append(("export-removed", name, dict(
+                                title=f"{noun.capitalize()} moved into a class: `{name}`", file=f.path, line=l.old, evidence=l.text, sign="-",
+                                short=f"`{name}`", subjects=(name,), score=TIER_SCORE["costly"],
+                                why="Code that uses it as an attribute still works. Code that imports it by name does not."), False))
+                            continue
+                        pending.append(("export-removed", name, dict(
+                            title=f"Removed {noun}: `{name}`", file=f.path, line=l.old, evidence=l.text, sign="-",
+                            short=f"`{name}`", subjects=(name,)), True))
         all_pending.extend(pending)
     yield from _with_callers(c, all_pending, touched)
 
@@ -3336,6 +4517,88 @@ _PROSE_MSG_LINE = _Pattern(
 _CLI_MSG_TOKEN = _Pattern(r"^(?:chmod\b|--no-verify\b|--privileged\b|a\+rwx\b|curl\b|wget\b)")
 
 
+_CLEAR_TEST_FILE = _Pattern(
+    r"(?:^|/)(?:tests?|specs?|__tests__)/(?!.*\.env(?:\.|$))|(?:^|/)test_[^/]*\.\w+$|(?:_test|\.(?:test|spec))\.\w+$",
+    re.I,
+)
+_PROVIDER_PREFIX_RE = re.compile(
+    r"^(?:[sr]k_live_|sk-ant-api\d+-|sk-proj-|sk-|AKIA|gh[pousr]_|github_pat_|xox[baprs]-|AIza)(.+)$"
+)
+_NEG_ASSERT_RE = _Pattern(
+    r"\b(?:assertNotIn|assert_not_in|refute_includes|assertFalse)\b|\bnot\s+in\b|\.not\.to(?:Contain|Match)\b|!strings\.Contains\b"
+)
+_REDACT_TEST_WORD_RE = _Pattern(r"(?i)\bredact(?:ed|ion)?\b|•{4,}|\*{4,}|\[REDACTED\]|<REDACTED>")
+
+
+def _is_seq_or_periodic(s: str) -> bool:
+    low = s.lower()
+    if len(s) >= 6 and (
+        low in "abcdefghijklmnopqrstuvwxyz" * 2
+        or low in "zyxwvutsrqponmlkjihgfedcba" * 2
+        or s in "0123456789" * 6
+        or s in "9876543210" * 6
+    ):
+        return True
+    return len(s) >= 8 and any((s[:k] * (len(s) // k + 1))[:len(s)] == s for k in (1, 2, 3, 4))
+
+
+def _test_redaction_lines(c: Change, f: FileDiff) -> tuple:
+    if "_redact_ctx" not in f.__dict__:
+        fd = (c.refetch(f.path) if (c.refetch and f.status in ("modified", "renamed")) else None) or f
+        lines = [l.text for h in fd.hunks for l in h if l.sign in (" ", "+")]
+        joined = "\n".join(lines)
+        has_redact = bool(_REDACT_TEST_WORD_RE.search(joined))
+        neg_lines = [ln for ln in lines if _NEG_ASSERT_RE.search(ln)] if has_redact else []
+        f.__dict__["_redact_ctx"] = (has_redact, neg_lines)
+    return f.__dict__["_redact_ctx"]
+
+
+def _is_test_dummy_secret(m, line_text: str, f: FileDiff, c: Change) -> bool:
+    """In clear test files only: suppress obviously synthetic/placeholder/truncated test fixtures and
+    unit-test fixtures explicitly asserting secret-redaction logic."""
+    if not _CLEAR_TEST_FILE.search(f.path) or re.search(r"(?:^|/)\.env(?:\.|$)", f.path, re.I):
+        return False
+    tok = m.group(1) or m.group(2) or m.group(0)
+    if re.search(r"•{3,}|\*{3,}|<{1,2}redacted>{1,2}|\[redacted\]|\.{3}|…", tok, re.I):
+        return True
+    if tok.startswith("-----BEGIN"):
+        rest = line_text[m.end():]
+        if ("\\n" in rest or "\n" in rest) and re.search(r"\.{3}|…|\{[A-Za-z_]\w*\}", rest) and not re.search(
+            r"[A-Za-z0-9+/]{40}", re.sub(r"\\+n", "", rest)
+        ):
+            return True
+        return False
+    pm = _PROVIDER_PREFIX_RE.match(tok)
+    if pm:
+        body = pm.group(1)
+        if _is_seq_or_periodic(body) or ("-" in body and all(_is_seq_or_periodic(seg) for seg in body.split("-") if seg)):
+            return True
+    if tok.startswith("eyJ") and tok.count(".") == 2:
+        _, pay_b64, sig_b64 = tok.split(".")
+        if (
+            sig_b64 == "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+            or sig_b64.lower() in ("sig", "signature", "test", "fake", "dummy", "unsigned")
+            or _is_seq_or_periodic(sig_b64)
+        ):
+            return True
+        try:
+            import base64
+            pay = json.loads(base64.urlsafe_b64decode(pay_b64 + "=" * (-len(pay_b64) % 4)).decode("utf-8", "replace"))
+            if isinstance(pay, dict) and str(pay.get("sub", "")) == "1234567890" and set(pay.keys()) <= {"sub", "name", "iat", "admin", "role"}:
+                return True
+        except (ValueError, TypeError):
+            pass
+    has_redact, neg_lines = _test_redaction_lines(c, f)
+    if has_redact and neg_lines:
+        if _NEG_ASSERT_RE.search(line_text) and tok in line_text:
+            return True
+        vm = re.match(r"^\s*(?:(?:const|let|var|export\s+const)\s+)?([A-Za-z_]\w*)\s*[:=]", line_text)
+        var_name = vm.group(1) if vm else ""
+        if any(tok in ln or (var_name and re.search(rf"\b{re.escape(var_name)}\b", ln)) for ln in neg_lines):
+            return True
+    return False
+
+
 def d_security(c: Change):
     for f in c.files:
         if is_dump(f.path) and not is_noise(f.path) and not is_test(f.path):
@@ -3367,7 +4630,7 @@ def d_security(c: Change):
                 for l in code_lines(c, f, "+"):
                     m = _live_key(_strip_trailing_comment(l.text))   # a key inside a pattern is still a key
                     if m and not (m.group(2) and _bearer_shape(m.group(2)) != "generated"
-                                  and not _SECRET_TOKEN.match(m.group(2))):
+                                  and not _SECRET_TOKEN.match(m.group(2))) and not _is_test_dummy_secret(m, l.text, f, c):
                         yield Finding("secret-committed", "Hardcoded credential in a test (looks like a live key)", f.path,
                                       l.new, l.text, short="live key", why=_TEST_KEY_WHY,
                                       hide=(m.group(1) or m.group(2) or m.group(0),))
@@ -8534,6 +9797,8 @@ def _github_pr_ask():
     except (OSError, ValueError):
         return None
     pr = ev.get("pull_request") if isinstance(ev, dict) else None
+    if not isinstance(pr, dict) and isinstance(ev, dict) and isinstance(ev.get("issue"), dict) and isinstance(ev["issue"].get("pull_request"), dict):
+        pr = ev["issue"]
     if not isinstance(pr, dict):
         return None
     title = str(pr.get("title") or "").strip()
@@ -8838,8 +10103,41 @@ def change_from_git(rev: str, staged: bool = False, trees=None, quick: bool = Fa
                     basis_dir_cache[dir_path] = []
         return basis_dir_cache[dir_path]
 
-    return Change(parse_diff(text), label, refetch, existed, until, callers, commit_log, prefetch, repo_grep, read_basis,
-                  list_basis_dir, skipped, tip=tip or ""), root
+    head_file_cache = {}
+    parsed_files = parse_diff(text)
+    by_new_path = {fd.path: fd for fd in parsed_files}
+
+    def read_head(path):
+        if path not in head_file_cache:
+            data = None
+            fd = by_new_path.get(path)
+            if fd is not None and fd.status == "deleted":
+                data = None
+            elif fd is not None and fd.status == "added":
+                raw = ("\n".join(l.text for h in fd.hunks for l in h if l.sign == "+") + "\n").encode("utf-8", "replace")
+                data = raw if len(raw) <= CAUSAL_MAX_BYTES else None
+            elif worktree:
+                try:
+                    p = (Path(root) / path).resolve()
+                    root_r = Path(root).resolve()
+                    if (p == root_r or root_r in p.parents) and p.is_file() and not p.is_symlink() and p.stat().st_size <= CAUSAL_MAX_BYTES:
+                        data = p.read_bytes()
+                except OSError:
+                    data = None
+            else:
+                target_rev = "" if staged else (trees[1] if trees and len(trees) > 1 else (tip or ("HEAD" if has_head else "")))
+                spec = f":{path}" if staged else (f"{target_rev}:{path}" if target_rev else "")
+                if spec:
+                    try:
+                        raw = git("show", spec, cwd=root).encode("utf-8", "replace")
+                        data = raw if len(raw) <= CAUSAL_MAX_BYTES else None
+                    except Fail:
+                        data = None
+            head_file_cache[path] = data
+        return head_file_cache[path]
+
+    return Change(parsed_files, label, refetch, existed, until, callers, commit_log, prefetch, repo_grep, read_basis,
+                  list_basis_dir, skipped, tip=tip or "", read_head=read_head), root
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -11780,10 +13078,25 @@ def _own_branch_with_lease(sub_args: list, args: list, env_vars, units: list, ro
 _ONLY_NAMES_IT = {"grep", "egrep", "fgrep", "rg", "echo", "printf", "ls", "cat", "head", "tail", "wc", "git", "gh", "cd", "mkdir", "diff", "stat", "file"}
 
 
-def _runs_init(tokens: list, is_self, word: str = "init") -> bool:
-    """Is `init` (or another such word) the argument this tool is started with? Not when it is the words of an option, as in --ask init."""
+# What only a person may start this tool with, and why.
+_ONLY_A_PERSON_RUNS = {
+    "init": "it installs hooks and chooses the scanner they run. Ask the user to run it.",
+    "uninstall": "it takes the hooks out. Ask the user to run it.",
+    "approve": "only the human reviewer may ratify decisions.",
+    "self update": "it replaces the scanner every hook runs. Ask the user to run it.",
+}
+
+
+def _started_with(tokens: list, is_self) -> str:
+    """The command in `_ONLY_A_PERSON_RUNS` that this tool is started with, or "". Not when the word is the value of an option,
+    as in --ask init."""
     at = next((n for n, a in enumerate(tokens) if is_self(a)), len(tokens))
-    return any(a == word and tokens[n - 1] not in ("--ask", "--reason") for n, a in enumerate(tokens) if n > at)
+    for n, a in enumerate(tokens):
+        word = "self update" if a == "self" else a
+        if n > at and word in _ONLY_A_PERSON_RUNS and tokens[n - 1] not in (
+                "--ask", "--reason", "--ask-file", "--receipts-path", "--model", "--since", "--version-target"):
+            return word
+    return ""
 
 
 def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
@@ -11812,6 +13125,8 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             return "tookliberties PreToolUse: agents may not forge `Unasked-Approved:` commit trailers."
         known = _known_shell_vars(cmd)
         units, pipes = _collect_shell_units(cmd)
+        if re.search(r"/tookliberties\s+approve\b", cmd) and any(os.path.basename(u[1]).lower() in ("gh", "curl", "wget", "http") for u in units):
+            return "tookliberties PreToolUse: agents may not comment `/tookliberties approve`; only the human reviewer may ratify decisions."
         piped_to = {}
         for u1, u2 in pipes:
             piped_to.setdefault(id(u1), []).append(u2)
@@ -11847,16 +13162,15 @@ def _pre_tool_block_reason(payload: dict, root: str, get_ask) -> str:
             ):
                 return "tookliberties PreToolUse: agents may not run `tookliberties --approve`; only the human reviewer may ratify decisions."
             if runs_self and any(
-                a == "--install-hook" or a.startswith("--install-hook=") for a in args
+                a in ("--install-hook", "--repin-hooks") or a.startswith("--install-hook=") for a in args
             ):   # it pins the copy it is run from as the scanner every hook trusts, so an edited copy would become the rules
                 return ("tookliberties PreToolUse: agents may not run `tookliberties --install-hook`; it chooses the scanner every hook runs. "
                         "Ask the user to run it.")
 
-            if runs_self and plow not in _ONLY_NAMES_IT and _runs_init(all_toks, is_self):
-                return ("tookliberties PreToolUse: agents may not run `tookliberties init`; it installs hooks and chooses the scanner "
-                        "they run. Ask the user to run it.")
-            if runs_self and plow not in _ONLY_NAMES_IT and ("--uninstall-setup" in args or _runs_init(all_toks, is_self, "uninstall")):
-                return "tookliberties PreToolUse: agents may not run `tookliberties uninstall`; it takes the hooks out. Ask the user to run it."
+            if runs_self and plow not in _ONLY_NAMES_IT:
+                word = "uninstall" if "--uninstall-setup" in args else _started_with(all_toks, is_self)
+                if word:
+                    return f"tookliberties PreToolUse: agents may not run `tookliberties {word}`; {_ONLY_A_PERSON_RUNS[word]}"
 
             if any(a.split("=", 1)[0] in _AGENT_BYPASS_FLAGS for a in all_toks):
                 return "tookliberties PreToolUse: agent permission and sandbox bypass flags are blocked."
@@ -12969,6 +14283,8 @@ def render(r: dict, args, color: bool) -> str:
         if items[0].example:
             for line in _example_lines(items[0].example):
                 out.extend("    " + paint("1", chunk) for chunk in _wrap(line, width - 4))
+        if items[0].causal_proof is not None and items[0].causal_proof.trace:
+            out.append("    " + paint("2", clip("proof: " + items[0].causal_proof.trace, width - 4)))
         why = items[0].why
         if items[0].source == "model":
             why += " (found by the model)"
@@ -13123,6 +14439,8 @@ def pr_markdown(r: dict, root, rev: str, comment_on: str = "costly") -> str:
                 t = e["test"]
                 part.append(f"The test expected {_md_code(t['before'])} before and expects {_md_code(t['after'])} now · "
                             + _md_code(f"{t['file']}:{t['line']}", 200) + "\n")
+        if x.causal_proof is not None and x.causal_proof.trace:
+            part.append("Proof: " + _md_code(x.causal_proof.trace, 240) + "\n")
         part.append(_md_prose(x.why) + "\n")
         if any(id(y) in own for y in items):
             part.append("An approval for this was added in this change (approved in this pull request), so it does not count yet.\n")
@@ -13134,6 +14452,9 @@ def pr_markdown(r: dict, root, rev: str, comment_on: str = "costly") -> str:
                 cmd = shlex.join(["tookliberties", *([rev] if rev and rev != "-" else []), "--approve", *ids[:20]])
                 part.append(f"If a person has decided it is intended: {_md_code(cmd, 600)}"
                             + (f" (the first 20 of {len(ids)})" if len(ids) > 20 else "") + "\n")
+                if r.get("pr_comments"):
+                    said = "/tookliberties approve " + ",".join(x[3:] for x in ids[:20]) + " <reason>"
+                    part.append(f"Or, where the workflow also runs on `issue_comment`, comment {_md_code(said, 300)}\n")
         size += sum(map(len, part))
         if shown and (size > 40_000 or shown >= 25):
             break
@@ -13388,7 +14709,7 @@ def run_recent(n: int, top: int, as_js: bool, asked: bool = False) -> str:
         said, amap = Ask(message, "the commit message"), approved_map(root, message)
         open_now, stated, approved = [], [], 0
         for x in detect(change):
-            if x.score < floor:
+            if x.score < floor or x.additive_schema:
                 continue
             if x.kind not in _NEVER_ASKED and approval_for(x, amap):
                 approved += 1
@@ -13487,15 +14808,329 @@ def as_json(r: dict) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Self-update and interactive 1-keystroke approval
+# ─────────────────────────────────────────────────────────────────────────────
+
+_RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+
+
+# Where a release may come from. There is no setting for another place: one that moved the program would move the checksums
+# it is compared with as well.
+_RELEASE_HOSTS = ("github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+
+
+def _check_release_url(url: str) -> None:
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url)
+        ok = u.scheme == "https" and u.hostname in _RELEASE_HOSTS and u.port in (None, 443) and "@" not in u.netloc
+    except ValueError:
+        ok = False
+    if not ok:
+        raise Fail(f"refusing to download from {clip(url, 120)}: releases come only from GitHub, over HTTPS")
+
+
+def _make_release_redirect_handler():
+    """Follows at most five redirects, each only to a host in `_RELEASE_HOSTS`."""
+    import urllib.request
+
+    class Redirects(urllib.request.HTTPRedirectHandler):
+        hops = 0
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            self.hops += 1
+            if self.hops > 5:
+                raise Fail("too many redirects while downloading the release")
+            _check_release_url(newurl)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    return Redirects()
+
+
+def _http_get_bytes(url: str, accept: str = "*/*", max_bytes: int = 10_485_760, timeout: int = 30) -> bytes:
+    import urllib.error
+    import urllib.request
+    _check_release_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": f"tookliberties/{VERSION}", "Accept": accept})
+    try:
+        with urllib.request.build_opener(_make_release_redirect_handler()).open(req, timeout=timeout) as resp:
+            data = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError as e:
+        raise Fail(f"download failed (HTTP {e.code}) for {url}")
+    except OSError as e:
+        raise Fail(f"download failed for {url}: {clip(str(e), 180)}")
+    if len(data) > max_bytes:
+        raise Fail(f"response from {url} exceeds {max_bytes:,} bytes; aborting")
+    return data
+
+
+def repin_hooks() -> str:
+    """Move each hook this repository already has to this copy of the scanner, in the mode and with the ledger it has now."""
+    root = git("rev-parse", "--show-toplevel").strip()
+    done, out = [], []
+    for label, path, token in _hook_places(root):
+        mode = _hook_mode(path, token)
+        text = path.read_text(encoding="utf-8", errors="replace") if mode else ""
+        if "--pinned-sha256 " not in text:
+            continue
+        ledger = re.search(r"--receipts-path (?:'([^']+)'|([^\s'\"]+))", text)
+        try:
+            install_hook(label, ledger=(ledger.group(1) or ledger.group(2)) if ledger else "", warn=mode == "warn")
+            done.append(label)
+        except (Fail, OSError) as err:
+            out.append(f"  ! {label} still runs the version it was installed with: {err}")
+    return "\n".join(([f"re-pinned hooks in {root}: {', '.join(done)}"] if done else []) + out)
+
+
+def run_self_update(check: bool = False, version_target: str = "") -> str:
+    """Replace this file with a release whose SHA-256 its SHA256SUMS names, then move this repository's hooks to it."""
+    import hashlib
+    me = Path(__file__).resolve()
+    if "/Cellar/" in me.as_posix():
+        return ("tookliberties is managed by Homebrew; upgrade with:\n"
+                "  brew update && brew upgrade rossbuckley/tap/tookliberties && tookliberties init\n")
+    if _is_package():
+        raise Fail("installed as a Python package; upgrade via `uv tool upgrade` or `pipx upgrade`")
+    if me.parent.name == "pinned" or git_ok("ls-files", "--error-unmatch", "--", me.name, cwd=str(me.parent)):
+        raise Fail(f"{me} belongs to a repository; update that repository instead")
+
+    tag = version_target.strip()
+    if tag:
+        if not _RELEASE_TAG_RE.fullmatch(tag):
+            raise Fail(f"invalid --version-target {version_target!r} (expected vX.Y.Z, e.g. v0.9.0)")
+    else:
+        raw = _http_get_bytes(f"https://api.github.com/repos/{_ACTION}/releases/latest", "application/vnd.github+json", 524_288)
+        try:
+            tag = str(json.loads(raw.decode("utf-8", "replace"))["tag_name"])
+        except (ValueError, KeyError, TypeError):
+            tag = ""
+        if not _RELEASE_TAG_RE.fullmatch(tag):
+            raise Fail(f"release metadata returned invalid tag {tag!r}")
+        number = lambda v: [int(x) for x in re.findall(r"\d+", v)[:3]]
+        if number(tag) < number(VERSION):   # going back is for a person to ask for by name
+            return f"tookliberties {VERSION} is newer than the latest release ({tag})\n"
+
+    old_sha = hashlib.sha256(me.read_bytes()).hexdigest()
+    base_url = f"https://github.com/{_ACTION}/releases/download/{tag}"
+    sums = _http_get_bytes(f"{base_url}/SHA256SUMS", max_bytes=65_536).decode("utf-8", "replace")
+    named = {m.group(1).lower() for m in re.finditer(r"(?m)^([0-9a-fA-F]{64})[ \t]+\*?tookliberties[ \t]*\r?$", sums)}
+    if len(named) != 1:
+        raise Fail(f"SHA256SUMS {'has conflicting entries' if named else 'is missing an entry'} for tookliberties; nothing was changed")
+    new_sha = named.pop()
+    stamp = lambda version, sha: f"{version} (sha256:{sha[:12]})"
+    if check:
+        return (f"tookliberties {stamp(VERSION, old_sha)} is up to date ({tag})\n" if new_sha == old_sha else
+                f"update available: tookliberties {stamp(VERSION, old_sha)} -> {stamp(tag[1:], new_sha)}\n")
+
+    if new_sha != old_sha:
+        data = _http_get_bytes(f"{base_url}/tookliberties")
+        got = hashlib.sha256(data).hexdigest()
+        if got != new_sha:
+            raise Fail(f"SHA-256 checksum mismatch for {tag}/tookliberties (expected {new_sha[:12]}, got {got[:12]}); nothing was changed")
+        if not data.startswith(b"#!") or not re.search(rb'(?m)^VERSION = "%s"$' % re.escape(tag[1:]).encode(), data):
+            raise Fail(f"the file in {tag} is not tookliberties {tag[1:]}; nothing was changed")
+        tmp = ""
+        try:   # beside the file it replaces, so that the swap is one step
+            with tempfile.NamedTemporaryFile(dir=me.parent, prefix=".tookliberties-", delete=False) as f:
+                tmp = f.name
+                f.write(data)
+            shutil.copymode(me, tmp)
+            os.replace(tmp, me)
+        except OSError as err:
+            if tmp:
+                Path(tmp).unlink(missing_ok=True)
+            raise Fail(f"could not update {me}: {err}") from err
+        out = [f"updated tookliberties: {stamp(VERSION, old_sha)} -> {stamp(tag[1:], new_sha)}"]
+    else:
+        out = [f"tookliberties {stamp(VERSION, old_sha)} is already up to date"]
+    if git_ok("rev-parse", "--show-toplevel"):
+        # The new copy does this itself: only it knows what its hooks look like.
+        p = subprocess.run([sys.executable, str(me), "--repin-hooks"], capture_output=True, text=True)
+        out.append(p.stdout.strip() if p.returncode == 0 else
+                   f"  ! this repository's hooks still run the version they were installed with: {clip(norm(p.stderr), 200)}")
+    out.append("other repositories keep the version their hooks were installed with, until you run `tookliberties init` there")
+    return "\n".join(filter(None, out)) + "\n"
+
+
+def _finding_diff_hunk(c: Change, x: Finding, radius: int = 3) -> list:
+    """Extract a compact unified-diff hunk preview around finding `x`."""
+    fd = next((f for f in c.files if f.path == x.file or f.old_path == x.file), None)
+    if fd:
+        for h in fd.hunks:
+            for idx, l in enumerate(h):
+                match = (l.old == x.line and l.sign == "-") if x.sign == "-" else (l.new == x.line and l.sign != "-")
+                if match:
+                    lo = max(0, idx - radius)
+                    hi = min(len(h), idx + radius + 1)
+                    lines = []
+                    for k in range(lo, hi):
+                        dl = h[k]
+                        ln_no = dl.old if dl.sign == "-" else dl.new
+                        mark = "▶" if k == idx else " "
+                        lines.append(f"    {mark} {ln_no:>4} {dl.sign} {clip(_redact(dl.text), 92)}")
+                    return lines
+    out = []
+    if x.previous.strip():
+        out.append(f"      {x.line:>4} - {clip(_redact(x.previous), 92)}")
+    if x.evidence.strip():
+        out.append(f"    ▶ {x.line:>4} {x.sign} {clip(_redact(x.evidence), 92)}")
+    return out
+
+
+def _read_tty_choice(fd: int) -> tuple:
+    """Read a single keystroke (`y`, `n`, or `q`) from an interactive TTY without buffering ahead.
+    Returns (choice_char, leftover_prefix_bytes)."""
+    import select
+    prefix = b""
+    try:
+        import termios
+        import tty
+        old_attr = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd, termios.TCSADRAIN)
+            while True:
+                raw = os.read(fd, 1)
+                if not raw:
+                    return "q", b""
+                ch = raw.decode("utf-8", "replace")
+                if ch in ("\r", "\n"):
+                    continue
+                if ch in ("\x03", "\x04"):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return "q", b""
+                low = ch.lower()
+                if low in ("y", "n", "q"):
+                    sys.stdout.write(low + "\n")
+                    sys.stdout.flush()
+                    if low == "y":
+                        queued = bytearray()
+                        while select.select([fd], [], [], 0)[0]:
+                            chunk = os.read(fd, 256)
+                            if not chunk:
+                                break
+                            queued.extend(chunk)
+                        if queued.startswith(b"\r\n"):
+                            queued = queued[2:]
+                        elif queued[:1] in (b"\r", b"\n"):
+                            queued = queued[1:]
+                        prefix = bytes(queued)
+                    return low, prefix
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attr)
+    except (ImportError, OSError):
+        buf = bytearray()
+        while True:
+            b = os.read(fd, 1)
+            if not b or b == b"\n":
+                break
+            if b != b"\r":
+                buf.extend(b)
+        s = buf.decode("utf-8", "replace").strip().lower()
+        return (s[0] if s and s[0] in ("y", "n", "q") else "q"), b""
+
+
+def _read_tty_line(fd: int, prefix: bytes = b"") -> str:
+    for sep in (b"\r\n", b"\n", b"\r"):
+        if sep in prefix:
+            return prefix.split(sep, 1)[0].decode("utf-8", "replace").strip()
+    buf = bytearray(prefix)
+    while True:
+        try:
+            b = os.read(fd, 1)
+        except OSError:
+            break
+        if not b or b == b"\n":
+            break
+        if b in (b"\x03", b"\x04"):
+            return ""
+        if b != b"\r":
+            buf.extend(b)
+    return buf.decode("utf-8", "replace").strip()
+
+
+_NEEDS_A_TERMINAL = "`tookliberties approve` requires a human terminal (TTY) for input and output; an agent cannot approve its own changes"
+
+
+def run_interactive_approve(root: str, change: Change, unasked_list: list, approved_list: list, reason: str = "") -> list:
+    """Ask about each open decision in turn, and record each yes the way --approve does. Returns what was approved."""
+    say = lambda text: (sys.stdout.write(text), sys.stdout.flush())
+    if change.skipped:
+        raise Fail(f"incomplete scan, not checked: {_what_was_missed(change.skipped)}")
+    local, rows = _load_ratified(root), rows_of(unasked_list)
+    pending = [x for x in approved_list if x.approved_in_change and not approval_for(x, local)]
+    found = list({x.fid: x for x in [x for row in rows for x in row] + pending}.values())
+    why_not = lambda x: ("it has to be fixed" if x.kind in _NEVER_ASKED else "separate the changes and scan again" if x.ambiguous
+                         else "recheck it with --deep" if x.source != "pattern" else "")
+    for x in found:
+        if why_not(x):
+            say(f"cannot be approved here: {clip(x.title, 200)} ({clip(x.file, 200)}:{x.line}): {why_not(x)}\n")
+    todo = [x for x in found if not why_not(x)]
+    told = {y.fid for x in todo for y in _goes_with(x, todo)}   # one yes covers a result and the test that expects it
+    todo = [x for x in todo if x.fid not in told]
+    if not todo:
+        say("tookliberties approve: nothing to approve\n")
+        return []
+
+    fd, done = sys.stdin.fileno(), []
+    say(f"tookliberties approve: {len(todo)} open decision{'s' * (len(todo) != 1)}\n")
+    for n, x in enumerate(todo, 1):
+        say(f"\n[{n}/{len(todo)}] {tier(x.score)[1]}  {clip(x.title, 200)}\n    {clip(x.file, 200)}:{x.line}  (id:{x.fid})\n")
+        for y in (x, *_goes_with(x, found)):
+            say("".join(line + "\n" for line in _finding_diff_hunk(change, y)))
+        if x.causal_proof is not None:
+            say(f"    proof: {x.causal_proof.trace}\n")
+        say(f"    {clip(x.why, 900)}\n" + (f"    approved in this same change ({approval_reason(x)}); a yes here makes it count\n" if x.approved_in_change else "")
+            + "  [y] approve / [n] skip / [q] quit: ")
+        choice, typed = _read_tty_choice(fd)
+        if choice == "q":
+            break
+        if choice != "y":
+            continue
+        why = reason.strip()
+        if not why:
+            say("  why it is intended: ")
+            why = _read_tty_line(fd, typed)
+        if not why:
+            say("  skipped: an approval needs a reason\n")
+            continue
+        approve_decisions(root, rows, pending, [f"id:{x.fid}"], why)
+        done += [(y, _redact_note(norm(why))) for y in (x, *_goes_with(x, found))]
+        say(f"  ✓ approved id:{x.fid}\n")
+    if done:
+        say("\nrecorded in .unasked-approved and ratified in this checkout. Next: git add .unasked-approved\n"
+            "or leave that file out and put these lines at the end of the commit message:\n"
+            + "".join(f"  Unasked-Approved: {x.fid} {why}\n" for x, why in done))
+    else:
+        say("\nnothing was approved\n")
+    return [x for x, _ in done]
+
+
+def _load_pr_approvals(path: str, root, change: Change) -> tuple:
+    """(note for every finding, {id: note}) from the pull request comments the GitHub Action checked. It names the commit they
+    were made for, and they count for no other."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        head = git("rev-parse", "--verify", "-q", (change.tip or "HEAD") + "^{commit}", cwd=root).strip()
+        if data["head"] != head:
+            return "", {}
+        clean = lambda note: _redact_note(norm(str(note)))
+        return clean(data["all"]), {str(k).lower(): clean(v) for k, v in data["ids"].items()}
+    except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "", {}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 
 _SHORT_HELP = """tookliberties: what a change did that nobody asked for, hardest to undo first.
 
-  tookliberties                    check your uncommitted changes, or the last commit
+  tookliberties                    check your uncommitted changes, or your last 10 commits if there are none
   tookliberties main               check everything since this branch left main
   tookliberties --recent 30        see what your last 30 commits hid. Installs nothing.
   tookliberties init --warn        check every commit and agent session here, and only show what it finds
   tookliberties init               the same, and stop what is hard to undo
-  tookliberties uninstall          take all of that out again
+  tookliberties approve            go through what it found and say yes or no to each
+  tookliberties self update        fetch the latest release and check it before using it
+  tookliberties uninstall          take the hooks and the skill out again
 
 It finds your request in local Claude Code, Codex and Antigravity sessions. To give it yourself:
 
@@ -13516,19 +15151,22 @@ def main(argv=None) -> int:
         prog="tookliberties", add_help=False, formatter_class=argparse.RawDescriptionHelpFormatter,
         description="The decisions in a change that nobody asked for, hardest to undo first.",
         epilog="examples:\n"
-               "  tookliberties                       uncommitted changes (the last commit if the tree is clean)\n"
+               "  tookliberties                       uncommitted changes (--recent 10 if clean in a terminal)\n"
                "  tookliberties main                  everything since this branch left main\n"
                "  tookliberties HEAD~3..HEAD          any range git diff understands\n"
                "  git diff main | tookliberties -     a diff on stdin\n"
                "  tookliberties --recent 30           what the last 30 commits hid, in a few seconds\n"
                "  tookliberties --ask \"add CSV export to the reports page\" --deep\n"
+               "  tookliberties approve               walk and approve open findings interactively\n"
                "  tookliberties --approve 1 --reason \"backfilled in #412\"\n"
                "  tookliberties init                  set up the skill and, inside a repository, its agent and git hooks\n"
                "  tookliberties init --warn           the same hooks, but they only show what they find\n"
-               "  tookliberties uninstall             take the hooks out of this repository, and the skill off this machine")
+               "  tookliberties uninstall             take the hooks out of this repository, and the skill off this machine\n"
+               "  tookliberties self update           fetch the latest release, check its SHA-256, and move this repository's hooks to it")
     ap.add_argument("-h", "--help", action=_ShortHelp, nargs=0, help="show the few commands that most people need")
     ap.add_argument("--help-all", action="help", help="show this list of every option")
-    ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin; 'init' sets up the skill and hooks, 'uninstall' removes them")
+    ap.add_argument("rev", nargs="?", help="a revision or range; '-' reads a diff from stdin; or a command: 'init', 'approve', 'self update', 'uninstall'")
+    ap.add_argument("extra", nargs="*", help=argparse.SUPPRESS)
     ap.add_argument("--ask", action="append", default=[], metavar="TEXT", help="what was asked for (repeatable)")
     ap.add_argument("--ask-file", metavar="PATH", help="read the ask from a file")
     ap.add_argument("--ask-by-author", action="store_true",
@@ -13568,6 +15206,7 @@ def main(argv=None) -> int:
     ap.add_argument("--uninstall-setup", action="store_true", help="the same as `tookliberties uninstall`: remove this repository's hooks and the agent skill")
     ap.add_argument("--install-hook", choices=["claude", "codex", "antigravity", "pre-commit", "pre-push", "github", "all"], metavar="KIND",
                     help="install repo hooks or CI workflow (claude|codex|antigravity|pre-commit|pre-push|github|all)")
+    ap.add_argument("--repin-hooks", action="store_true", help=argparse.SUPPRESS)   # `self update` has the new copy run this
     ap.add_argument("--warn", action="store_true",
                     help="with init: hooks that show what they find and never stop a commit, a push or an agent; run init again to block")
     ap.add_argument("--replace-workflow", action="store_true",
@@ -13587,11 +15226,30 @@ def main(argv=None) -> int:
     ap.add_argument("--strict-approvals", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--allow-in-change-approvals", action="store_true",
                     help="let approvals added in the inspected range satisfy --fail-on (for CI with CODEOWNERS on .unasked-approved)")
+    ap.add_argument("--pr-approvals-file", default="", metavar="PATH", help=argparse.SUPPRESS)
+    ap.add_argument("--check", action="store_true", help="with `self update`: check for a newer release without modifying anything")
+    ap.add_argument("--version-target", default="", metavar="TAG", help="with `self update`: install or check an explicit vX.Y.Z release tag")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--pinned-sha256", default="", metavar="HASH", help=argparse.SUPPRESS)   # written by --install-hook
     ap.add_argument("--version", action="version", version=f"tookliberties {VERSION}")
     args = ap.parse_args(argv)
     args.ask = ["--" if a == [] else a for a in args.ask]   # `--ask=--`: older Pythons drop the dashes and leave a list
+    at_terminal = bool(sys.stdin and sys.stdin.isatty() and sys.stdout.isatty())
+    is_self_cmd = args.rev == "self"
+    is_approve_cmd = args.rev == "approve"
+    if not is_self_cmd and not is_approve_cmd and args.extra:
+        ap.error(f"unrecognized arguments: {' '.join(args.extra)}")
+    if is_self_cmd and args.extra != ["update"]:
+        ap.error("expected `tookliberties self update` (to scan a branch named self, say refs/heads/self)")
+    if (args.check or args.version_target) and not is_self_cmd:
+        ap.error("--check and --version-target go with `tookliberties self update`")
+    if is_approve_cmd:
+        if len(args.extra) > 1:
+            ap.error("approve takes at most one revision or range")
+        if args.json or args.format or args.approve or args.recent is not None or args.retro is not None:
+            ap.error("approve is interactive and does not take --json, --format, --approve, --recent or --retro")
+        if args.extra and args.extra[0] == "-":
+            ap.error("interactive approve requires a terminal on stdin and cannot read a diff from `-`")
     if args.json and args.format not in ("", "json"):
         ap.error("--json and --format name different outputs")
     args.json = args.json or args.format == "json"
@@ -13641,11 +15299,23 @@ def main(argv=None) -> int:
                 ap.error("init sets up this machine and repository; to scan a branch named init, say refs/heads/init")
             sys.stdout.write(run_init(ledger, args.warn))
             return 0
+        if is_self_cmd:
+            if args.ask or args.ask_file or args.json or args.format or args.staged or args.approve or args.fail_on:
+                ap.error("self update updates the binary; to scan a branch named self, say refs/heads/self")
+            sys.stdout.write(run_self_update(args.check, args.version_target))
+            return 0
+        if is_approve_cmd:   # a branch of that name is refs/heads/approve
+            if not at_terminal:
+                raise Fail(_NEEDS_A_TERMINAL)
+            args.rev = args.extra[0] if args.extra else None
         if args.setup:
             sys.stdout.write(setup_skills())
             return 0
         if args.uninstall_setup or args.rev == "uninstall":   # a branch of that name is refs/heads/uninstall
             sys.stdout.write(run_uninstall())
+            return 0
+        if args.repin_hooks:
+            sys.stdout.write(repin_hooks() + "\n")
             return 0
         if args.install_hook:
             sys.stdout.write(install_hook(args.install_hook, args.replace_workflow, ledger))
@@ -13662,6 +15332,12 @@ def main(argv=None) -> int:
         if args.recent is not None:
             sys.stdout.write(run_recent(args.recent, args.top, args.json, bool(args.ask or args.ask_file)))
             return 0
+
+        if at_terminal and (sys.argv[1:] if argv is None else list(argv)) in ([], ["--no-color"]):   # a person who typed only the name
+            here = git("rev-parse", "--show-toplevel").strip()
+            if git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=here) and not git("status", "--porcelain", cwd=here):
+                sys.stdout.write("working tree clean — auditing last 10 commits\n" + run_recent(10, args.top, False, False))
+                return 0
 
         if args.rev == "-":
             change, root = Change(parse_diff(sys.stdin.read()), "diff from stdin"), None
@@ -13704,6 +15380,10 @@ def main(argv=None) -> int:
         if any(x.ambiguous for x in open_now):
             notes.append("Ambiguous findings cannot be approved. Scan with full file context or separate the changes.")
         amap, fresh = (approved_map(root, change.log_text()), fresh_approvals(change)) if open_now else ({}, {})
+        pr_all_note, pr_id_notes = _load_pr_approvals(args.pr_approvals_file, root, change) if args.pr_approvals_file else ("", {})
+        for x in open_now:   # one approval covers a result and the test that expects it, here too
+            for y in _goes_with(x, open_now) if x.fid in pr_id_notes else ():
+                pr_id_notes.setdefault(y.fid, pr_id_notes[x.fid])
         base_amap, ratified = {}, {}
         if args.strict_approvals and open_now:
             base_lines = change.read_basis(".unasked-approved") if change.read_basis else []
@@ -13711,13 +15391,14 @@ def main(argv=None) -> int:
             ratified = _load_ratified(root)
         unasked_list, approved_list, refused, unratified = [], [], 0, 0
         for x in open_now:
-            note = approval_for(x, amap)
+            pr_note = "" if (x.kind in _NEVER_ASKED or x.ambiguous or x.source != "pattern") else (pr_id_notes.get(x.fid) or pr_all_note)
+            note = pr_note or approval_for(x, amap)
             if note and x.kind in _NEVER_ASKED:   # shown even when asked for, so shown even when approved
                 note, refused = "", refused + 1
-            elif note and args.strict_approvals and not (approval_for(x, base_amap) or approval_for(x, ratified)):
+            elif note and not pr_note and args.strict_approvals and not (approval_for(x, base_amap) or approval_for(x, ratified)):
                 note, unratified = "", unratified + 1
             if note:
-                x.approved, x.approved_in_change = note, bool(approval_for(x, fresh))
+                x.approved, x.approved_in_change = note, (False if pr_note else bool(approval_for(x, fresh)))
                 approved_list.append(x)
             else:
                 unasked_list.append(x)
@@ -13749,14 +15430,18 @@ def main(argv=None) -> int:
             "asked": [x for x in findings if x.asked],
             "approved": approved_list,
             "blocking_in_change": blocking_in_change,
+            "pr_comments": args.ask_pr,
         }
         if args.format in ("agent-json", "pr-markdown"):   # whoever made the change could have written these approvals
             local = _load_ratified(root) if root else {}
             result["self_approved"] = [x for x in approved_list if x.approved_in_change and not approval_for(x, local)]
-        if args.approve:
-            local = _load_ratified(root)
-            pending = [x for x in approved_list if x.approved_in_change and not approval_for(x, local)]
-            sys.stdout.write(approve_decisions(root, rows_of(unasked_list), pending, args.approve, args.reason))
+        if args.approve or is_approve_cmd:
+            if is_approve_cmd:
+                run_interactive_approve(root, change, unasked_list, approved_list, args.reason)
+            else:
+                local = _load_ratified(root)
+                pending = [x for x in approved_list if x.approved_in_change and not approval_for(x, local)]
+                sys.stdout.write(approve_decisions(root, rows_of(unasked_list), pending, args.approve, args.reason))
             if ledger:   # now, not at the next scan: that one may not cover this code
                 local = _load_ratified(root)
                 record_receipts(ledger, root, args.receipt_source, change, findings + deep_added,
