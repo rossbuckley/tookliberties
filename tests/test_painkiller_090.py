@@ -857,12 +857,13 @@ class TestZeroCeremonyUX(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td).resolve()
-            orig_bytes = Path(TOOL).read_bytes()
+            # Whatever version this file has by now, the copies that get updated here are 0.8.0
+            orig_bytes = re.sub(rb'(?m)^VERSION = ".+"$', b'VERSION = "0.8.0"', Path(TOOL).read_bytes(), count=1)
 
             # 1. Homebrew Cellar path detection -> leaves binary untouched and prints exact brew upgrade command
             brew_bin = tmp / "usr" / "local" / "Cellar" / "tookliberties" / "0.8.0" / "bin" / "tookliberties"
             brew_bin.parent.mkdir(parents=True)
-            shutil.copy2(TOOL, brew_bin)
+            brew_bin.write_bytes(orig_bytes)
             p_brew = sh(str(tmp), sys.executable, str(brew_bin), "self", "update")
             self.assertEqual(p_brew.returncode, 0, p_brew.stderr)
             self.assertIn("brew update && brew upgrade rossbuckley/tap/tookliberties && tookliberties init", p_brew.stdout)
@@ -871,7 +872,7 @@ class TestZeroCeremonyUX(unittest.TestCase):
             # 2. Standalone install tested in-process against a real local HTTP mock server via monkeypatching
             standalone = tmp / "bin" / "tookliberties"
             standalone.parent.mkdir(parents=True)
-            shutil.copy2(TOOL, standalone)
+            standalone.write_bytes(orig_bytes)
             standalone.chmod(0o755)
 
             new_src = orig_bytes.replace(b'VERSION = "0.8.0"', b'VERSION = "0.9.0"', 1)
@@ -918,6 +919,7 @@ class TestZeroCeremonyUX(unittest.TestCase):
             old_cwd = os.getcwd()
             try:
                 with unittest.mock.patch.object(mod, "__file__", str(standalone)), \
+                     unittest.mock.patch.object(mod, "VERSION", "0.8.0"), \
                      unittest.mock.patch.object(mod, "_http_get_bytes", side_effect=mock_http_get_bytes):
                     os.chdir(str(tmp))
                     # `--check` reports update without mutating binary

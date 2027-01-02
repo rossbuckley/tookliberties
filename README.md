@@ -22,7 +22,7 @@ A coding agent changes the behaviour and edits the test to match. Or a test job 
 
 Tookliberties reads the diff next to the request and lists those changes first, hardest to undo at the top. It works in three places:
 
-- **While the agent works,** it refuses commands that destroy what no revert brings back (`terraform destroy`, deleting a namespace, a bucket or a database, a forced push to `main`) unless you asked for that by name.
+- **While the agent works,** it refuses commands that destroy what no revert brings back (`terraform destroy`, deleting a namespace, a bucket or a database, a forced push to `main`) unless you asked for that by name. `--force-with-lease` on your own rebased branch goes through.
 - **When the agent says it is done,** it hands back anything serious that you did not ask for, to undo or to explain, before you read a line.
 - **On the pull request,** it says nothing unless something is hard to undo.
 
@@ -88,8 +88,8 @@ Homebrew installs the command, as above. Without it (macOS/Linux; Git and Python
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.8.0/tookliberties
-  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.8.0/SHA256SUMS
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.9.0/tookliberties
+  curl -fsSLO https://github.com/rossbuckley/tookliberties/releases/download/v0.9.0/SHA256SUMS
   shasum -a 256 --ignore-missing -c SHA256SUMS
   mkdir -p "$HOME/.local/bin"
   install -m 755 tookliberties "$HOME/.local/bin/tookliberties"
@@ -97,7 +97,7 @@ Homebrew installs the command, as above. Without it (macOS/Linux; Git and Python
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Run it inside a repository that an agent has just changed:
+Run it inside a repository that an agent has just changed. With nothing uncommitted, it goes through your last 10 commits instead:
 
 ```bash
 tookliberties
@@ -121,15 +121,13 @@ It installs the agent skill, and hooks for Git and for the agents it finds on yo
 tookliberties init
 ```
 
-Now a commit or push with something hard to undo is stopped, and an agent gets anything serious that you did not ask for handed back to fix or explain. In both modes agents are refused a short list of dangerous commands, and may not approve findings or change the hooks. A commit with nothing to report gets one line. That can interrupt legitimate work, and it is not a security boundary. [What the hooks do and refuse](docs/REFERENCE.md#hooks).
+Now a commit or push with something hard to undo is stopped, and an agent gets anything serious that you did not ask for handed back to fix or explain. In both modes agents are refused a short list of dangerous commands, and may not approve findings or change the hooks. A clean commit gets one line. Hooks can interrupt legitimate work, and they are not a security boundary. [What the hooks do and refuse](docs/REFERENCE.md#hooks).
 
-If something it stopped was intended, `tookliberties approve` goes through the findings in your terminal, one keystroke and a reason each.
+After that, three commands are enough:
 
-`tookliberties self update` fetches the latest release, compares it with the published checksum, and moves this repository's hooks to it. To take all of it out again, hooks and skill, without touching hooks that somebody else wrote:
-
-```bash
-tookliberties uninstall
-```
+- **`tookliberties approve`** goes through what it stopped, in your terminal: one keystroke and a reason each.
+- **`tookliberties self update`** fetches the latest release, compares it with the published checksum, and moves this repository's hooks to it. Installed with Homebrew, it tells you the `brew` command instead.
+- **`tookliberties uninstall`** takes out the hooks and the skill, and leaves hooks that somebody else wrote.
 
 ### 3. Turn it on silently for every pull request
 
@@ -145,7 +143,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: rossbuckley/tookliberties@v0.8.0
+      - uses: rossbuckley/tookliberties@v0.9.0
 ```
 
 That is all. Nobody on the team has to install anything.
@@ -153,8 +151,15 @@ That is all. Nobody on the team has to install anything.
 - **It stays silent on clean pull requests.** It comments only when something is hard or impossible to undo, keeps to one comment, and marks that comment resolved when a later push fixes it.
 - **The title and description are the request.** They are read automatically. If the change goes against them, the comment quotes the words. They can never excuse a serious finding, because the author wrote them.
 - **It does not fail the check** unless you add `with: { fail-on: hard }` or `fail-on: cant-undo`.
-- **Approve it where you review it.** Add `issue_comment: { types: [created] }` under `on:`, and anyone with write access can comment `/tookliberties approve <id> <reason>`. It counts for that commit only: the next push needs a new look.
 - **It runs the file in this repository at the tag you pin**, downloads nothing else, and never runs code from the pull request. To pin harder, use the commit hash in place of the tag.
+
+**Approve it where you review it.** Put this in place of `on: pull_request`, and anyone with write access can comment `/tookliberties approve <id> <reason>`. It counts for that commit only: the next push needs a new look.
+
+```yaml
+on:
+  pull_request:
+  issue_comment: { types: [created] }
+```
 
 [All the options, and how forks are handled](docs/REFERENCE.md#github-action).
 
@@ -187,6 +192,7 @@ This is real output, without its header, footer and the explanation under each f
 
 - **Against the ask.** If you ask for `MAX_RETRIES = 6` and the change sets 10, or you say "do not touch auth" and it does, that is hard to undo and quotes your words. It is never hidden, however easy it is to revert.
 - **Edited expectations.** An existing test that now expects something else is reported in Python (rows of a pytest parameter table too), JavaScript, TypeScript, Rust, Go, Java, Kotlin, C# and PHP. "Update the tests" in the ask clears it. "Fix the failing tests" does not.
+- **Checks that moved.** When a guard moves into a helper, it follows the call and says what it found. `PROVEN_REFUSAL_PRESERVED`: the helper still refuses in the same cases, so the finding drops from hard to costly. `PROVEN_GUARD_BYPASSED`: the guard is still called and can no longer refuse, as in `self._guard(OPEN)`, so it stays hard. [How far it can follow](docs/REFERENCE.md#how-it-decides).
 - **Incomplete scans.** If part of the change could not be read, the verdict is `incomplete`, with the file and the reason. It is never `clear`.
 - **What it can't compare, it names.** If a change rewrites recorded snapshots, or expectations in a language it does not read, such as Ruby, the report lists the file as `not read` and the verdict is `limited`, not `clear`.
 
@@ -273,7 +279,8 @@ An AI evaluator judged every finding by reading the diff, and no person has chec
 | Python expression examples | 16/16 original cases and 20/20 extra changes surfaced. 0/12 controls flagged. |
 | v0.6.0: real commits checked against their own message for contradictions | 3,410, of which 39 messages gave an instruction that could be contradicted. 0 false contradictions. |
 | v0.6.0: ordinary `Read`, `Glob`, `Grep` or `LS` call that reaches the hook | About 7 ms median, without starting Python (800 calls on one Mac) |
-| v0.8.0: regression suite | 526 tests passing on Python 3.9 and 3.14 |
+| v0.9.0: regression suite | 589 tests passing on Python 3.9, 3.13 and 3.14 |
+| v0.9.0 against v0.8.0 on real commits | 1,378 commits from 13 repositories. Two new findings at hard, both right. |
 
 **What those numbers do not mean:** fewer refusals do not prove better safety. Of the 216 development refusals, an AI evaluator judged 204 legitimate, one unauthorised, eight unknown and three deliberate tests. Four of six holdout refusals were judged legitimate; two were unknown. Labels have not been independently human-validated.
 
