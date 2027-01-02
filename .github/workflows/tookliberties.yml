@@ -1,0 +1,14 @@
+name: Tookliberties
+on:
+  pull_request:
+  issue_comment: { types: [created] }
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  check:
+    # A comment matters only on a pull request, and only when it asks to approve something.
+    if: github.event_name == 'pull_request' || (github.event.issue.pull_request && contains(github.event.comment.body, '/tookliberties approve'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: rossbuckley/tookliberties@dd5d1176326a86ec457599cef84b75fb431bc9a9 # v0.9.0
