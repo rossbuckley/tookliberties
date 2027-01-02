@@ -2,11 +2,11 @@
 
 [← Back to the quick start](../README.md) · [tookliberties.com](https://tookliberties.com)
 
-Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.8.0 beta. The default scan is local; optional model-assisted analysis is described below.
+Full command reference, authorisation rules, hooks, evaluation evidence and known limits for the v0.9.0 beta. The default scan is local; optional model-assisted analysis is described below.
 
 ## Use
 
-One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.8.0 executable and its checksum.
+One file, Python 3.9+ and Git. Follow the [verified installation steps](../README.md#quick-start) for the v0.9.0 executable and its checksum.
 
 **Upgrading.** `tookliberties self update` fetches the latest release from GitHub, over HTTPS and from GitHub's own hosts only, compares it with the release's `SHA256SUMS`, and replaces the file in one step. If anything does not match, nothing changes. The new copy then moves the hooks this repository already has to itself, each in the mode it had; other repositories keep the version they were installed with until you run `tookliberties init` there. `--check` only looks. `--version-target vX.Y.Z` picks a release, also an older one, which it never does by itself. A Homebrew or Python package install is left alone and told which command to use, and a copy that a repository tracks is refused. The checksum comes from the same release as the file: it catches a damaged or swapped download, not a release that was itself tampered with. No setting or variable changes where it downloads from. Agents may not run it. `tookliberties --doctor` shows what each hook runs. External shared directories, linked hooks and existing third-party scripts require integration through your hook manager.
 
@@ -73,7 +73,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: rossbuckley/tookliberties@v0.8.0
+      - uses: rossbuckley/tookliberties@v0.9.0
 ```
 
 | Input | Default | What it does |
